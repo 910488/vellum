@@ -236,6 +236,9 @@ pub struct CodexOAuthManager {
     active_pool_account_id: RwLock<Option<String>>,
     smart_router: parking_lot::Mutex<crate::quota_pool_router::SmartRouter>,
     exhausted_pool_accounts: parking_lot::Mutex<HashMap<String, u64>>,
+    /// When each usage-limit mark was set, so a later read can tell whether
+    /// the account's windows have restarted since.
+    exhaustion_marked_at: parking_lot::Mutex<HashMap<String, u64>>,
     pool_reset_times: parking_lot::Mutex<HashMap<String, u64>>,
     pool_diagnostics: parking_lot::Mutex<crate::quota_pool_diagnostics::DecisionObserver>,
     selection_lock: Mutex<()>,
@@ -342,6 +345,7 @@ impl CodexOAuthManager {
             active_pool_account_id: RwLock::new(None),
             smart_router: parking_lot::Mutex::new(crate::quota_pool_router::SmartRouter::default()),
             exhausted_pool_accounts: parking_lot::Mutex::new(HashMap::new()),
+            exhaustion_marked_at: parking_lot::Mutex::new(HashMap::new()),
             pool_reset_times: parking_lot::Mutex::new(HashMap::new()),
             pool_diagnostics: parking_lot::Mutex::new(Default::default()),
             selection_lock: Mutex::const_new(()),
@@ -809,6 +813,9 @@ impl CodexOAuthManager {
         self.exhausted_pool_accounts
             .lock()
             .insert(member_hash.clone(), until);
+        self.exhaustion_marked_at
+            .lock()
+            .insert(member_hash.clone(), now);
         log::info!("[QuotaPool] event=retry_mark_exhausted account={member_hash} until={until}");
         if !allow_retry {
             log::info!("[QuotaPool] event=retry_declined stage=pool reason=allow_retry_false account={account_hash}");
@@ -835,8 +842,82 @@ impl CodexOAuthManager {
     pub fn forget_exhaustion(&self, account_id: &str) {
         let hash = pool_account_hash(account_id);
         let cleared = self.exhausted_pool_accounts.lock().remove(&hash).is_some();
+        self.exhaustion_marked_at.lock().remove(&hash);
         self.pool_reset_times.lock().remove(&hash);
         log::info!("[QuotaPool] event=reset_credit_cleared account={hash} exhausted={cleared}");
+    }
+
+    /// A refill can also land without Vellum seeing it: a reset redeemed on
+    /// the ChatGPT side, or a provider reset ahead of what the usage-limit
+    /// frame claimed. Before routing, forget each live mark whose account
+    /// now reads as refilled (see `windows_restarted_since`). Balanced routing
+    /// hands in the reads it already holds; otherwise only marked members are
+    /// read, on a slower cache, so a mark that still holds costs at most one
+    /// usage call per `REFILL_CHECK_CACHE_TTL`.
+    async fn clear_refilled_marks(
+        &self,
+        settings: &QuotaPoolSettings,
+        prefetched: &HashMap<String, Vec<crate::model::QuotaSnapshot>>,
+    ) {
+        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let marked = {
+            let until = self.exhausted_pool_accounts.lock();
+            let since = self.exhaustion_marked_at.lock();
+            settings
+                .members
+                .iter()
+                .filter(|member| member.in_pool && !member.paused)
+                .filter_map(|member| {
+                    let hash = pool_account_hash(&member.account_id);
+                    until.get(&hash).filter(|until| **until > now)?;
+                    let marked_at = *since.get(&hash)?;
+                    Some((member, hash, marked_at))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (member, hash, marked_at) in marked {
+            let windows = match prefetched.get(&member.account_id) {
+                Some(windows) => windows.clone(),
+                None => {
+                    let Ok(auth) = self.valid_auth_for(&member.account_id).await else {
+                        continue;
+                    };
+                    match crate::codex_quota::query_with_cache_ttl(
+                        &auth.access_token,
+                        &auth.account_id,
+                        &auth.credential_id,
+                        false,
+                        REFILL_CHECK_CACHE_TTL,
+                    )
+                    .await
+                    {
+                        Ok(windows) => windows,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            let refilled = windows_restarted_since(&windows, marked_at)
+                && quota_pool_observation(&windows, member.weekly_floor)
+                    .is_some_and(|observation| observation.usable);
+            if !refilled {
+                continue;
+            }
+            {
+                // Same lock order as above. A newer 429 may have re-marked
+                // the account while it was read; that mark stands.
+                let mut until = self.exhausted_pool_accounts.lock();
+                let mut since = self.exhaustion_marked_at.lock();
+                if since.get(&hash) != Some(&marked_at) {
+                    continue;
+                }
+                since.remove(&hash);
+                until.remove(&hash);
+            }
+            self.pool_reset_times.lock().remove(&hash);
+            log::info!(
+                "[QuotaPool] event=exhaustion_mark_cleared reason=windows_restarted account={hash} marked_at={marked_at}"
+            );
+        }
     }
 
     async fn routing_auth(
@@ -922,6 +1003,17 @@ impl CodexOAuthManager {
         } else {
             Vec::new()
         };
+        let prefetched = settings
+            .members
+            .iter()
+            .filter(|member| member.in_pool && !member.paused)
+            .zip(&balanced_reads)
+            .filter_map(|(member, (_, quota))| match quota {
+                Some(Ok(windows)) => Some((member.account_id.clone(), windows.clone())),
+                _ => None,
+            })
+            .collect::<HashMap<_, _>>();
+        self.clear_refilled_marks(&settings, &prefetched).await;
         let mut balanced_reads = balanced_reads.into_iter();
 
         let mut diagnostic_candidates = if settings.strategy == QuotaPoolStrategy::Balanced {
@@ -1556,6 +1648,7 @@ impl CodexOAuthManager {
             .iter()
             .find(|m| m.account_id == account)
             .map_or(0, |m| m.weekly_floor);
+        self.clear_refilled_marks(settings, &HashMap::new()).await;
         let (incumbent, observation) = self.cached_pool_candidate(account, floor).await;
         let exhausted = self
             .exhausted_pool_accounts
@@ -2002,6 +2095,39 @@ fn quota_reset_ms(window: &crate::model::QuotaSnapshot) -> Option<u64> {
     chrono::DateTime::parse_from_rfc3339(window.reset_at.as_deref()?)
         .ok()
         .map(|t| t.timestamp_millis().max(0) as u64)
+}
+
+/// How often a member that is still marked exhausted may cost a usage read
+/// while routing checks it for a refill.
+const REFILL_CHECK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The length of a window whose period the usage endpoint names.
+fn quota_window_ms(window: &crate::model::QuotaSnapshot) -> Option<u64> {
+    let unit_ms: u64 = match window.period.unit {
+        crate::model::QuotaPeriodUnit::Hour => 3_600_000,
+        crate::model::QuotaPeriodUnit::Day => 86_400_000,
+        crate::model::QuotaPeriodUnit::Week => 604_800_000,
+        crate::model::QuotaPeriodUnit::Month | crate::model::QuotaPeriodUnit::Unspecified => {
+            return None
+        }
+    };
+    let amount = u64::try_from(window.period.amount.unwrap_or(1)).ok()?;
+    (amount > 0).then(|| amount * unit_ms)
+}
+
+/// A usage-limit mark holds until the reset the frame reported. A refill
+/// restarts every window, so each window the usage endpoint then reports
+/// began after the mark was set. The window the frame was about runs on
+/// through the mark, so a snapshot that merely lags the 429 keeps it, and so
+/// does a limit the endpoint reports no window for.
+fn windows_restarted_since(windows: &[crate::model::QuotaSnapshot], marked_at: u64) -> bool {
+    !windows.is_empty()
+        && windows.iter().all(
+            |window| match (quota_reset_ms(window), quota_window_ms(window)) {
+                (Some(reset), Some(length)) => reset.saturating_sub(length) > marked_at,
+                _ => false,
+            },
+        )
 }
 
 fn quota_pool_observation(
@@ -2935,6 +3061,202 @@ mod tests {
                 "a redeemed reset makes the account eligible at once"
             );
         }
+    }
+
+    /// nick's pool, 12-02: account 1 has run out of its five-hour window and
+    /// is still the last selection, while account 2 reads 100% left in both
+    /// windows and sits on standby. Account 2 was cut off by a usage-limit
+    /// frame earlier, then refilled outside Vellum (a reset redeemed on the
+    /// ChatGPT side, or a provider reset earlier than the frame claimed).
+    #[tokio::test]
+    async fn exhaustion_mark_outlives_an_upstream_refill() {
+        use vellum_proxy_runtime::official_auth::OfficialRoutingContext;
+        for strategy in [QuotaPoolStrategy::Balanced, QuotaPoolStrategy::Rank] {
+            let temp = tempfile::tempdir().unwrap();
+            let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+            let now = chrono::Utc::now();
+            let at = |hours: i64| (now + chrono::Duration::hours(hours)).to_rfc3339();
+            let mut tokens = HashMap::new();
+            let mut members = Vec::new();
+            for id in ["stale-mark-a", "stale-mark-b"] {
+                let payload = URL_SAFE_NO_PAD.encode(
+                    serde_json::json!({
+                        "sub": id, "chatgpt_account_id": "stale-mark-workspace",
+                        "chatgpt_plan_type": "team",
+                    })
+                    .to_string(),
+                );
+                let token = format!("header.{payload}.signature");
+                manager.accounts.write().await.insert(
+                    id.into(),
+                    AccountMetadata {
+                        account_id: id.into(),
+                        chatgpt_account_id: Some("stale-mark-workspace".into()),
+                        workspace_name: None,
+                        plan_type: Some("team".into()),
+                        email: None,
+                        authenticated_at: 1,
+                    },
+                );
+                manager.access_tokens.write().await.insert(
+                    id.into(),
+                    CachedToken {
+                        access_token: token.clone(),
+                        expires_at_ms: i64::MAX,
+                    },
+                );
+                tokens.insert(id, token);
+                members.push(QuotaPoolMember {
+                    account_id: id.into(),
+                    in_pool: true,
+                    paused: false,
+                    weekly_floor: 0,
+                    maintain_five_hour_window: false,
+                });
+            }
+            let hour = crate::model::QuotaPeriodUnit::Hour;
+            let week = crate::model::QuotaPeriodUnit::Week;
+            // Account 1: five-hour window spent, 16% of the week used.
+            crate::codex_quota::seed_test_quota(
+                &tokens["stale-mark-a"],
+                "stale-mark-workspace",
+                vec![
+                    quota_window(hour, Some(5), 100.0, Some(&at(4))),
+                    quota_window(week, None, 16.0, Some(&at(24 * 6))),
+                ],
+            )
+            .await;
+            // Account 2 before the refill: its week is spent.
+            crate::codex_quota::seed_test_quota(
+                &tokens["stale-mark-b"],
+                "stale-mark-workspace",
+                vec![
+                    quota_window(hour, Some(5), 40.0, Some(&at(3))),
+                    quota_window(week, None, 100.0, Some(&at(24 * 5))),
+                ],
+            )
+            .await;
+            *manager.quota_pool.write().await = QuotaPoolSettings {
+                enabled: true,
+                strategy,
+                members,
+            };
+            // The manual selection is account 1, as on nick's card.
+            *manager.default_account_id.write().await = Some("stale-mark-a".into());
+            let context = OfficialRoutingContext {
+                session_key: Some("stale-mark-session".into()),
+                request_id: "stale-mark-request".into(),
+                estimated_input_tokens: 1000,
+                ..Default::default()
+            };
+
+            // A usage-limit frame on account 2 marks it until the weekly
+            // reset the provider reported, five days out.
+            let weekly_reset = (now + chrono::Duration::days(5)).timestamp_millis().max(0) as u64;
+            let _ = manager
+                .retry_pool_after_quota(
+                    &pool_account_hash("stale-mark-b"),
+                    Some(weekly_reset),
+                    &context,
+                    false,
+                )
+                .await;
+            assert_eq!(
+                manager.exhausted_pool_accounts.lock()[&pool_account_hash("stale-mark-b")],
+                weekly_reset
+            );
+
+            // The usage endpoint can lag the 429 and still show room. Its
+            // windows began before the mark, so the mark holds.
+            crate::codex_quota::seed_test_quota(
+                &tokens["stale-mark-b"],
+                "stale-mark-workspace",
+                vec![
+                    quota_window(hour, Some(5), 10.0, Some(&at(3))),
+                    quota_window(week, None, 30.0, Some(&at(24 * 5))),
+                ],
+            )
+            .await;
+            assert_eq!(
+                manager
+                    .valid_routing_auth_with_context(&context)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .credential_id,
+                "stale-mark-a",
+                "{strategy:?}: a lagging read must not lift a fresh usage-limit mark"
+            );
+            assert!(manager
+                .exhausted_pool_accounts
+                .lock()
+                .contains_key(&pool_account_hash("stale-mark-b")));
+
+            // Account 2 is refilled upstream after the mark. The usage
+            // endpoint now reports fresh windows that both started then.
+            let refilled = chrono::Utc::now() + chrono::Duration::seconds(1);
+            let after = |hours: i64| (refilled + chrono::Duration::hours(hours)).to_rfc3339();
+            crate::codex_quota::seed_test_quota(
+                &tokens["stale-mark-b"],
+                "stale-mark-workspace",
+                vec![
+                    quota_window(hour, Some(5), 0.0, Some(&after(5))),
+                    quota_window(week, None, 0.0, Some(&after(24 * 7))),
+                ],
+            )
+            .await;
+
+            let routed = manager
+                .valid_routing_auth_with_context(&context)
+                .await
+                .map(|auth| auth.map(|auth| auth.credential_id));
+            assert_eq!(
+                routed.as_ref().ok().cloned().flatten().as_deref(),
+                Some("stale-mark-b"),
+                "{strategy:?}: the only account with quota left must be routed; got {routed:?}"
+            );
+            assert!(!manager
+                .exhausted_pool_accounts
+                .lock()
+                .contains_key(&pool_account_hash("stale-mark-b")));
+        }
+    }
+
+    #[test]
+    fn refill_needs_every_window_restarted_after_the_mark() {
+        let hour = crate::model::QuotaPeriodUnit::Hour;
+        let week = crate::model::QuotaPeriodUnit::Week;
+        let marked_at = 1_800_000_000_000_u64;
+        let iso = |ms: u64| {
+            chrono::DateTime::from_timestamp_millis(ms as i64)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let five = 5 * 3_600_000;
+        let seven = 7 * 86_400_000;
+        let restarted = vec![
+            quota_window(hour, Some(5), 0.0, Some(&iso(marked_at + 60_000 + five))),
+            quota_window(week, None, 0.0, Some(&iso(marked_at + 60_000 + seven))),
+        ];
+        assert!(windows_restarted_since(&restarted, marked_at));
+        // The weekly window the frame was about still runs: the mark holds
+        // even though the five-hour window rolled over.
+        let weekly_still_running = vec![
+            restarted[0].clone(),
+            quota_window(week, None, 0.0, Some(&iso(marked_at + seven - 60_000))),
+        ];
+        assert!(!windows_restarted_since(&weekly_still_running, marked_at));
+        // Nothing to judge by: no windows, no reset, or no known length.
+        assert!(!windows_restarted_since(&[], marked_at));
+        let no_reset = vec![quota_window(week, None, 0.0, None)];
+        assert!(!windows_restarted_since(&no_reset, marked_at));
+        let monthly = vec![quota_window(
+            crate::model::QuotaPeriodUnit::Month,
+            None,
+            0.0,
+            Some(&iso(marked_at + seven * 5)),
+        )];
+        assert!(!windows_restarted_since(&monthly, marked_at));
     }
 
     #[tokio::test]
