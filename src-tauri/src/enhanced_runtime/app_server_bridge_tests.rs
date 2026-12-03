@@ -1655,3 +1655,184 @@ fn bridge_without_enhanced_routes_all_models_to_official_and_preserves_backend_r
         "https://localhost"
     );
 }
+
+const REFUSED_SWITCH_FROM_OPENAI: &str = "failed to load configuration: Cannot change this thread's model provider from `openai` to `vellum-official` on resume.";
+
+fn resume_and_refuse_switch(state: &mut BridgeState, id: u64, thread: &str) {
+    state
+        .on_client_line(
+            &json!({"id": id, "method": "thread/resume", "params": {"threadId": thread, "modelProvider": "openai"}})
+                .to_string(),
+        )
+        .unwrap();
+    state
+        .on_child_line(
+            ExecutionPlane::OfficialCodex,
+            &json!({"id": id, "error": {"code": -32600, "message": REFUSED_SWITCH_FROM_OPENAI}})
+                .to_string(),
+        )
+        .unwrap();
+    state
+        .on_child_line(
+            ExecutionPlane::OfficialCodex,
+            &json!({"id": id, "result": {"thread": {"id": thread, "modelProvider": "openai"}}})
+                .to_string(),
+        )
+        .unwrap();
+}
+
+/// Codex 0.171 keeps a thread on the table it was saved under. A thread Desktop
+/// recorded on the built-in `openai` table before Vellum must still open, so
+/// the bridge resends the resume without a provider, and that thread's
+/// sub-agents may stay on the same table.
+#[test]
+fn a_pre_vellum_openai_thread_resumes_on_its_saved_table_when_official_refuses_the_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = state(&temp);
+    let resume = json!({
+        "id": 7,
+        "method": "thread/resume",
+        "params": {"threadId": "legacy-thread", "modelProvider": "openai"}
+    });
+    assert_eq!(
+        state.on_client_line(&resume.to_string()).unwrap(),
+        vec![BridgeAction::ToChild(
+            ExecutionPlane::OfficialCodex,
+            json!({
+                "id": 7,
+                "method": "thread/resume",
+                "params": {"threadId": "legacy-thread", "modelProvider": "vellum-official"}
+            })
+        )]
+    );
+
+    let refused =
+        json!({"id": 7, "error": {"code": -32600, "message": REFUSED_SWITCH_FROM_OPENAI}});
+    assert_eq!(
+        state
+            .on_child_line(ExecutionPlane::OfficialCodex, &refused.to_string())
+            .unwrap(),
+        vec![BridgeAction::ToChild(
+            ExecutionPlane::OfficialCodex,
+            json!({"id": 7, "method": "thread/resume", "params": {"threadId": "legacy-thread"}})
+        )]
+    );
+    assert!(state.store.get("legacy-thread").unwrap().is_none());
+
+    let resumed =
+        json!({"id": 7, "result": {"thread": {"id": "legacy-thread", "modelProvider": "openai"}}});
+    assert_eq!(
+        state
+            .on_child_line(ExecutionPlane::OfficialCodex, &resumed.to_string())
+            .unwrap(),
+        vec![BridgeAction::ToClient(resumed)]
+    );
+    let binding = state.store.get("legacy-thread").unwrap().unwrap();
+    assert_eq!(binding.plane, ExecutionPlane::OfficialCodex);
+
+    for (child, parent) in [
+        ("legacy-child", "legacy-thread"),
+        ("legacy-grandchild", "legacy-child"),
+    ] {
+        let started = json!({
+            "method": "thread/started",
+            "params": {"thread": {"id": child, "parentThreadId": parent, "modelProvider": "openai"}}
+        });
+        assert_eq!(
+            state
+                .on_child_line(ExecutionPlane::OfficialCodex, &started.to_string())
+                .unwrap(),
+            vec![BridgeAction::ToClient(started)]
+        );
+        assert!(state.store.get(child).unwrap().is_some());
+    }
+}
+
+/// Once bound, the same thread resumes with Desktop's own `openai` hint and no
+/// refusal, so its table is read from Official's answer, not from a resend.
+#[test]
+fn a_bound_openai_thread_resumed_after_a_restart_still_admits_its_sub_agents() {
+    let temp = tempfile::tempdir().unwrap();
+    {
+        let mut first = state(&temp);
+        resume_and_refuse_switch(&mut first, 1, "legacy-thread");
+    }
+    let mut state = state(&temp);
+    let resume = json!({
+        "id": 2,
+        "method": "thread/resume",
+        "params": {"threadId": "legacy-thread", "modelProvider": "openai"}
+    });
+    assert_eq!(
+        state.on_client_line(&resume.to_string()).unwrap(),
+        vec![BridgeAction::ToChild(ExecutionPlane::OfficialCodex, resume)]
+    );
+    state
+        .on_child_line(
+            ExecutionPlane::OfficialCodex,
+            r#"{"id":2,"result":{"thread":{"id":"legacy-thread","modelProvider":"openai"}}}"#,
+        )
+        .unwrap();
+
+    let started = json!({
+        "method": "thread/started",
+        "params": {"thread": {
+            "id": "legacy-child",
+            "parentThreadId": "legacy-thread",
+            "modelProvider": "openai"
+        }}
+    });
+    assert_eq!(
+        state
+            .on_child_line(ExecutionPlane::OfficialCodex, &started.to_string())
+            .unwrap(),
+        vec![BridgeAction::ToClient(started)]
+    );
+}
+
+#[test]
+fn only_the_builtin_openai_refusal_is_resent_and_routed_threads_keep_their_children() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = state(&temp);
+    state
+        .on_client_line(
+            r#"{"id":3,"method":"thread/resume","params":{"threadId":"other-thread","modelProvider":"openai"}}"#,
+        )
+        .unwrap();
+    let refused = json!({"id": 3, "error": {
+        "code": -32600,
+        "message": "failed to load configuration: Cannot change this thread's model provider from `vellum` to `vellum-official` on resume."
+    }});
+    assert_eq!(
+        state
+            .on_child_line(ExecutionPlane::OfficialCodex, &refused.to_string())
+            .unwrap(),
+        vec![BridgeAction::ToClient(refused)]
+    );
+    assert!(state.store.get("other-thread").unwrap().is_none());
+
+    state
+        .on_client_line(
+            r#"{"id":4,"method":"thread/start","params":{"modelProvider":"openai","model":"gpt-5.1-codex"}}"#,
+        )
+        .unwrap();
+    state
+        .on_child_line(
+            ExecutionPlane::OfficialCodex,
+            r#"{"id":4,"result":{"thread":{"id":"routed-thread","modelProvider":"vellum-official"}}}"#,
+        )
+        .unwrap();
+    let leaked = json!({
+        "method": "thread/started",
+        "params": {"thread": {
+            "id": "leaked-child",
+            "parentThreadId": "routed-thread",
+            "modelProvider": "openai"
+        }}
+    });
+    assert!(matches!(
+        state.on_child_line(ExecutionPlane::OfficialCodex, &leaked.to_string()),
+        Err(BridgeError::ProviderSwitchForbidden { .. })
+    ));
+    assert!(state.store.get("leaked-child").unwrap().is_none());
+}
