@@ -1682,7 +1682,8 @@ fn resume_and_refuse_switch(state: &mut BridgeState, id: u64, thread: &str) {
 }
 
 /// Codex 0.171 keeps a thread on the table it was saved under. A thread Desktop
-/// recorded on the built-in `openai` table before Vellum must still open, so
+/// recorded on the built-in `openai` table before Vellum must still open even
+/// when the bridge cannot move it (this state knows no Official CODEX_HOME), so
 /// the bridge resends the resume without a provider, and that thread's
 /// sub-agents may stay on the same table.
 #[test]
@@ -1835,4 +1836,198 @@ fn only_the_builtin_openai_refusal_is_resent_and_routed_threads_keep_their_child
         Err(BridgeError::ProviderSwitchForbidden { .. })
     ));
     assert!(state.store.get("leaked-child").unwrap().is_none());
+}
+
+/// A CODEX_HOME holding an older and the current state database, each with the
+/// given `threads` rows.
+fn codex_home_with_threads(temp: &tempfile::TempDir, threads: &[(&str, &str)]) -> PathBuf {
+    let home = temp.path().join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    for version in [4, 5] {
+        let connection =
+            rusqlite::Connection::open(home.join(format!("state_{version}.sqlite"))).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT NOT NULL)",
+            )
+            .unwrap();
+        for (id, provider) in threads {
+            connection
+                .execute(
+                    "INSERT INTO threads VALUES (?1, ?2)",
+                    rusqlite::params![id, provider],
+                )
+                .unwrap();
+        }
+    }
+    home
+}
+
+fn saved_provider(home: &Path, version: u32, thread: &str) -> String {
+    rusqlite::Connection::open(home.join(format!("state_{version}.sqlite")))
+        .unwrap()
+        .query_row(
+            "SELECT model_provider FROM threads WHERE id = ?1",
+            [thread],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn refuse_switch(state: &mut BridgeState, id: u64) -> Vec<BridgeAction> {
+    state
+        .on_child_line(
+            ExecutionPlane::OfficialCodex,
+            &json!({"id": id, "error": {"code": -32600, "message": REFUSED_SWITCH_FROM_OPENAI}})
+                .to_string(),
+        )
+        .unwrap()
+}
+
+/// The refusal is answered by moving the thread's saved provider, so the
+/// thread resumes on Vellum's table and its turns follow Vellum's account
+/// choice and quota pool like any thread started under Vellum.
+#[test]
+fn a_pre_vellum_openai_thread_moves_to_vellum_official_when_official_refuses() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = state(&temp);
+    let home = codex_home_with_threads(
+        &temp,
+        &[("legacy-thread", "openai"), ("other-thread", "openai")],
+    );
+    state.official_codex_home = Some(home.clone());
+    let named = json!({
+        "id": 7,
+        "method": "thread/resume",
+        "params": {"threadId": "legacy-thread", "modelProvider": "vellum-official"}
+    });
+    assert_eq!(
+        state
+            .on_client_line(
+                r#"{"id":7,"method":"thread/resume","params":{"threadId":"legacy-thread","modelProvider":"openai"}}"#
+            )
+            .unwrap(),
+        vec![BridgeAction::ToChild(
+            ExecutionPlane::OfficialCodex,
+            named.clone()
+        )]
+    );
+
+    assert_eq!(
+        refuse_switch(&mut state, 7),
+        vec![BridgeAction::ToChild(ExecutionPlane::OfficialCodex, named)]
+    );
+    assert_eq!(saved_provider(&home, 5, "legacy-thread"), "vellum-official");
+    assert_eq!(saved_provider(&home, 5, "other-thread"), "openai");
+    assert_eq!(saved_provider(&home, 4, "legacy-thread"), "openai");
+    assert!(
+        QualificationJournal::read(&temp.path().join("journal.jsonl"))
+            .iter()
+            .any(|entry| matches!(
+                entry,
+                JournalEntry::ThreadProviderMoved { thread_id, from, to, database, .. }
+                    if thread_id == "legacy-thread"
+                        && from == "openai"
+                        && to == "vellum-official"
+                        && database.ends_with("state_5.sqlite")
+            ))
+    );
+
+    let resumed = json!({"id": 7, "result": {"thread": {
+        "id": "legacy-thread",
+        "modelProvider": "vellum-official"
+    }}});
+    assert_eq!(
+        state
+            .on_child_line(ExecutionPlane::OfficialCodex, &resumed.to_string())
+            .unwrap(),
+        vec![BridgeAction::ToClient(resumed)]
+    );
+    assert_eq!(
+        state.store.get("legacy-thread").unwrap().unwrap().plane,
+        ExecutionPlane::OfficialCodex
+    );
+
+    // Its sub-agents now follow the route like any Vellum thread's.
+    let child = |id: &str, provider: &str| {
+        json!({
+            "method": "thread/started",
+            "params": {"thread": {"id": id, "parentThreadId": "legacy-thread", "modelProvider": provider}}
+        })
+        .to_string()
+    };
+    assert!(matches!(
+        state.on_child_line(
+            ExecutionPlane::OfficialCodex,
+            &child("direct-child", "openai")
+        ),
+        Err(BridgeError::ProviderSwitchForbidden { .. })
+    ));
+    state
+        .on_child_line(
+            ExecutionPlane::OfficialCodex,
+            &child("routed-child", "vellum-official"),
+        )
+        .unwrap();
+    assert!(state.store.get("routed-child").unwrap().is_some());
+}
+
+/// Whatever goes wrong after the move, the thread still opens on the table it
+/// was saved under, and a thread that is not there is never touched.
+#[test]
+fn a_thread_that_cannot_be_moved_or_is_still_refused_opens_on_its_saved_table() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = state(&temp);
+    let home = codex_home_with_threads(&temp, &[("legacy-thread", "openai")]);
+    state.official_codex_home = Some(home.clone());
+    let unnamed = |id: u64, thread: &str| {
+        BridgeAction::ToChild(
+            ExecutionPlane::OfficialCodex,
+            json!({"id": id, "method": "thread/resume", "params": {"threadId": thread}}),
+        )
+    };
+
+    // Official still refuses after the move.
+    state
+        .on_client_line(
+            r#"{"id":1,"method":"thread/resume","params":{"threadId":"legacy-thread","modelProvider":"openai"}}"#,
+        )
+        .unwrap();
+    assert!(matches!(
+        refuse_switch(&mut state, 1).as_slice(),
+        [BridgeAction::ToChild(ExecutionPlane::OfficialCodex, _)]
+    ));
+    assert_eq!(saved_provider(&home, 5, "legacy-thread"), "vellum-official");
+    assert_eq!(
+        refuse_switch(&mut state, 1),
+        vec![unnamed(1, "legacy-thread")]
+    );
+    // The row goes back to the table Codex is actually serving it on.
+    assert_eq!(saved_provider(&home, 5, "legacy-thread"), "openai");
+    let moves = QualificationJournal::read(&temp.path().join("journal.jsonl"))
+        .into_iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::ThreadProviderMoved { from, to, .. } => Some((from, to)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        moves,
+        vec![
+            ("openai".to_string(), "vellum-official".to_string()),
+            ("vellum-official".to_string(), "openai".to_string())
+        ]
+    );
+
+    // A thread the state database does not hold on `openai`.
+    state
+        .on_client_line(
+            r#"{"id":2,"method":"thread/resume","params":{"threadId":"unknown-thread","modelProvider":"openai"}}"#,
+        )
+        .unwrap();
+    assert_eq!(
+        refuse_switch(&mut state, 2),
+        vec![unnamed(2, "unknown-thread")]
+    );
+    assert_eq!(saved_provider(&home, 4, "legacy-thread"), "openai");
 }
