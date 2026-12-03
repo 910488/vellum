@@ -71,6 +71,10 @@ fn configure_fallback_remote_control(
     }
 }
 
+/// Codex's built-in provider table, which Desktop's threads were recorded
+/// under before Vellum routed them.
+const BUILTIN_OPENAI_PROVIDER: &str = "openai";
+
 /// The Codex provider table a plane's threads are bound to.
 fn plane_model_provider(plane: ExecutionPlane) -> &'static str {
     match plane {
@@ -928,6 +932,15 @@ struct BridgeState {
     backend_relay: Option<PathBuf>,
     server_requests: HashMap<String, (ExecutionPlane, Value)>,
     next_server_request: u64,
+    /// Official `thread/resume` requests that named `vellum-official`, by
+    /// request id, each kept without a provider in case Official refuses the
+    /// switch (see `refuses_switch_from_builtin_openai`).
+    official_resume_retries: HashMap<String, Value>,
+    /// Official `thread/resume` and `thread/fork` requests awaiting an answer.
+    official_thread_loads: HashSet<String>,
+    /// Threads Official loaded on the built-in `openai` table, and the
+    /// children they spawned.
+    builtin_openai_threads: HashSet<String>,
     official_exited: bool,
     enhanced_exited: bool,
     attestation: AttestationWriter,
@@ -968,6 +981,9 @@ impl BridgeState {
             backend_relay: None,
             server_requests: HashMap::new(),
             next_server_request: 1,
+            official_resume_retries: HashMap::new(),
+            official_thread_loads: HashSet::new(),
+            builtin_openai_threads: HashSet::new(),
             official_exited: false,
             enhanced_exited: false,
             attestation,
@@ -1117,11 +1133,25 @@ impl BridgeState {
         let (plane, pending, child_provider_id) = self.route_method(method, params)?;
         self.ensure_plane_available(plane)?;
         self.open_turn(method, params, plane, id.as_ref());
+        let loads_official_thread = plane == ExecutionPlane::OfficialCodex
+            && matches!(method, "thread/resume" | "thread/fork");
+        let names_vellum_official = method == "thread/resume"
+            && child_provider_id.as_deref() == Some(crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME);
         if let Some(child_provider_id) = child_provider_id {
             value["params"]["modelProvider"] = Value::String(child_provider_id);
         }
         normalize_enhanced_guardian_config(plane, &mut value);
         list_threads_of_both_vellum_providers(&mut value);
+        if let (Some(id), true) = (id.as_ref(), loads_official_thread) {
+            self.official_thread_loads.insert(id_key(id));
+            if names_vellum_official {
+                let mut retry = value.clone();
+                if let Some(params) = retry.get_mut("params").and_then(Value::as_object_mut) {
+                    params.remove("modelProvider");
+                }
+                self.official_resume_retries.insert(id_key(id), retry);
+            }
+        }
         if let (Some(id), Some(pending)) = (id.as_ref(), pending) {
             self.pending_bindings.insert(id_key(id), pending);
         }
@@ -1369,6 +1399,32 @@ impl BridgeState {
         }
         if let Some(id) = value.get("id") {
             let key = id_key(id);
+            if plane == ExecutionPlane::OfficialCodex {
+                if let Some(retry) = self.official_resume_retries.remove(&key) {
+                    if refuses_switch_from_builtin_openai(&value) {
+                        // Every other entry for this id stays: the resent
+                        // request's answer settles the pending binding.
+                        self.journal.record_rejected(
+                            "thread/resume",
+                            "official keeps a pre-Vellum thread on the built-in openai table; resent without a provider",
+                        );
+                        return Ok(vec![BridgeAction::ToChild(
+                            ExecutionPlane::OfficialCodex,
+                            retry,
+                        )]);
+                    }
+                }
+                if self.official_thread_loads.remove(&key) {
+                    if let Some(thread) = value.pointer("/result/thread") {
+                        let provider = thread.get("modelProvider").and_then(Value::as_str);
+                        if let (Some(BUILTIN_OPENAI_PROVIDER), Some(thread_id)) =
+                            (provider, thread.get("id").and_then(Value::as_str))
+                        {
+                            self.builtin_openai_threads.insert(thread_id.to_string());
+                        }
+                    }
+                }
+            }
             if self.shadow_requests.remove(&key) {
                 if let Some(error) = value.get("error") {
                     self.attestation
@@ -1443,7 +1499,7 @@ impl BridgeState {
     }
 
     fn bind_spawned_agent_threads(
-        &self,
+        &mut self,
         plane: ExecutionPlane,
         notification: &Value,
     ) -> Result<(), BridgeError> {
@@ -1480,12 +1536,20 @@ impl BridgeState {
                 )));
             }
             let expected_provider = self.child_provider_for_binding(&parent)?;
-            if actual_provider != expected_provider {
+            // A parent Official loaded on the built-in table spawns its
+            // children there too. Any other parent's child must match its route.
+            let stays_on_builtin_openai = actual_provider == BUILTIN_OPENAI_PROVIDER
+                && self.builtin_openai_threads.contains(parent_thread_id);
+            if actual_provider != expected_provider && !stays_on_builtin_openai {
                 return Err(BridgeError::ProviderSwitchForbidden {
                     thread_id: child_thread_id.into(),
                     bound: expected_provider,
                     requested: actual_provider.into(),
                 });
+            }
+            if stays_on_builtin_openai {
+                self.builtin_openai_threads
+                    .insert(child_thread_id.to_string());
             }
             return self.inherit_child_binding(&parent, child_thread_id, &parent.model_id);
         }
@@ -1655,6 +1719,28 @@ impl BridgeState {
         }
         Vec::new()
     }
+}
+
+/// Whether a `thread/resume` error is Codex refusing to move a thread saved on
+/// the built-in `openai` table to `vellum-official`.
+///
+/// Desktop recorded its threads on `openai` before Vellum routed them. From
+/// Codex 0.171 resume keeps the saved table and refuses any other ("Cannot
+/// change this thread's model provider from `openai` to `vellum-official` on
+/// resume"), which Desktop shows as a broken config.toml, and no App Server
+/// method rewrites a thread's saved table. Earlier cores did move the thread,
+/// so the bridge still names Vellum's table first and resends without one
+/// only on this refusal. Such a thread then runs straight to OpenAI on the
+/// account Desktop is signed in to; Vellum's account choice does not reach it.
+fn refuses_switch_from_builtin_openai(response: &Value) -> bool {
+    let refusal = format!(
+        "Cannot change this thread's model provider from `{BUILTIN_OPENAI_PROVIDER}` to `{}` on resume",
+        crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME
+    );
+    response
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| message.contains(&refusal))
 }
 
 /// `thread/list` without a provider filter lists only the provider the
