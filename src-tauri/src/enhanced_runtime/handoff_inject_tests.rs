@@ -1,5 +1,33 @@
 use super::*;
 use crate::enhanced_runtime::ThreadRuntimeBinding;
+use std::cell::RefCell;
+
+thread_local! {
+    static INHERITED: RefCell<Option<Vec<File>>> = const { RefCell::new(None) };
+}
+
+/// Called by `claim`. While an [`Inherited`] guard lives, every claim also
+/// stays open through a duplicate descriptor, the way a process spawned by any
+/// other thread (fork or posix_spawn) holds the claim's open file description
+/// until it execs. These never exec: the worst case of the race that made
+/// macOS CI see nothing sent after `turn/completed`.
+pub(super) fn retain_claim(file: &File) {
+    INHERITED.with(|held| {
+        if let Some(held) = held.borrow_mut().as_mut() {
+            held.push(file.try_clone().expect("duplicate claim descriptor"));
+        }
+    });
+}
+struct Inherited;
+fn spawned_children_inherit_claims() -> Inherited {
+    INHERITED.with(|held| *held.borrow_mut() = Some(Vec::new()));
+    Inherited
+}
+impl Drop for Inherited {
+    fn drop(&mut self) {
+        INHERITED.with(|held| held.borrow_mut().take());
+    }
+}
 
 #[test]
 fn writeback_metadata_is_read_only_and_reports_delivered_and_official_skip() {
@@ -123,6 +151,9 @@ fn publish_is_atomic_minimal_and_does_not_refresh_creation_time_or_repeat_termin
 #[test]
 fn active_and_unknown_turns_defer_until_completion_and_payload_is_reference_only() {
     let (temp, bindings, mut inbox) = fixture();
+    // Every deferred scan below used to claim the lock; a child spawned meanwhile
+    // kept it, so the scan after `turn/completed` silently found it taken.
+    let _spawned = spawned_children_inherit_claims();
     publish(temp.path(), "handoff").unwrap();
     assert!(scan(&mut inbox, &bindings).is_empty());
     own(&mut inbox, &bindings, 0, None);
@@ -151,6 +182,7 @@ fn active_and_unknown_turns_defer_until_completion_and_payload_is_reference_only
 fn multiple_active_turns_and_pending_turn_start_block_injection_without_reactivating_a_finished_turn(
 ) {
     let (temp, bindings, mut inbox) = fixture();
+    let _spawned = spawned_children_inherit_claims();
     own(&mut inbox, &bindings, 0, Some(true));
     publish(temp.path(), "handoff").unwrap();
     let request = json!({"id":"start","method":"turn/start","params":{"threadId":"local"}});
@@ -174,6 +206,7 @@ fn multiple_active_turns_and_pending_turn_start_block_injection_without_reactiva
 #[test]
 fn failed_turn_start_does_not_leave_an_idle_owner_blocked() {
     let (temp, bindings, mut inbox) = fixture();
+    let _spawned = spawned_children_inherit_claims();
     own(&mut inbox, &bindings, 0, Some(true));
     publish(temp.path(), "handoff").unwrap();
     inbox.forwarded(
@@ -194,6 +227,7 @@ fn failed_turn_start_does_not_leave_an_idle_owner_blocked() {
 #[test]
 fn only_unique_live_enhanced_owner_can_inject_and_disconnect_releases_ambiguity() {
     let (temp, bindings, mut inbox) = fixture();
+    let _spawned = spawned_children_inherit_claims();
     publish(temp.path(), "handoff").unwrap();
     own(&mut inbox, &bindings, 0, Some(true));
     own(&mut inbox, &bindings, 2, Some(true));
@@ -244,6 +278,7 @@ fn wrong_socket_cannot_acknowledge_timeout_is_uncertain_and_late_replies_are_swa
 #[test]
 fn old_unsent_request_survives_restart_but_prior_sent_intent_never_replays() {
     let (temp, bindings, mut inbox) = fixture();
+    let _spawned = spawned_children_inherit_claims();
     publish(temp.path(), "handoff").unwrap();
     assert!(scan(&mut inbox, &bindings).is_empty());
     drop(inbox);
