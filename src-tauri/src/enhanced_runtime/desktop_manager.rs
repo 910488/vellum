@@ -608,6 +608,48 @@ pub(crate) fn sync_proxy_desktop_launch<G>(
     prepare_desktop_launch_guarded(data_root, routes, models, settings, commit_guard, true)
 }
 
+struct LaunchProviders {
+    official_ids: BTreeSet<String>,
+    third_party_ids: BTreeSet<String>,
+    /// The launch runs the Official bridge without an Enhanced child.
+    official_only: bool,
+}
+
+/// The provider tables a launch serves.
+///
+/// Without a third-party route the Enhanced core has nothing to serve, but the
+/// bridge is still what points Desktop's backend at the relay that keeps the
+/// send button usable when the signed-in account runs out. Refusing to arm
+/// such a launch left those users on a greyed-out button as soon as their
+/// build carried a core, while the same setup without a core was protected.
+fn launch_providers(
+    routes: &[Route],
+    bridge_only: bool,
+) -> Result<LaunchProviders, DesktopRuntimeManagerError> {
+    let mut official_ids = routes
+        .iter()
+        .filter(|route| route.provider_kind == ProviderKind::Official)
+        .map(|_| "openai-official".to_string())
+        .collect::<BTreeSet<_>>();
+    let third_party_ids = routes
+        .iter()
+        .filter(|route| route.provider_kind != ProviderKind::Official)
+        .map(|route| route.id.clone())
+        .collect::<BTreeSet<_>>();
+    let official_only = bridge_only || third_party_ids.is_empty();
+    if official_ids.is_empty() && !official_only {
+        return Err(DesktopRuntimeManagerError::NoOfficialProvider);
+    }
+    if official_only && official_ids.is_empty() {
+        official_ids.insert("openai-official".into());
+    }
+    Ok(LaunchProviders {
+        official_ids,
+        third_party_ids,
+        official_only,
+    })
+}
+
 /// A core settled without a restart is the running core's bytes in a new
 /// version directory. Preparing a launch on the new path would mint a new
 /// launch id, and the live bridge would read as needing a Codex restart for
@@ -716,24 +758,13 @@ fn prepare_desktop_launch_guarded<G>(
     let model_map_path = data_root.join(MODEL_MAP_FILE);
     let model_map_bytes = serde_json::to_vec_pretty(&model_map)?;
 
-    let mut official_ids = routes
-        .iter()
-        .filter(|route| route.provider_kind == ProviderKind::Official)
-        .map(|_| "openai-official".to_string())
-        .collect::<BTreeSet<_>>();
-    let third_party_ids = routes
-        .iter()
-        .filter(|route| route.provider_kind != ProviderKind::Official)
-        .map(|route| route.id.clone())
-        .collect::<BTreeSet<_>>();
-    if third_party_ids.is_empty() && !settings.bridge_only {
-        return Err(DesktopRuntimeManagerError::NoThirdPartyProviders);
-    }
-    if official_ids.is_empty() && !settings.bridge_only {
-        return Err(DesktopRuntimeManagerError::NoOfficialProvider);
-    }
-    if settings.bridge_only && official_ids.is_empty() {
-        official_ids.insert("openai-official".into());
+    let LaunchProviders {
+        official_ids,
+        third_party_ids,
+        official_only,
+    } = launch_providers(routes, settings.bridge_only)?;
+    if official_only && !settings.bridge_only {
+        log::info!("[Enhanced] no third-party providers; preparing Official-only bridge");
     }
 
     let official_home = official_codex_home();
@@ -750,7 +781,7 @@ fn prepare_desktop_launch_guarded<G>(
             runtime_digest: identity.official_digest,
             codex_home: official_task_home,
         },
-        enhanced: if settings.bridge_only {
+        enhanced: if official_only {
             None
         } else {
             Some(RuntimeBinaryIdentity {
@@ -771,7 +802,11 @@ fn prepare_desktop_launch_guarded<G>(
         official_provider_ids: official_ids.into_iter().collect(),
         third_party_provider_ids: third_party_ids.into_iter().collect(),
         feature_profile: FEATURE_DEFAULTS_MVP.into(),
-        enhanced_commit: identity.enhanced_commit,
+        enhanced_commit: if official_only {
+            String::new()
+        } else {
+            identity.enhanced_commit
+        },
         attestation_path: data_root.join(ATTESTATION_FILE),
         qualification_journal_path: data_root.join(QUALIFICATION_JOURNAL_FILE),
         relay: packaged_relay(),
@@ -1438,13 +1473,18 @@ fn status_for_settings(
             .ok();
         }
     }
-    status.ready = status.enabled
-        && status.artifact_ready
-        && status.active
-        && status.environment_state == "leased";
     status.bridge_protection_active &=
         status.bridge_prepared && status.enabled && status.environment_state == "leased";
-    status.pending_core = crate::updates::pending_core(data_root).is_some();
+    // With no third-party route the Official bridge is the whole launch, so
+    // serving it is the launch taking effect. A pending core cannot be applied
+    // to such a launch either; counting it would ask for a restart forever.
+    let official_only = LaunchManifestV1::read(&LaunchManifestV1::path_in(data_root))
+        .is_ok_and(|manifest| official_only_by_routes(&manifest));
+    status.ready = status.enabled
+        && status.artifact_ready
+        && (status.active || (official_only && status.bridge_protection_active))
+        && status.environment_state == "leased";
+    status.pending_core = !official_only && crate::updates::pending_core(data_root).is_some();
     status.restart_required = restart_would_fix(&status);
     status.activation_state = activation_state(&status).into();
     status
@@ -1481,6 +1521,12 @@ fn qualification_matches_settings(
 /// `CODEX_CLI_PATH` used to light it too, while the live launch kept working
 /// and a restart would have dropped Desktop onto native Codex instead; those
 /// are lease problems, repaired by re-acquiring or reported as a conflict.
+/// A launch with no third-party route, which runs the Official bridge alone
+/// whether or not this build carries an Enhanced core.
+fn official_only_by_routes(manifest: &LaunchManifestV1) -> bool {
+    manifest.enhanced.is_none() && manifest.third_party_provider_ids.is_empty()
+}
+
 fn restart_would_fix(status: &DesktopRuntimeStatus) -> bool {
     // Enabled but not running this launch: a restart adopts it only when the
     // artifact verified and the launch path is ours to hand Desktop.
@@ -1752,7 +1798,9 @@ fn apply_observed_launch(
         )
     })
     .collect::<Vec<_>>();
-    let recovered = manifest.enhanced.is_none() && !settings.bridge_only;
+    // A launch built without a third-party route rebuilds the same way.
+    let recovered =
+        manifest.enhanced.is_none() && !settings.bridge_only && !official_only_by_routes(&manifest);
     if !attestation.is_live() || (drift.is_empty() && !recovered) {
         return false;
     }
@@ -2115,8 +2163,6 @@ pub enum DesktopRuntimeManagerError {
     PackagedEnhancedUnavailable,
     #[error("the pending Enhanced core no longer matches its signed runnable tree")]
     PendingCoreUnverified,
-    #[error("no enabled third-party Provider is available for Enhanced Codex")]
-    NoThirdPartyProviders,
     #[error("no Official Provider is enabled; Official GPT must keep its own runtime")]
     NoOfficialProvider,
     #[error("runtime lock is invalid: {0}")]
@@ -3003,6 +3049,98 @@ mod tests {
 
     /// Settings that agree with the launch under test, so a case about
     /// something else never trips the superseded-core check.
+    fn route(id: &str, kind: &str) -> Route {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": id,
+            "baseUrl": "https://example.invalid/v1",
+            "model": "m",
+            "wire": "responses",
+            "isCurrent": false,
+            "serverSideResume": true,
+            "streaming": true,
+            "reasoning": true,
+            "providerKind": kind,
+        }))
+        .expect("route fixture")
+    }
+
+    /// A Mac build that began carrying an Enhanced core stopped arming for
+    /// users with only Official accounts, so nothing pointed Desktop at the
+    /// backend relay and the send button greyed out again once the signed-in
+    /// account ran out.
+    #[test]
+    fn a_launch_without_third_party_routes_runs_the_official_bridge_alone() {
+        let official = route("openai-official", "official");
+        let providers = launch_providers(std::slice::from_ref(&official), false).unwrap();
+        assert!(providers.official_only);
+        assert!(providers.third_party_ids.is_empty());
+        assert_eq!(
+            providers.official_ids.into_iter().collect::<Vec<_>>(),
+            vec!["openai-official".to_string()]
+        );
+
+        let providers = launch_providers(&[], false).unwrap();
+        assert!(providers.official_only);
+        assert!(!providers.official_ids.is_empty());
+
+        let qwen = route("qwen", "openAiCompatible");
+        let providers = launch_providers(&[official, qwen.clone()], false).unwrap();
+        assert!(!providers.official_only);
+        assert_eq!(
+            providers.third_party_ids.into_iter().collect::<Vec<_>>(),
+            vec!["qwen".to_string()]
+        );
+        assert!(
+            launch_providers(std::slice::from_ref(&qwen), true)
+                .unwrap()
+                .official_only
+        );
+        assert!(matches!(
+            launch_providers(&[qwen], false),
+            Err(DesktopRuntimeManagerError::NoOfficialProvider)
+        ));
+    }
+
+    /// An Official-only launch built because no third-party route exists is
+    /// not a degraded one waiting for its core: rebuilding it gives the same
+    /// launch, so it must not ask for a restart.
+    #[test]
+    fn an_official_only_launch_with_a_core_present_is_not_a_core_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let full = write_minimal_launch(temp.path());
+        let settings = settings_for_launch(Some(&full), temp.path(), binary_of_this_process());
+        let recovery = |status: &DesktopRuntimeStatus| {
+            status
+                .blockers
+                .iter()
+                .any(|blocker| blocker.contains("Enhanced core recovered"))
+        };
+
+        let mut official_only = full.clone();
+        official_only.enhanced = None;
+        official_only.third_party_provider_ids.clear();
+        assert!(official_only_by_routes(&official_only));
+        official_only
+            .write(&LaunchManifestV1::path_in(temp.path()))
+            .unwrap();
+        let mut status = empty_status(temp.path(), true, Vec::new());
+        status.enabled = true;
+        assert!(!apply_observed_launch(temp.path(), &settings, &mut status));
+        assert!(!recovery(&status), "{:?}", status.blockers);
+
+        let mut core_missing = full.clone();
+        core_missing.enhanced = None;
+        assert!(!official_only_by_routes(&core_missing));
+        core_missing
+            .write(&LaunchManifestV1::path_in(temp.path()))
+            .unwrap();
+        let mut status = empty_status(temp.path(), true, Vec::new());
+        status.enabled = true;
+        assert!(apply_observed_launch(temp.path(), &settings, &mut status));
+        assert!(recovery(&status), "{:?}", status.blockers);
+    }
+
     fn settings_for_launch(
         manifest: Option<&LaunchManifestV1>,
         root: &Path,
