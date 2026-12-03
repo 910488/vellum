@@ -146,6 +146,27 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> io::Res
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
+/// Cross-bridge claim on one request, held while its intent is in flight.
+/// flock(2) belongs to the open file description, which a process spawned by
+/// any other thread (fork or posix_spawn) shares until it execs, so a claim can
+/// outlive its guard. Never claim just to look: the next tick would read the
+/// leftover as another bridge's in-flight send and skip a request that has
+/// meanwhile become deliverable.
+fn claim(path: &Path) -> io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    if file.try_lock_exclusive().is_err() {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    tests::retain_claim(&file);
+    Ok(Some(file))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Journal {
@@ -259,6 +280,18 @@ struct Flight {
     client: u64,
     deadline: Instant,
     _guard: File,
+}
+
+/// What `process` does once it holds the claim.
+enum Step {
+    /// `.sent` or an outcome already exists: settle or tidy it.
+    Reconcile,
+    Skip(&'static str),
+    Send {
+        client: u64,
+        thread: String,
+        text: String,
+    },
 }
 
 pub(super) struct Inbox {
@@ -576,93 +609,44 @@ impl Inbox {
         send: &mut impl FnMut(u64, Value) -> bool,
     ) -> io::Result<()> {
         let dir = directory(&self.root);
-        let guard = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(format!("{id}.lock")))?;
-        if guard.try_lock_exclusive().is_err() {
-            return Ok(());
-        }
-        if dir.join(format!("{id}.sent")).exists() {
-            if !["delivered", "uncertain", "skipped"]
+        let settled = || {
+            ["delivered", "uncertain", "skipped"]
                 .iter()
                 .any(|ext| dir.join(format!("{id}.{ext}")).exists())
-            {
+        };
+        let step = if dir.join(format!("{id}.sent")).exists() || settled() {
+            Step::Reconcile
+        } else {
+            match self.decide(id, bindings, digest) {
+                Some(step) => step,
+                None => return Ok(()),
+            }
+        };
+        let Some(guard) = claim(&dir.join(format!("{id}.lock")))? else {
+            return Ok(());
+        };
+        if dir.join(format!("{id}.sent")).exists() {
+            if !settled() {
                 self.settle(id, "uncertain", "priorIntentWithoutAcknowledgement")?;
             } else {
                 let _ = fs::remove_file(dir.join(format!("{id}.request")));
             }
             return Ok(());
         }
-        if ["delivered", "uncertain", "skipped"]
-            .iter()
-            .any(|ext| dir.join(format!("{id}.{ext}")).exists())
-        {
+        if settled() {
             let _ = fs::remove_file(dir.join(format!("{id}.request")));
             return Ok(());
         }
-        let request: Request = match read_json(&dir.join(format!("{id}.request")), 1024) {
-            Ok(request) => request,
-            Err(_) => return self.settle(id, "skipped", "invalidRequest"),
+        let (client, thread, text) = match step {
+            Step::Reconcile => return Ok(()),
+            Step::Skip(reason) => return self.settle(id, "skipped", reason),
+            Step::Send {
+                client,
+                thread,
+                text,
+            } => (client, thread, text),
         };
         let now = chrono::Utc::now().timestamp();
-        if request.handoff_id != id || request.created_at > now + 300 {
-            return self.settle(id, "skipped", "invalidRequest");
-        }
-        if now.saturating_sub(request.created_at) >= EXPIRES {
-            return self.settle(id, "skipped", "expired");
-        }
-        let record: Journal = match read_json(
-            &self
-                .root
-                .join("remote-handoffs/records")
-                .join(format!("{id}.json")),
-            2 * 1024 * 1024,
-        ) {
-            Ok(record) => record,
-            Err(_) => return self.settle(id, "skipped", "journalUnavailable"),
-        };
-        if record.id != id
-            || record
-                .remote
-                .as_ref()
-                .is_none_or(|remote| remote.state != "completed")
-        {
-            return self.settle(id, "skipped", "handoffNotCompleted");
-        }
-        let Ok(Some(binding)) = bindings.get(&record.source.thread_id) else {
-            return Ok(());
-        };
-        if binding.plane != ExecutionPlane::EnhancedCodex {
-            return self.settle(id, "skipped", "officialThread");
-        }
-        if binding.runtime_digest != digest || digest.is_empty() {
-            return Ok(());
-        }
-        if binding.native_thread_id.is_empty() {
-            return self.settle(id, "skipped", "invalidBinding");
-        }
-        let Some(owners) = self.owners.get(&record.source.thread_id) else {
-            return Ok(());
-        };
-        if owners.len() != 1 {
-            return Ok(());
-        }
-        let &(client, plane) = owners.iter().next().expect("one owner");
-        if plane != ExecutionPlane::EnhancedCodex
-            || self
-                .activity
-                .get(&record.source.thread_id)
-                .is_none_or(|activity| activity.idle != Some(true))
-            || self.forwarded.values().any(|pending| {
-                pending.method == "turn/start"
-                    && pending.thread.as_deref() == Some(record.source.thread_id.as_str())
-            })
-        {
-            return Ok(());
-        }
         if !write_once(
             &dir.join(format!("{id}.sent")),
             &serde_json::to_vec(&json!({"launchId":self.launch,"at":now}))
@@ -672,7 +656,7 @@ impl Inbox {
         }
         let rpc_id = format!("{RPC_PREFIX}{}:{}", self.launch, self.sequence);
         self.sequence += 1;
-        let value = json!({"id":rpc_id,"method":"thread/inject_items","params":{"threadId":binding.native_thread_id,"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":text(&record)}]}]}});
+        let value = json!({"id":rpc_id,"method":"thread/inject_items","params":{"threadId":thread,"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}]}});
         self.flights.insert(
             rpc_id.clone(),
             Flight {
@@ -686,6 +670,73 @@ impl Inbox {
             self.finish(&rpc_id, "skipped", "ownerSocketUnavailable");
         }
         Ok(())
+    }
+    /// Read-only verdict on a request nobody has sent; `None` keeps it waiting.
+    fn decide(&self, id: &str, bindings: &ThreadRuntimeBindingStore, digest: &str) -> Option<Step> {
+        let request: Request =
+            match read_json(&directory(&self.root).join(format!("{id}.request")), 1024) {
+                Ok(request) => request,
+                Err(_) => return Some(Step::Skip("invalidRequest")),
+            };
+        let now = chrono::Utc::now().timestamp();
+        if request.handoff_id != id || request.created_at > now + 300 {
+            return Some(Step::Skip("invalidRequest"));
+        }
+        if now.saturating_sub(request.created_at) >= EXPIRES {
+            return Some(Step::Skip("expired"));
+        }
+        let record: Journal = match read_json(
+            &self
+                .root
+                .join("remote-handoffs/records")
+                .join(format!("{id}.json")),
+            2 * 1024 * 1024,
+        ) {
+            Ok(record) => record,
+            Err(_) => return Some(Step::Skip("journalUnavailable")),
+        };
+        if record.id != id
+            || record
+                .remote
+                .as_ref()
+                .is_none_or(|remote| remote.state != "completed")
+        {
+            return Some(Step::Skip("handoffNotCompleted"));
+        }
+        let Ok(Some(binding)) = bindings.get(&record.source.thread_id) else {
+            return None;
+        };
+        if binding.plane != ExecutionPlane::EnhancedCodex {
+            return Some(Step::Skip("officialThread"));
+        }
+        if binding.runtime_digest != digest || digest.is_empty() {
+            return None;
+        }
+        if binding.native_thread_id.is_empty() {
+            return Some(Step::Skip("invalidBinding"));
+        }
+        let owners = self.owners.get(&record.source.thread_id)?;
+        if owners.len() != 1 {
+            return None;
+        }
+        let &(client, plane) = owners.iter().next().expect("one owner");
+        if plane != ExecutionPlane::EnhancedCodex
+            || self
+                .activity
+                .get(&record.source.thread_id)
+                .is_none_or(|activity| activity.idle != Some(true))
+            || self.forwarded.values().any(|pending| {
+                pending.method == "turn/start"
+                    && pending.thread.as_deref() == Some(record.source.thread_id.as_str())
+            })
+        {
+            return None;
+        }
+        Some(Step::Send {
+            client,
+            thread: binding.native_thread_id,
+            text: text(&record),
+        })
     }
     pub(super) fn shutdown(&mut self) {
         let ids: Vec<_> = self.flights.keys().cloned().collect();
