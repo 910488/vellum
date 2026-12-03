@@ -442,14 +442,12 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
     }
     attestation.flush().map_err(std::io::Error::other)?;
     startup_mark("attestation written");
-    let mut state = BridgeState::new(
+    let mut state = BridgeState::for_launch(
+        m,
         bindings,
         m.providers(),
-        m.official.runtime_digest.clone(),
-        m.enhanced_digest(),
         config.model_provider_map.clone(),
         attestation,
-        QualificationJournal::new(m.qualification_journal_path.clone(), m.launch_id.clone()),
     );
     let mut command = tokio::process::Command::new(&relay_identity.executable);
     command

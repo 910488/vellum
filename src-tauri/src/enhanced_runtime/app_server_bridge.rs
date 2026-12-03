@@ -571,18 +571,12 @@ fn run_with(config: BridgeConfig, fallback: Option<&str>) -> Result<(), BridgeEr
 
     let stdout = std::io::stdout();
     let mut client_out = BufWriter::new(stdout.lock());
-    let journal = QualificationJournal::new(
-        manifest.qualification_journal_path.clone(),
-        manifest.launch_id.clone(),
-    );
-    let mut state = BridgeState::new(
+    let mut state = BridgeState::for_launch(
+        &manifest,
         store,
         providers,
-        manifest.official.runtime_digest.clone(),
-        manifest.enhanced_digest(),
         config.model_provider_map,
         attestation,
-        journal,
     );
     state.backend_relay = desktop_backend_relay(&manifest, adopted_by_desktop);
     // Desktop builds currently ship without the optional relay sidecar, so
@@ -933,9 +927,12 @@ struct BridgeState {
     server_requests: HashMap<String, (ExecutionPlane, Value)>,
     next_server_request: u64,
     /// Official `thread/resume` requests that named `vellum-official`, by
-    /// request id, each kept without a provider in case Official refuses the
-    /// switch (see `refuses_switch_from_builtin_openai`).
-    official_resume_retries: HashMap<String, Value>,
+    /// request id, kept in case Official refuses the switch (see
+    /// `refuses_switch_from_builtin_openai`).
+    official_resume_retries: HashMap<String, OfficialResumeRetry>,
+    /// The CODEX_HOME the Official child serves, whose state database records
+    /// each thread's saved provider.
+    official_codex_home: Option<PathBuf>,
     /// Official `thread/resume` and `thread/fork` requests awaiting an answer.
     official_thread_loads: HashSet<String>,
     /// Threads Official loaded on the built-in `openai` table, and the
@@ -945,6 +942,18 @@ struct BridgeState {
     enhanced_exited: bool,
     attestation: AttestationWriter,
     journal: QualificationJournal,
+}
+
+/// An Official resume that named `vellum-official`, in the forms the bridge
+/// may resend it in.
+struct OfficialResumeRetry {
+    thread_id: String,
+    /// The request as sent, resent once the thread's saved provider has been
+    /// moved; `None` after that resend.
+    named: Option<Value>,
+    /// The same request without a provider: the thread resumes on the table
+    /// it was saved under.
+    unnamed: Value,
 }
 
 /// A turn request the client sent and the child has not answered.
@@ -982,6 +991,7 @@ impl BridgeState {
             server_requests: HashMap::new(),
             next_server_request: 1,
             official_resume_retries: HashMap::new(),
+            official_codex_home: None,
             official_thread_loads: HashSet::new(),
             builtin_openai_threads: HashSet::new(),
             official_exited: false,
@@ -989,6 +999,30 @@ impl BridgeState {
             attestation,
             journal,
         }
+    }
+
+    /// The state a launch's bridge serves with, on either transport.
+    fn for_launch(
+        manifest: &LaunchManifestV1,
+        store: ThreadRuntimeBindingStore,
+        providers: TrustedProviderSet,
+        model_provider_map: TrustedModelProviderMap,
+        attestation: AttestationWriter,
+    ) -> Self {
+        let mut state = Self::new(
+            store,
+            providers,
+            manifest.official.runtime_digest.clone(),
+            manifest.enhanced_digest(),
+            model_provider_map,
+            attestation,
+            QualificationJournal::new(
+                manifest.qualification_journal_path.clone(),
+                manifest.launch_id.clone(),
+            ),
+        );
+        state.official_codex_home = Some(manifest.official.codex_home.clone());
+        state
     }
 
     fn mark_child_exited(&mut self, plane: ExecutionPlane, reason: &str) {
@@ -1135,8 +1169,11 @@ impl BridgeState {
         self.open_turn(method, params, plane, id.as_ref());
         let loads_official_thread = plane == ExecutionPlane::OfficialCodex
             && matches!(method, "thread/resume" | "thread/fork");
-        let names_vellum_official = method == "thread/resume"
-            && child_provider_id.as_deref() == Some(crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME);
+        let resumed_on_vellum_official = (method == "thread/resume"
+            && child_provider_id.as_deref() == Some(crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME))
+        .then(|| params.get("threadId").and_then(Value::as_str))
+        .flatten()
+        .map(str::to_string);
         if let Some(child_provider_id) = child_provider_id {
             value["params"]["modelProvider"] = Value::String(child_provider_id);
         }
@@ -1144,12 +1181,19 @@ impl BridgeState {
         list_threads_of_both_vellum_providers(&mut value);
         if let (Some(id), true) = (id.as_ref(), loads_official_thread) {
             self.official_thread_loads.insert(id_key(id));
-            if names_vellum_official {
-                let mut retry = value.clone();
-                if let Some(params) = retry.get_mut("params").and_then(Value::as_object_mut) {
+            if let Some(thread_id) = resumed_on_vellum_official {
+                let mut unnamed = value.clone();
+                if let Some(params) = unnamed.get_mut("params").and_then(Value::as_object_mut) {
                     params.remove("modelProvider");
                 }
-                self.official_resume_retries.insert(id_key(id), retry);
+                self.official_resume_retries.insert(
+                    id_key(id),
+                    OfficialResumeRetry {
+                        thread_id,
+                        named: Some(value.clone()),
+                        unnamed,
+                    },
+                );
             }
         }
         if let (Some(id), Some(pending)) = (id.as_ref(), pending) {
@@ -1404,13 +1448,51 @@ impl BridgeState {
                     if refuses_switch_from_builtin_openai(&value) {
                         // Every other entry for this id stays: the resent
                         // request's answer settles the pending binding.
+                        let reason = match retry.named {
+                            Some(named) => match self.move_thread_provider(
+                                &retry.thread_id,
+                                BUILTIN_OPENAI_PROVIDER,
+                                crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME,
+                            ) {
+                                Ok(()) => {
+                                    self.official_resume_retries.insert(
+                                        key,
+                                        OfficialResumeRetry {
+                                            thread_id: retry.thread_id,
+                                            named: None,
+                                            unnamed: retry.unnamed,
+                                        },
+                                    );
+                                    return Ok(vec![BridgeAction::ToChild(
+                                        ExecutionPlane::OfficialCodex,
+                                        named,
+                                    )]);
+                                }
+                                Err(error) => format!("could not move it to vellum-official: {error}"),
+                            },
+                            // Codex read the provider from somewhere other than
+                            // the row, so put the row back to what it serves.
+                            None => match self.move_thread_provider(
+                                &retry.thread_id,
+                                crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME,
+                                BUILTIN_OPENAI_PROVIDER,
+                            ) {
+                                Ok(()) => "was still refused after the move; moved it back".into(),
+                                Err(error) => format!(
+                                    "was still refused after the move, and moving it back failed: {error}"
+                                ),
+                            },
+                        };
                         self.journal.record_rejected(
                             "thread/resume",
-                            "official keeps a pre-Vellum thread on the built-in openai table; resent without a provider",
+                            format!(
+                                "pre-Vellum thread {}: {reason}; resent on its saved table",
+                                retry.thread_id
+                            ),
                         );
                         return Ok(vec![BridgeAction::ToChild(
                             ExecutionPlane::OfficialCodex,
-                            retry,
+                            retry.unnamed,
                         )]);
                     }
                 }
@@ -1492,6 +1574,23 @@ impl BridgeState {
             }
         }
         Ok(vec![BridgeAction::ToClient(value)])
+    }
+
+    /// Move a thread's saved provider and journal the change.
+    fn move_thread_provider(
+        &mut self,
+        thread_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), String> {
+        let codex_home = self
+            .official_codex_home
+            .as_deref()
+            .ok_or("the Official CODEX_HOME is unknown")?;
+        let database = move_saved_thread_provider(codex_home, thread_id, from, to)?;
+        self.journal
+            .record_thread_provider_moved(thread_id, from, to, &database);
+        Ok(())
     }
 
     fn route_desktop_backend_to_relay(&self, response: &mut Value) {
@@ -1729,9 +1828,14 @@ impl BridgeState {
 /// change this thread's model provider from `openai` to `vellum-official` on
 /// resume"), which Desktop shows as a broken config.toml, and no App Server
 /// method rewrites a thread's saved table. Earlier cores did move the thread,
-/// so the bridge still names Vellum's table first and resends without one
-/// only on this refusal. Such a thread then runs straight to OpenAI on the
-/// account Desktop is signed in to; Vellum's account choice does not reach it.
+/// so the bridge still names Vellum's table first.
+///
+/// On this refusal the bridge moves the thread's saved provider in Codex's
+/// state database (see `move_saved_thread_provider`) and asks again, so the
+/// thread joins Vellum's account choice and quota pool like any thread started
+/// under Vellum. If the move fails, or Official still refuses, it resends
+/// without a provider: the thread then resumes on `openai` and runs straight
+/// to OpenAI on the account Desktop is signed in to.
 fn refuses_switch_from_builtin_openai(response: &Value) -> bool {
     let refusal = format!(
         "Cannot change this thread's model provider from `{BUILTIN_OPENAI_PROVIDER}` to `{}` on resume",
@@ -1741,6 +1845,60 @@ fn refuses_switch_from_builtin_openai(response: &Value) -> bool {
         .pointer("/error/message")
         .and_then(Value::as_str)
         .is_some_and(|message| message.contains(&refusal))
+}
+
+/// Move one thread's saved provider in Codex's state database, the record
+/// resume reads before the rollout.
+///
+/// Only the `threads` row changes. The rollout's session metadata keeps the
+/// old provider: Codex indexes thread history by byte offsets into the rollout,
+/// so rewriting its first line would shift every later offset. Should Codex
+/// ever rebuild the row from the rollout, the thread is back on `openai` and
+/// the bridge's fallback opens it there.
+///
+/// Codex versions the database file name (`state_<n>.sqlite`) and serves the
+/// newest, so only that one is changed, and only from the expected provider.
+/// The file is opened for writing but never created, and a busy timeout lets
+/// the running Official child finish its own write first.
+fn move_saved_thread_provider(
+    codex_home: &Path,
+    thread_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<PathBuf, String> {
+    let database = std::fs::read_dir(codex_home)
+        .map_err(|error| format!("cannot list {}: {error}", codex_home.display()))?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = name
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse::<u32>()
+                .ok()?;
+            Some((version, entry.path()))
+        })
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, path)| path)
+        .ok_or("no Codex state database")?;
+    let connection = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("cannot open the state database: {error}"))?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|error| error.to_string())?;
+    let moved = connection
+        .execute(
+            "UPDATE threads SET model_provider = ?1 WHERE id = ?2 AND model_provider = ?3",
+            rusqlite::params![to, thread_id, from],
+        )
+        .map_err(|error| format!("cannot update the thread: {error}"))?;
+    if moved != 1 {
+        return Err(format!("no thread {thread_id} saved on {from}"));
+    }
+    Ok(database)
 }
 
 /// `thread/list` without a provider filter lists only the provider the
