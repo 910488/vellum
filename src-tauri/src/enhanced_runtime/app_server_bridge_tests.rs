@@ -2031,3 +2031,78 @@ fn a_thread_that_cannot_be_moved_or_is_still_refused_opens_on_its_saved_table() 
     );
     assert_eq!(saved_provider(&home, 4, "legacy-thread"), "openai");
 }
+
+/// Desktop offers a model as soon as Vellum republishes the catalog. The
+/// bridge started before that must route it once Vellum has moved the
+/// launch's map, instead of refusing every new thread until a restart.
+#[test]
+fn a_model_ticked_after_the_bridge_started_routes_once_the_launch_map_moves() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = state(&temp);
+    let map_path = temp.path().join("model-provider-map.json");
+    let mut map = TrustedModelProviderMap::default();
+    map.models.insert(
+        "vlm-qwen-fast".into(),
+        ModelProviderRoute {
+            provider_id: "qwen".into(),
+            child_provider_id: "vellum".into(),
+        },
+    );
+    map.write(&map_path).unwrap();
+    let official = temp.path().join("official.exe");
+    std::fs::write(&official, b"official").unwrap();
+    let manifest = |launch_id: &str, map_sha256: String| LaunchManifestV1 {
+        schema_version: super::super::launch_manifest::LAUNCH_MANIFEST_SCHEMA_VERSION,
+        launch_id: launch_id.into(),
+        created_at: 1,
+        official: RuntimeBinaryIdentity {
+            artifact_sha256: "sha256:official".into(),
+            executable: official.clone(),
+            runtime_digest: "official-digest".into(),
+            codex_home: temp.path().join("home"),
+        },
+        enhanced: None,
+        model_provider_map_sha256: map_sha256,
+        model_provider_map_path: map_path.clone(),
+        binding_db: temp.path().join("bindings.sqlite"),
+        official_provider_ids: vec!["openai".into()],
+        third_party_provider_ids: vec!["qwen".into()],
+        feature_profile: super::super::FEATURE_DEFAULTS_MVP.into(),
+        enhanced_commit: String::new(),
+        attestation_path: temp.path().join("attestation.json"),
+        qualification_journal_path: temp.path().join("journal.jsonl"),
+        relay: None,
+        official_successors: Vec::new(),
+        official_helpers: Vec::new(),
+    };
+    let manifest_path = temp.path().join("launch-manifest.json");
+    state.launch_manifest_path = Some(manifest_path.clone());
+    state.launch_id = "launch-test".into();
+    state.model_provider_map_sha256 = "sha256:map".into();
+    let start = r#"{"id":1,"method":"thread/start","params":{"model":"vlm-qwen-fast"}}"#;
+
+    // Another launch's map, or a file that is not the one the manifest names,
+    // is never taken.
+    let real = super::super::launch_manifest::sha256_file(&map_path).unwrap();
+    manifest("launch-other", real.clone())
+        .write(&manifest_path)
+        .unwrap();
+    assert!(matches!(
+        state.on_client_line(start),
+        Err(BridgeError::MissingRoutingAuthority)
+    ));
+    manifest("launch-test", "sha256:not-this-file".into())
+        .write(&manifest_path)
+        .unwrap();
+    assert!(matches!(
+        state.on_client_line(start),
+        Err(BridgeError::MissingRoutingAuthority)
+    ));
+
+    manifest("launch-test", real).write(&manifest_path).unwrap();
+    let actions = state.on_client_line(start).unwrap();
+    assert!(matches!(
+        &actions[0],
+        BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, _)
+    ));
+}
