@@ -3158,8 +3158,22 @@ async fn probe_effort_value(
     // cold-start reasoning that motivates `STREAMING_PROBE_TIMEOUT_SECS`
     // elsewhere in this file.
     let timeout = streaming_probe_timeout(v1);
+    let started = std::time::Instant::now();
     let result = post_json_with_timeout(client, &url, api_key, body, Some(timeout)).await;
-    classify_effort_candidate(&result)
+    let outcome = classify_effort_candidate(&result);
+    // The stored verdict collapses a 429, a 5xx and a timeout into one
+    // "provider_error", which is not enough to tell why a re-check that
+    // passed before now fails. Status and timing only; never the body.
+    let observed = match &result {
+        Ok((status, _, _)) => status.to_string(),
+        Err(error) if error.to_string().contains("timed out") => "timeout".into(),
+        Err(_) => "network_error".into(),
+    };
+    log::info!(
+        "[Probe] effort request model={model} transport={transport:?} effort={effort} observed={observed} outcome={outcome:?} ms={}",
+        started.elapsed().as_millis()
+    );
+    outcome
 }
 
 /// Pulls together whatever generated text a response carries — reasoning

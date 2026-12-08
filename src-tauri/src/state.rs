@@ -2174,6 +2174,23 @@ fn merge_capability_probe_update(
         .context_window
         .or_else(|| placeholder.and_then(|value| value.context_window))
         .or(existing.context_window);
+    // Same rule for Effort. An inconclusive run proves nothing -- a free
+    // endpoint that times out on one of the probe's requests lands here --
+    // yet it replaced levels an earlier run had verified, so a "re-check"
+    // took the reasoning picker away from a model that was working. Keep the
+    // verified levels; the attempt itself is still recorded below.
+    if fresh.effort_probe_status == crate::model::EffortProbeStatus::Indeterminate
+        && existing.effort_probe_status == crate::model::EffortProbeStatus::Supported
+        && !existing.reasoning_efforts.is_empty()
+    {
+        merged.reasoning_efforts = existing.reasoning_efforts.clone();
+        merged.default_reasoning_effort = existing.default_reasoning_effort.clone();
+        merged.reasoning_effort_transport = existing.reasoning_effort_transport;
+        merged.effort_probe_version = existing.effort_probe_version;
+        merged.effort_probed_at = existing.effort_probed_at;
+        merged.effort_probe_status = existing.effort_probe_status;
+        merged.effort_probe_issue = existing.effort_probe_issue.clone();
+    }
     merged.probe_issue = fresh.probe_issue.clone();
     merged.probe_attempts = fresh.probe_attempts.clone();
     merged.last_probe_failed = fresh.last_probe_failed;
@@ -3920,6 +3937,81 @@ mod tests {
     /// re-probe that only actually verified some of a route's selected
     /// models (the rest were not targeted this round, or their probe
     /// failed) must never blank out the models it did not touch.
+    #[test]
+    fn an_inconclusive_effort_recheck_keeps_the_levels_already_verified() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir(temp.path().to_path_buf());
+        let route_id = zen_route_for_merge_tests(&state, vec!["deepseek"]);
+        let verified = ModelCapability {
+            model: "deepseek".into(),
+            wire: Some(WireFormat::Chat),
+            tool_calling: Some(true),
+            probe_version: Some(crate::probe::HARNESS_PROBE_VERSION),
+            reasoning_efforts: vec!["low".into(), "high".into(), "max".into()],
+            reasoning_effort_transport: crate::model::ReasoningEffortTransport::ChatField,
+            effort_probe_version: Some(crate::probe::EFFORT_PROBE_VERSION),
+            effort_probed_at: Some(1),
+            effort_probe_status: crate::model::EffortProbeStatus::Supported,
+            ..Default::default()
+        };
+        assert!(state.replace_route_model_capability(&route_id, verified));
+
+        assert!(state.replace_route_model_capability(
+            &route_id,
+            ModelCapability {
+                model: "deepseek".into(),
+                wire: Some(WireFormat::Chat),
+                tool_calling: Some(true),
+                probe_version: Some(crate::probe::HARNESS_PROBE_VERSION),
+                effort_probe_status: crate::model::EffortProbeStatus::Indeterminate,
+                effort_probe_issue: Some("provider_error".into()),
+                ..Default::default()
+            },
+        ));
+        let kept = state
+            .routes()
+            .into_iter()
+            .find(|route| route.id == route_id)
+            .unwrap()
+            .model_capabilities
+            .into_iter()
+            .find(|capability| capability.model == "deepseek")
+            .unwrap();
+        assert_eq!(kept.reasoning_efforts, vec!["low", "high", "max"]);
+        assert_eq!(
+            kept.effort_probe_status,
+            crate::model::EffortProbeStatus::Supported
+        );
+        assert_eq!(
+            kept.reasoning_effort_transport,
+            crate::model::ReasoningEffortTransport::ChatField
+        );
+
+        // A conclusive answer still replaces them.
+        assert!(state.replace_route_model_capability(
+            &route_id,
+            ModelCapability {
+                model: "deepseek".into(),
+                wire: Some(WireFormat::Chat),
+                tool_calling: Some(true),
+                probe_version: Some(crate::probe::HARNESS_PROBE_VERSION),
+                effort_probe_version: Some(crate::probe::EFFORT_PROBE_VERSION),
+                effort_probe_status: crate::model::EffortProbeStatus::Unsupported,
+                ..Default::default()
+            },
+        ));
+        let replaced = state
+            .routes()
+            .into_iter()
+            .find(|route| route.id == route_id)
+            .unwrap()
+            .model_capabilities
+            .into_iter()
+            .find(|capability| capability.model == "deepseek")
+            .unwrap();
+        assert!(replaced.reasoning_efforts.is_empty());
+    }
+
     #[test]
     fn merge_route_probe_result_keeps_last_known_good_for_untargeted_models() {
         let temp = tempfile::tempdir().unwrap();
