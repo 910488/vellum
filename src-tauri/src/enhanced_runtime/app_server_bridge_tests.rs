@@ -2106,3 +2106,139 @@ fn a_model_ticked_after_the_bridge_started_routes_once_the_launch_map_moves() {
         BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, _)
     ));
 }
+
+fn codex_home_with_saved_models(
+    temp: &tempfile::TempDir,
+    threads: &[(&str, &str, &str)],
+) -> PathBuf {
+    let home = temp.path().join("codex-home-models");
+    std::fs::create_dir_all(&home).unwrap();
+    let connection = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT NOT NULL, model TEXT)",
+        )
+        .unwrap();
+    for (id, provider, model) in threads {
+        connection
+            .execute(
+                "INSERT INTO threads VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, provider, model],
+            )
+            .unwrap();
+    }
+    home
+}
+
+fn refuse_switch_from(state: &mut BridgeState, id: u64, saved: &str) -> Vec<BridgeAction> {
+    state
+        .on_child_line(
+            ExecutionPlane::OfficialCodex,
+            &json!({"id": id, "error": {"code": -32600, "message": format!(
+                "Cannot change this thread's model provider from `{saved}` to `vellum-official` on resume."
+            )}})
+            .to_string(),
+        )
+        .unwrap()
+}
+
+/// A third-party thread the bridge never bound (started by the Codex CLI, or
+/// any client other than Desktop) arrives as a bare resume and was sent to
+/// Official on `vellum-official`. Codex refused, and Desktop could never open
+/// the thread. The bridge now resumes it on the route of the model it was
+/// saved with.
+#[test]
+fn an_unbound_third_party_thread_resumes_on_the_route_it_was_saved_under() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = state(&temp);
+    state.model_provider_map.models.insert(
+        "vlm-qwen-fast".into(),
+        ModelProviderRoute {
+            provider_id: "qwen".into(),
+            child_provider_id: "vellum".into(),
+        },
+    );
+    state.official_codex_home = Some(codex_home_with_saved_models(
+        &temp,
+        &[("cli-thread", "vellum", "vlm-qwen-fast")],
+    ));
+
+    let first = state
+        .on_client_line(r#"{"id":9,"method":"thread/resume","params":{"threadId":"cli-thread"}}"#)
+        .unwrap();
+    assert!(matches!(
+        &first[0],
+        BridgeAction::ToChild(ExecutionPlane::OfficialCodex, request)
+            if request["params"]["modelProvider"] == "vellum-official"
+    ));
+
+    let resent = refuse_switch_from(&mut state, 9, "vellum");
+    assert_eq!(
+        resent,
+        vec![BridgeAction::ToChild(
+            ExecutionPlane::EnhancedCodex,
+            json!({
+                "id": 9,
+                "method": "thread/resume",
+                "params": {
+                    "threadId": "cli-thread",
+                    "model": "vlm-qwen-fast",
+                    "modelProvider": "vellum"
+                }
+            })
+        )]
+    );
+
+    let resumed =
+        json!({"id": 9, "result": {"thread": {"id": "cli-thread", "modelProvider": "vellum"}}});
+    assert_eq!(
+        state
+            .on_child_line(ExecutionPlane::EnhancedCodex, &resumed.to_string())
+            .unwrap(),
+        vec![BridgeAction::ToClient(resumed)]
+    );
+    let binding = state.store.get("cli-thread").unwrap().unwrap();
+    assert_eq!(binding.provider_id, "qwen");
+    assert_eq!(binding.model_id, "vlm-qwen-fast");
+}
+
+/// Without a route for the saved model there is nothing trusted to resume the
+/// thread on, so Desktop gets the refusal exactly as before. The same holds
+/// when the route serves a different table than the one the thread is on.
+#[test]
+fn an_unbound_thread_whose_saved_model_has_no_matching_route_keeps_the_refusal() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = state(&temp);
+    state.model_provider_map.models.insert(
+        "vlm-qwen-fast".into(),
+        ModelProviderRoute {
+            provider_id: "qwen".into(),
+            child_provider_id: "vellum".into(),
+        },
+    );
+    state.official_codex_home = Some(codex_home_with_saved_models(
+        &temp,
+        &[
+            ("unmapped-thread", "vellum", "vlm-gone"),
+            ("other-table-thread", "elsewhere", "vlm-qwen-fast"),
+        ],
+    ));
+
+    for (id, thread, saved) in [
+        (11, "unmapped-thread", "vellum"),
+        (12, "other-table-thread", "elsewhere"),
+    ] {
+        state
+            .on_client_line(
+                &json!({"id": id, "method": "thread/resume", "params": {"threadId": thread}})
+                    .to_string(),
+            )
+            .unwrap();
+        let answer = refuse_switch_from(&mut state, id, saved);
+        assert!(
+            matches!(&answer[..], [BridgeAction::ToClient(value)] if value.get("error").is_some()),
+            "{thread}: {answer:?}"
+        );
+        assert!(state.store.get(thread).unwrap().is_none());
+    }
+}

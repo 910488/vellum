@@ -1264,6 +1264,87 @@ impl BridgeState {
         Ok(vec![BridgeAction::ToChild(plane, value)])
     }
 
+    /// A thread saved on a third-party table that this bridge never bound --
+    /// one started by the Codex CLI, or by anything other than Desktop --
+    /// reaches the bridge as a bare `thread/resume` with neither a model nor a
+    /// provider. That is the shape of a pre-Vellum Official thread, so it was
+    /// sent to Official on `vellum-official`, and Codex refused: "Cannot change
+    /// this thread's model provider from `vellum` to `vellum-official`".
+    /// Desktop showed 無法繼續對話 and the thread could never be opened.
+    ///
+    /// The refusal names the table the thread is saved on. The model saved
+    /// with it is read from Codex's state database (read-only), and the request
+    /// is routed again exactly as if Desktop had named that model, so the
+    /// trusted map, the plane and every provider check apply unchanged. It is
+    /// resent only when that route serves the very table the thread is saved
+    /// on; otherwise the refusal goes back to Desktop as before.
+    fn resume_on_saved_third_party_route(
+        &mut self,
+        key: &str,
+        retry: &OfficialResumeRetry,
+        response: &Value,
+    ) -> Result<Option<BridgeAction>, BridgeError> {
+        let Some(saved_provider) = refused_switch_from(response) else {
+            return Ok(None);
+        };
+        if saved_provider == BUILTIN_OPENAI_PROVIDER
+            || saved_provider == crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME
+        {
+            return Ok(None);
+        }
+        let Some(codex_home) = self.official_codex_home.clone() else {
+            return Ok(None);
+        };
+        let saved_model = match saved_thread_model(&codex_home, &retry.thread_id, &saved_provider) {
+            Ok(model) => model,
+            Err(reason) => {
+                self.journal.record_rejected(
+                    "thread/resume",
+                    format!(
+                        "thread {} saved on {saved_provider}: {reason}",
+                        retry.thread_id
+                    ),
+                );
+                return Ok(None);
+            }
+        };
+        let mut request = retry.unnamed.clone();
+        request["params"]["model"] = Value::String(saved_model.clone());
+        let params = request["params"].clone();
+        self.follow_model_provider_map(&params);
+        let (plane, pending, child_provider_id) = match self.route_method("thread/resume", &params)
+        {
+            Ok((plane, Some(pending), Some(child))) if child == saved_provider => {
+                (plane, pending, child)
+            }
+            _ => {
+                self.journal.record_rejected(
+                    "thread/resume",
+                    format!(
+                        "thread {} saved on {saved_provider} with model {saved_model}: no route serves that table",
+                        retry.thread_id
+                    ),
+                );
+                return Ok(None);
+            }
+        };
+        self.ensure_plane_available(plane)?;
+        request["params"]["modelProvider"] = Value::String(child_provider_id);
+        normalize_enhanced_guardian_config(plane, &mut request);
+        if plane != ExecutionPlane::OfficialCodex {
+            self.official_thread_loads.remove(key);
+        }
+        self.pending_bindings.insert(key.to_string(), pending);
+        self.journal.record_rejected(
+            "thread/resume",
+            format!(
+                "unbound thread {} saved on {saved_provider}: resent on the route for {saved_model}",
+                retry.thread_id
+            ),
+        );
+        Ok(Some(BridgeAction::ToChild(plane, request)))
+    }
+
     fn route_client_response(
         &mut self,
         mut value: Value,
@@ -1507,6 +1588,11 @@ impl BridgeState {
             let key = id_key(id);
             if plane == ExecutionPlane::OfficialCodex {
                 if let Some(retry) = self.official_resume_retries.remove(&key) {
+                    if let Some(resent) =
+                        self.resume_on_saved_third_party_route(&key, &retry, &value)?
+                    {
+                        return Ok(vec![resent]);
+                    }
                     if refuses_switch_from_builtin_openai(&value) {
                         // Every other entry for this id stays: the resent
                         // request's answer settles the pending binding.
@@ -1898,6 +1984,68 @@ impl BridgeState {
 /// under Vellum. If the move fails, or Official still refuses, it resends
 /// without a provider: the thread then resumes on `openai` and runs straight
 /// to OpenAI on the account Desktop is signed in to.
+/// The table a thread is saved on, when Official refused to resume it on
+/// `vellum-official`.
+fn refused_switch_from(response: &Value) -> Option<String> {
+    let message = response.pointer("/error/message").and_then(Value::as_str)?;
+    let rest = message
+        .split("Cannot change this thread's model provider from `")
+        .nth(1)?;
+    let (from, rest) = rest.split_once('`')?;
+    let expected_tail = format!(
+        " to `{}` on resume",
+        crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME
+    );
+    (rest.starts_with(&expected_tail) && !from.is_empty()).then(|| from.to_string())
+}
+
+/// The model a thread was last saved with, read from the newest Codex state
+/// database without writing to it. Only a row still on `provider` counts.
+fn saved_thread_model(
+    codex_home: &Path,
+    thread_id: &str,
+    provider: &str,
+) -> Result<String, String> {
+    let database = newest_state_database(codex_home)?;
+    let connection = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("cannot open the state database: {error}"))?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|error| error.to_string())?;
+    connection
+        .query_row(
+            "SELECT model FROM threads WHERE id = ?1 AND model_provider = ?2",
+            rusqlite::params![thread_id, provider],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .map_err(|error| format!("no saved row: {error}"))?
+        .filter(|model| !model.trim().is_empty())
+        .ok_or_else(|| "no saved model".to_string())
+}
+
+/// Codex versions its state database file name (`state_<n>.sqlite`) and
+/// serves the newest.
+fn newest_state_database(codex_home: &Path) -> Result<PathBuf, String> {
+    std::fs::read_dir(codex_home)
+        .map_err(|error| format!("cannot list {}: {error}", codex_home.display()))?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = name
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse::<u32>()
+                .ok()?;
+            Some((version, entry.path()))
+        })
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, path)| path)
+        .ok_or_else(|| "no Codex state database".to_string())
+}
+
 fn refuses_switch_from_builtin_openai(response: &Value) -> bool {
     let refusal = format!(
         "Cannot change this thread's model provider from `{BUILTIN_OPENAI_PROVIDER}` to `{}` on resume",
@@ -1928,21 +2076,7 @@ fn move_saved_thread_provider(
     from: &str,
     to: &str,
 ) -> Result<PathBuf, String> {
-    let database = std::fs::read_dir(codex_home)
-        .map_err(|error| format!("cannot list {}: {error}", codex_home.display()))?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let version = name
-                .strip_prefix("state_")?
-                .strip_suffix(".sqlite")?
-                .parse::<u32>()
-                .ok()?;
-            Some((version, entry.path()))
-        })
-        .max_by_key(|(version, _)| *version)
-        .map(|(_, path)| path)
-        .ok_or("no Codex state database")?;
+    let database = newest_state_database(codex_home)?;
     let connection = rusqlite::Connection::open_with_flags(
         &database,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
