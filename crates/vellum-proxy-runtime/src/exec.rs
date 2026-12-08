@@ -6929,7 +6929,8 @@ impl ProxyRuntime {
             let mut search_session = SearchLoopSession::new(web_search_enabled, search_tool_loop_limit);
             let mut utf8 = String::new();
             let mut remainder = Vec::new();
-            let mut adapter = ChatSseAdapter::new_with_request(model.clone(), &request_body);
+            let mut adapter = ChatSseAdapter::new_with_request(model.clone(), &request_body)
+                .with_input_estimate(&dispatch_body);
             let mut delta_observer = crate::live_attribution::StreamDeltaObserver::new();
             let stream_requested =
                 request_body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -7203,7 +7204,8 @@ impl ProxyRuntime {
                         source = next.body;
                         utf8.clear();
                         remainder.clear();
-                        adapter = ChatSseAdapter::new_with_request(model.clone(), &request_body);
+                        adapter = ChatSseAdapter::new_with_request(model.clone(), &request_body)
+                            .with_input_estimate(&dispatch_body);
                         continue 'hops;
                     }
                     Err(error) => {
@@ -7264,7 +7266,8 @@ impl ProxyRuntime {
                                 adapter = ChatSseAdapter::new_with_request(
                                     model.clone(),
                                     &request_body,
-                                );
+                                )
+                                .with_input_estimate(&dispatch_body);
                                 continue 'hops;
                             }
                             Err(error) => {

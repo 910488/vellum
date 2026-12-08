@@ -926,6 +926,11 @@ fn normalized_usage(usage: Option<&Value>) -> Option<Value> {
     }))
 }
 
+/// ~4 bytes per token, the same yardstick `compaction::estimate_tokens` uses.
+fn estimate_text_tokens(text: &str) -> u64 {
+    (text.len() as u64).div_ceil(4)
+}
+
 fn insert_normalized_usage(response: &mut Value, usage: Option<&Value>) {
     let Some(usage) = normalized_usage(usage) else {
         return;
@@ -950,6 +955,10 @@ pub struct ChatSseAdapter {
     text: String,
     reasoning: String,
     usage: Option<Value>,
+    /// What the turn's input would cost, measured from the body sent upstream.
+    /// Used only when the provider never reports usage — see
+    /// [`ChatSseAdapter::reported_usage`].
+    input_estimate: Option<u64>,
     content_filter: ModelContentFilter,
     tool_context: CodexToolContext,
     namespace_context: NamespaceToolContext,
@@ -1161,6 +1170,45 @@ impl ChatSseAdapter {
         )
     }
 
+    /// Lets the completion carry an estimate when the provider sends no usage.
+    ///
+    /// Some Chat servers ignore `stream_options.include_usage` for some models
+    /// and end the stream without a usage chunk. Codex then has no token count
+    /// for the turn at all: Desktop hides the context-window ring, and since
+    /// auto-compaction is driven by the same count, the thread grows until the
+    /// provider rejects it. A coarse estimate keeps both working; a real usage
+    /// chunk, whenever one arrives, still wins.
+    pub fn with_input_estimate(mut self, upstream_body: &Value) -> Self {
+        self.input_estimate = Some(crate::compaction::estimate_json_tokens(upstream_body));
+        self
+    }
+
+    /// The provider's usage, or the estimate when the provider sent none.
+    fn reported_usage(&self) -> Option<Value> {
+        if let Some(usage) = self.usage.as_ref() {
+            return Some(usage.clone());
+        }
+        let input_tokens = self.input_estimate?;
+        let reasoning_tokens = estimate_text_tokens(&self.reasoning);
+        let output_tokens = estimate_text_tokens(&self.text)
+            .saturating_add(reasoning_tokens)
+            .saturating_add(
+                self.tool_calls
+                    .values()
+                    .map(|call| {
+                        estimate_text_tokens(&call.name) + estimate_text_tokens(&call.arguments)
+                    })
+                    .sum::<u64>(),
+            );
+        Some(json!({
+            "input_tokens": input_tokens,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": output_tokens,
+            "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
+            "total_tokens": input_tokens.saturating_add(output_tokens)
+        }))
+    }
+
     fn new_with_context(
         model: impl Into<String>,
         tool_context: CodexToolContext,
@@ -1181,6 +1229,7 @@ impl ChatSseAdapter {
             text: String::new(),
             reasoning: String::new(),
             usage: None,
+            input_estimate: None,
             content_filter: ModelContentFilter::default(),
             tool_context,
             namespace_context,
@@ -1650,8 +1699,8 @@ impl ChatSseAdapter {
                     "message": "Upstream model ended without a native tool call or user-visible answer"
                 }
             });
-            if let (Some(object), Some(usage)) = (response.as_object_mut(), self.usage.as_ref()) {
-                object.insert("usage".into(), usage.clone());
+            if let (Some(object), Some(usage)) = (response.as_object_mut(), self.reported_usage()) {
+                object.insert("usage".into(), usage);
             }
             events.push(self.event(json!({
                 "type": "response.failed",
@@ -1763,8 +1812,8 @@ impl ChatSseAdapter {
             "output": output,
             "store": false
         });
-        if let (Some(object), Some(usage)) = (response.as_object_mut(), self.usage.as_ref()) {
-            object.insert("usage".into(), usage.clone());
+        if let (Some(object), Some(usage)) = (response.as_object_mut(), self.reported_usage()) {
+            object.insert("usage".into(), usage);
         }
         response
     }
@@ -1934,6 +1983,42 @@ mod tests {
         );
 
         assert!(adapter.completed_response().get("usage").is_none());
+    }
+
+    /// A provider that ignores `include_usage` must not leave Codex without a
+    /// token count: Desktop's context ring and auto-compaction both read it.
+    #[test]
+    fn a_stream_without_provider_usage_reports_an_estimate_from_the_upstream_body() {
+        let upstream = json!({"input": [{"role": "user", "content": "x".repeat(4000)}]});
+        let mut adapter = ChatSseAdapter::new("third-party").with_input_estimate(&upstream);
+        adapter.push_data(
+            &json!({"choices": [{"delta": {"content": "y".repeat(400)}, "finish_reason": "stop"}]})
+                .to_string(),
+        );
+
+        let response = adapter.completed_response();
+        let usage = response.get("usage").expect("estimated usage");
+        let input = usage["input_tokens"].as_u64().unwrap();
+        assert!((1000..1100).contains(&input), "input estimate {input}");
+        assert_eq!(usage["output_tokens"], 100);
+        assert_eq!(usage["total_tokens"], input + 100);
+    }
+
+    #[test]
+    fn real_provider_usage_wins_over_the_estimate() {
+        let upstream = json!({"input": "x".repeat(4000)});
+        let mut adapter = ChatSseAdapter::new("third-party").with_input_estimate(&upstream);
+        adapter.push_data(
+            &json!({"choices": [{"delta": {"content": "4"}, "finish_reason": "stop"}]}).to_string(),
+        );
+        adapter.push_data(
+            &json!({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 1}})
+                .to_string(),
+        );
+
+        let response = adapter.completed_response();
+        assert_eq!(response["usage"]["input_tokens"], 7);
+        assert_eq!(response["usage"]["output_tokens"], 1);
     }
 
     #[test]

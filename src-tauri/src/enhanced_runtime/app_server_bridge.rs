@@ -911,6 +911,11 @@ struct BridgeState {
     official_digest: String,
     enhanced_digest: String,
     model_provider_map: TrustedModelProviderMap,
+    /// The manifest this launch was read from, re-read when a request names a
+    /// model the map does not know (see `follow_model_provider_map`).
+    launch_manifest_path: Option<PathBuf>,
+    launch_id: String,
+    model_provider_map_sha256: String,
     pending_bindings: HashMap<String, PendingBinding>,
     /// Threads whose turn the bridge has seen begin and not seen end, with the
     /// plane serving them so a child that dies takes only its own turns down.
@@ -981,6 +986,9 @@ impl BridgeState {
             official_digest,
             enhanced_digest,
             model_provider_map,
+            launch_manifest_path: None,
+            launch_id: String::new(),
+            model_provider_map_sha256: String::new(),
             pending_bindings: HashMap::new(),
             open_turns: HashMap::new(),
             turn_requests: HashMap::new(),
@@ -1022,7 +1030,60 @@ impl BridgeState {
             ),
         );
         state.official_codex_home = Some(manifest.official.codex_home.clone());
+        state.launch_manifest_path =
+            env::var_os(super::launch_manifest::LAUNCH_MANIFEST_ENV).map(PathBuf::from);
+        state.launch_id = manifest.launch_id.clone();
+        state.model_provider_map_sha256 = manifest.model_provider_map_sha256.clone();
         state
+    }
+
+    /// Picks up models enabled in Vellum after this bridge started.
+    ///
+    /// Desktop re-reads the model catalog as soon as Vellum writes it, so a
+    /// model ticked a minute ago is already in its picker. This bridge read
+    /// the map once at startup, though, and refused every `thread/start` for
+    /// that model with "requires a mapped model or trusted modelProvider"
+    /// until Desktop was restarted. Vellum now rewrites the map and its
+    /// digest in the same launch (`refresh_model_provider_map`), and this
+    /// takes the new map only when it is still this launch and the file on
+    /// disk is exactly the one the manifest names.
+    fn follow_model_provider_map(&mut self, params: &Value) {
+        let Some(model_id) = params
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.trim().is_empty())
+        else {
+            return;
+        };
+        if self.model_provider_map.resolve(model_id).is_some() {
+            return;
+        }
+        let Some(manifest_path) = self.launch_manifest_path.as_deref() else {
+            return;
+        };
+        let Ok(manifest) = LaunchManifestV1::read(manifest_path) else {
+            return;
+        };
+        if manifest.launch_id != self.launch_id
+            || manifest.model_provider_map_sha256 == self.model_provider_map_sha256
+        {
+            return;
+        }
+        let digest_matches = super::launch_manifest::sha256_file(&manifest.model_provider_map_path)
+            .is_ok_and(|actual| actual == manifest.model_provider_map_sha256);
+        if !digest_matches {
+            return;
+        }
+        let Ok(map) = TrustedModelProviderMap::read(&manifest.model_provider_map_path) else {
+            return;
+        };
+        log::info!(
+            "[Enhanced] launch {} picked up model provider map {} for {model_id}",
+            self.launch_id,
+            manifest.model_provider_map_sha256
+        );
+        self.model_provider_map = map;
+        self.model_provider_map_sha256 = manifest.model_provider_map_sha256;
     }
 
     fn mark_child_exited(&mut self, plane: ExecutionPlane, reason: &str) {
@@ -1164,6 +1225,7 @@ impl BridgeState {
             }
         }
         let params = value.get("params").unwrap_or(&Value::Null);
+        self.follow_model_provider_map(params);
         let (plane, pending, child_provider_id) = self.route_method(method, params)?;
         self.ensure_plane_available(plane)?;
         self.open_turn(method, params, plane, id.as_ref());

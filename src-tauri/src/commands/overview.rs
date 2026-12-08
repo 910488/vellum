@@ -576,6 +576,19 @@ pub(crate) fn refresh_catalog_if_running(state: &AppState) -> AppResult<()> {
                 .advertised(),
             None,
         )?;
+        // Desktop reads the catalog right away; the bridge must be able to
+        // route whatever it now offers (see `refresh_model_provider_map`).
+        match crate::enhanced_runtime::desktop_manager::refresh_model_provider_map(
+            &state.data_root(),
+            &active_routes,
+            &active_models,
+        ) {
+            Ok(true) => {
+                log::info!("[Enhanced] model provider map refreshed for the current launch")
+            }
+            Ok(false) => {}
+            Err(error) => log::warn!("[Enhanced] model provider map refresh failed: {error}"),
+        }
         let current = std::fs::read(&paths.catalog)
             .map_err(|error| AppError::Message(format!("無法讀取更新後的模型型錄：{error}")))?;
         let previous_bytes = previous

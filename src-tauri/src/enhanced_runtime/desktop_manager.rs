@@ -1257,6 +1257,59 @@ pub fn refresh_official_successors(data_root: &Path) -> Result<bool, DesktopRunt
     Ok(true)
 }
 
+/// Brings the current launch's model provider map up to date, in place.
+///
+/// Ticking a model republishes the catalog, and Desktop shows the model in its
+/// picker straight away. The map the bridge routes `thread/start` by was only
+/// written when a launch was prepared, so the new model was refused as
+/// unmapped until the next Desktop restart. Which models a launch may route is
+/// not part of what its id vouches for -- the providers and cores are -- so the
+/// launch keeps its id, and the running bridge re-reads the map the first time
+/// it is asked for a model it does not know.
+///
+/// A model on a provider the launch was not prepared with is left alone: that
+/// still takes a new launch, which the Proxy restart provides.
+pub fn refresh_model_provider_map(
+    data_root: &Path,
+    routes: &[Route],
+    models: &[ModelRoute],
+) -> Result<bool, DesktopRuntimeManagerError> {
+    let path = LaunchManifestV1::path_in(data_root);
+    let Ok(mut manifest) = LaunchManifestV1::read(&path) else {
+        return Ok(false);
+    };
+    let model_map = TrustedModelProviderMap::from_catalog(routes, models);
+    let digest = format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_vec_pretty(&model_map)?)
+    );
+    if digest == manifest.model_provider_map_sha256 {
+        return Ok(false);
+    }
+    let known_provider = |provider: &str| {
+        provider == "openai"
+            || manifest
+                .official_provider_ids
+                .iter()
+                .any(|id| id == provider)
+            || manifest
+                .third_party_provider_ids
+                .iter()
+                .any(|id| id == provider)
+    };
+    if !model_map
+        .models
+        .values()
+        .all(|route| known_provider(&route.provider_id))
+    {
+        return Ok(false);
+    }
+    model_map.write(&manifest.model_provider_map_path)?;
+    manifest.model_provider_map_sha256 = digest;
+    manifest.write(&path)?;
+    Ok(true)
+}
+
 /// Makes the manifest name the Official core its live bridge actually runs,
 /// once that is one of the launch's approved successors.
 ///
@@ -3165,6 +3218,68 @@ mod tests {
             ),
             bridge_executable: bridge,
         }
+    }
+
+    fn model_route(route_id: &str, model: &str) -> ModelRoute {
+        serde_json::from_value(serde_json::json!({
+            "catalogId": crate::catalog::stable_catalog_id(route_id, model),
+            "displayName": model,
+            "routeId": route_id,
+            "upstreamModel": model,
+            "contextWindow": null,
+            "wire": "chat",
+            "reasoning": false,
+            "streaming": true,
+        }))
+        .expect("model route fixture")
+    }
+
+    /// A model ticked while Desktop runs is in its picker at once; the launch
+    /// must be able to route it without a new launch id (and so a restart).
+    #[test]
+    fn ticking_a_model_updates_the_current_launch_map_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let before = write_minimal_launch(temp.path());
+        let routes = [route("qwen", "openAiCompatible")];
+        let models = [
+            model_route("qwen", "qwen"),
+            model_route("qwen", "qwen-fast"),
+        ];
+
+        assert!(refresh_model_provider_map(temp.path(), &routes, &models).unwrap());
+
+        let after = LaunchManifestV1::read(&LaunchManifestV1::path_in(temp.path())).unwrap();
+        assert_eq!(after.launch_id, before.launch_id);
+        assert_ne!(
+            after.model_provider_map_sha256,
+            before.model_provider_map_sha256
+        );
+        after
+            .verify_on_disk()
+            .expect("map and digest move together");
+        let map = TrustedModelProviderMap::read(&after.model_provider_map_path).unwrap();
+        let fast = crate::catalog::stable_catalog_id("qwen", "qwen-fast");
+        assert_eq!(map.resolve(&fast).unwrap().provider_id, "qwen");
+        assert!(
+            !refresh_model_provider_map(temp.path(), &routes, &models).unwrap(),
+            "an unchanged map is not rewritten"
+        );
+    }
+
+    #[test]
+    fn a_model_on_a_provider_the_launch_never_had_waits_for_a_new_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let before = write_minimal_launch(temp.path());
+        let routes = [route("other", "openAiCompatible")];
+        let models = [model_route("other", "m")];
+
+        assert!(!refresh_model_provider_map(temp.path(), &routes, &models).unwrap());
+
+        let after = LaunchManifestV1::read(&LaunchManifestV1::path_in(temp.path())).unwrap();
+        assert_eq!(
+            after.model_provider_map_sha256,
+            before.model_provider_map_sha256
+        );
     }
 
     fn write_minimal_launch(root: &Path) -> LaunchManifestV1 {

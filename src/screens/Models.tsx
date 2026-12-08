@@ -1105,16 +1105,32 @@ export function Models({
     }
     setRouteBusy(route.id);
     setError(null);
+    let probeAfter: Route | null = null;
     try {
-      setRoutes(await api.setRouteModels(route.id, selected));
+      const nextRoutes = await api.setRouteModels(route.id, selected);
+      setRoutes(nextRoutes);
       setModelRoutes(await api.listModelRoutes());
       setCatalogStatus(await api.getCatalogStatus());
       onChanged();
+      // A model ticked after the provider was added was never probed, so it
+      // went into Codex's picker with no reasoning levels and a listed (not
+      // measured) window until someone found the retry button. Probe it now.
+      const added = !current.includes(model);
+      const updated = nextRoutes.find((candidate) => candidate.id === route.id);
+      const capability = updated?.modelCapabilities?.find((entry) => entry.model === model);
+      if (
+        added &&
+        updated?.providerKind === "openAiCompatible" &&
+        capability?.probeVersion == null
+      ) {
+        probeAfter = updated;
+      }
     } catch (cause) {
       setError(t("models.ui.errors.catalogRefreshFailed", { detail: String(cause) }));
     } finally {
       setRouteBusy(null);
     }
+    if (probeAfter) await reprobeRouteModel(probeAfter, model);
   }
 
   async function saveRouteName(route: Route) {
