@@ -323,6 +323,47 @@ fn strip_client_local_compaction_pairs(
     (out, repaired, discarded_summary)
 }
 
+/// The execution-control overlays strip the previous overlay items and append
+/// the current ones. They edit the dispatched input in place, so the replay
+/// identities must follow: before this, a task closure overlay (pushed after a
+/// workspace mutation) left the input one item longer than its identities, and
+/// a task stall recovery appended in the same request failed with "input array
+/// length (61) does not match replay item identities length (60)", ending the
+/// turn as an invalid request.
+fn apply_execution_overlays(
+    execution_body: &mut Value,
+    replay: &mut ReplayContext,
+    active: Option<&crate::task_efficiency::ActiveExecutionRecovery>,
+    task_closure: Option<crate::task_efficiency::TaskClosurePhase>,
+) -> Result<(), RuntimeError> {
+    let Some(input_arr) = execution_body
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    let before = input_arr.clone();
+    // With nothing to apply, the overlays only strip the stale overlay items.
+    crate::task_efficiency::apply_active_execution_overlay(input_arr, None);
+    crate::task_efficiency::apply_task_closure_overlay(input_arr, None);
+    let stripped = input_arr.clone();
+    realign_identities_after_item_filter(replay, &before, &stripped)?;
+    crate::task_efficiency::apply_active_execution_overlay(input_arr, active);
+    crate::task_efficiency::apply_task_closure_overlay(input_arr, task_closure);
+    for item in &input_arr[stripped.len()..] {
+        let identity = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| request_item_identity(replay.item_identities.len()));
+        replay.item_identities.push(identity);
+        if replay.suffix_end != usize::MAX {
+            replay.suffix_end += 1;
+        }
+    }
+    assert_replay_aligned(input_arr.len(), replay)
+}
+
 fn realign_identities_after_item_filter(
     replay: &mut ReplayContext,
     before: &[Value],
@@ -4413,21 +4454,14 @@ impl ProxyRuntime {
                     // stripped from the dispatched body (it stays in persisted
                     // history for rebuilds) (plan §18, §26).
                     if !local_compaction_trigger {
-                        if let Some(input_arr) = execution_body
-                            .get_mut("input")
-                            .and_then(Value::as_array_mut)
-                        {
-                            let active = efficiency_state_ref
+                        apply_execution_overlays(
+                            &mut execution_body,
+                            &mut replay,
+                            efficiency_state_ref
                                 .as_ref()
-                                .and_then(|e| e.active_action_recovery.as_ref());
-                            crate::task_efficiency::apply_active_execution_overlay(
-                                input_arr, active,
-                            );
-                            crate::task_efficiency::apply_task_closure_overlay(
-                                input_arr,
-                                task_closure_overlay,
-                            );
-                        }
+                                .and_then(|e| e.active_action_recovery.as_ref()),
+                            task_closure_overlay,
+                        )?;
                     }
 
                     let has_active_action_recovery = efficiency_state_ref
@@ -16939,6 +16973,83 @@ mod tests {
         );
         assert_eq!(replay.suffix_start, 2);
         assert_eq!(replay.suffix_end, 3);
+    }
+
+    /// After a workspace mutation the task closure overlay is appended to the
+    /// dispatched input; a task stall recovery in the same request must still
+    /// find the input and its identities in lockstep.
+    #[test]
+    fn a_closure_overlay_and_a_stall_recovery_in_one_request_stay_aligned() {
+        let mut body = json!({
+            "input": [
+                {"role": "user", "content": "fix it"},
+                {"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": "*"},
+                {"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"}
+            ]
+        });
+        let mut replay = ReplayContext {
+            item_identities: vec!["req:0".into(), "req:1".into(), "req:2".into()],
+            suffix_end: 3,
+            ..Default::default()
+        };
+        apply_execution_overlays(
+            &mut body,
+            &mut replay,
+            None,
+            Some(crate::task_efficiency::TaskClosurePhase::VerifyAndFinish),
+        )
+        .unwrap();
+        assert_eq!(
+            replay.item_identities,
+            vec![
+                "req:0".to_string(),
+                "req:1".to_string(),
+                "req:2".to_string(),
+                "synthetic:task_closure:verify_and_finish".to_string(),
+            ]
+        );
+        crate::replay::append_synthetic_replay_item(
+            &mut body,
+            &mut replay,
+            json!({"type": "message", "role": "developer", "id": "synthetic:task_stall_recovery:1", "content": "stop"}),
+            "synthetic:task_stall_recovery:1".into(),
+        )
+        .unwrap();
+        assert_eq!(replay.item_identities.len(), 5);
+        assert_eq!(replay.suffix_end, 5);
+    }
+
+    /// Replacing one overlay with the next keeps the length but changes the
+    /// item; the kept items keep their identities and the new overlay gets its own.
+    #[test]
+    fn replacing_an_overlay_reassigns_only_the_overlay_identity() {
+        let mut body = json!({
+            "input": [
+                {"role": "user", "content": "fix it"},
+                {"type": "message", "role": "developer", "id": "synthetic:task_closure:verify_and_finish", "content": "x"},
+                {"type": "function_call_output", "call_id": "c2", "output": "passed"}
+            ]
+        });
+        let mut replay = ReplayContext {
+            item_identities: vec!["req:0".into(), "journal:closure".into(), "req:2".into()],
+            suffix_end: 3,
+            ..Default::default()
+        };
+        apply_execution_overlays(
+            &mut body,
+            &mut replay,
+            None,
+            Some(crate::task_efficiency::TaskClosurePhase::FinishAfterValidation),
+        )
+        .unwrap();
+        assert_eq!(
+            replay.item_identities,
+            vec![
+                "req:0".to_string(),
+                "req:2".to_string(),
+                "synthetic:task_closure:finish_after_validation".to_string(),
+            ]
+        );
     }
 
     #[test]
