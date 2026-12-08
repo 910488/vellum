@@ -17904,7 +17904,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canonical_v2_default_investigation_recovery_reaches_upstream_request() {
+    /// Investigation recovery is observational by default: five failed
+    /// probes for the same question are recorded, and the model sees nothing
+    /// Vellum did not receive from Codex.
+    async fn default_investigation_recovery_stays_out_of_the_upstream_request() {
         let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
             status: 200,
             headers: Vec::new(),
@@ -17967,10 +17970,10 @@ mod tests {
         let forwarded: Value = serde_json::from_slice(&recorded[0].body).unwrap();
         let forwarded_text = forwarded.to_string();
         assert!(
-            forwarded_text.contains("already investigated the same unresolved question"),
-            "the production request must include V3 recovery guidance: {forwarded_text}"
+            !forwarded_text.contains("already investigated the same unresolved question"),
+            "the default request must not carry recovery guidance: {forwarded_text}"
         );
-        assert!(forwarded_text.contains("Next action must change"));
+        assert!(!forwarded_text.contains("synthetic:investigation_recovery"));
     }
 
     #[tokio::test]

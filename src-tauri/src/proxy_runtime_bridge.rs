@@ -934,12 +934,16 @@ impl DesktopProxyRuntimeState {
         .with_subagent_identity_mode(
             vellum_proxy_runtime::SubagentIdentityMode::OfficialPreferred,
         );
-        // The exported runaway trace reached 401 provider turns and more than
-        // 150M cumulative input tokens because production left both guards in
-        // advisory shadow mode. Recovery and bounded finalization are safety
-        // behavior for production third-party routes; explicit shadow-mode
-        // evals remain observational so A/B evidence is still meaningful.
-        if !state.is_eval_mode() || state.eval_recovery_enabled() {
+        // Task stall and research sprawl recovery steer the model with
+        // injected developer messages, strip its tools for a "bounded
+        // finalization" turn, and end the turn with a 409 when it keeps going.
+        // They were tuned on traces from weaker models (a 401-turn runaway)
+        // and fire on ordinary exploration by current ones: on 2026-12-08,
+        // 45% of third-party requests were research sprawl candidates, every
+        // agent eval task was steered, and a deepseek thread was ended
+        // outright. Production leaves them observational (diagnostics only);
+        // an eval run can still opt in to measure them.
+        if state.is_eval_mode() && state.eval_recovery_enabled() {
             runtime = runtime.with_task_recovery_policies(
                 vellum_proxy_runtime::task_stall::TaskStallPolicy::recover(),
                 vellum_proxy_runtime::task_efficiency::TaskEfficiencyPolicy::recover(),
