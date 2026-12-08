@@ -257,7 +257,7 @@ impl InvestigationLedgerMode {
     pub fn from_env() -> Self {
         let raw = std::env::var("VELLUM_INVESTIGATION_LEDGER_MODE")
             .or_else(|_| std::env::var("INVESTIGATION_LEDGER_MODE"))
-            .unwrap_or_else(|_| "recover".into());
+            .unwrap_or_else(|_| "shadow".into());
         Self::parse(&raw)
     }
 
@@ -266,7 +266,7 @@ impl InvestigationLedgerMode {
             "off" => Self::Off,
             "shadow" => Self::Shadow,
             "recover" => Self::Recover,
-            _ => Self::Recover,
+            _ => Self::Shadow,
         }
     }
 
@@ -1012,10 +1012,10 @@ mod tests {
     }
 
     #[test]
-    fn ledger_mode_defaults_to_recover_and_allows_explicit_observation_modes() {
+    fn ledger_mode_defaults_to_shadow_and_recovers_only_when_asked() {
         assert_eq!(
             InvestigationLedgerMode::parse(""),
-            InvestigationLedgerMode::Recover
+            InvestigationLedgerMode::Shadow
         );
         assert_eq!(
             InvestigationLedgerMode::parse("recover"),
@@ -1031,7 +1031,7 @@ mod tests {
         );
         assert_eq!(
             InvestigationLedgerMode::parse("unexpected"),
-            InvestigationLedgerMode::Recover
+            InvestigationLedgerMode::Shadow
         );
     }
 

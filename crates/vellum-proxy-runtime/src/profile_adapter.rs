@@ -292,14 +292,6 @@ pub fn prepare_upstream_request_details(
             chat_provenance: Vec::new(),
         });
     }
-    // Some reasoning-capable Chat providers (including OpenCode DeepSeek
-    // Thinking) reject `tool_choice: "required"`. The converter adds that
-    // value as a Vellum heuristic for workspace-action prompts, so suppress
-    // only that inferred value on reasoning routes. An explicit caller choice
-    // remains authoritative and is forwarded unchanged.
-    let suppress_inferred_required_tool_choice = route.reasoning
-        && has_auto_or_missing_tool_choice(&canonical)
-        && should_require_initial_workspace_tool(&canonical);
     let (mut chat, projection) = responses_to_chat_projection(
         &canonical,
         profile,
@@ -319,13 +311,6 @@ pub fn prepare_upstream_request_details(
         replay,
     );
     let chat_provenance = projection.provenance.clone();
-    if suppress_inferred_required_tool_choice
-        && chat.get("tool_choice").and_then(Value::as_str) == Some("required")
-    {
-        chat.as_object_mut()
-            .expect("Responses-to-Chat conversion returns an object")
-            .remove("tool_choice");
-    }
     apply_provider_chat_options(route, &mut chat);
     if let Some(effort) = canonical_effort.as_deref() {
         apply_reasoning_effort_transport(&mut chat, effort, route.reasoning_effort_transport);
@@ -1914,11 +1899,11 @@ fn responses_to_chat_projection(
     });
     if !tools.is_empty() {
         converted["tools"] = Value::Array(tools);
-        if has_auto_or_missing_tool_choice(&normalized_body)
-            && should_require_initial_workspace_tool(&normalized_body)
-        {
-            converted["tool_choice"] = json!("required");
-        } else if let Some(tool_choice) = normalized_body.get("tool_choice") {
+        // The caller's choice is forwarded as is. Vellum used to force
+        // `required` on a first turn whose prompt matched action and workspace
+        // keywords, which made a question such as "explain how to fix this
+        // test" impossible to answer without a tool call.
+        if let Some(tool_choice) = normalized_body.get("tool_choice") {
             converted["tool_choice"] = normalize_chat_tool_choice(tool_choice);
         }
     }
@@ -2176,17 +2161,6 @@ fn collapse_system_messages_to_head(projection: ChatProjection) -> ChatProjectio
     collapsed
 }
 
-fn has_auto_or_missing_tool_choice(body: &Value) -> bool {
-    match body.get("tool_choice") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(choice)) => choice.eq_ignore_ascii_case("auto"),
-        Some(choice) => choice
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|choice| choice.eq_ignore_ascii_case("auto")),
-    }
-}
-
 fn normalize_chat_tool_choice(choice: &Value) -> Value {
     match choice {
         Value::Object(object) => {
@@ -2201,106 +2175,6 @@ fn normalize_chat_tool_choice(choice: &Value) -> Value {
         }
         _ => choice.clone(),
     }
-}
-
-fn should_require_initial_workspace_tool(body: &Value) -> bool {
-    let Some(input) = body.get("input") else {
-        return false;
-    };
-    let prompt = match input {
-        Value::String(prompt) => prompt.clone(),
-        Value::Array(items) => {
-            if items.iter().rev().any(|item| {
-                matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("function_call_output" | "custom_tool_call_output" | "tool_search_output")
-                )
-            }) {
-                return false;
-            }
-            items
-                .iter()
-                .rev()
-                .find(|item| item.get("role").and_then(Value::as_str) == Some("user"))
-                .and_then(|item| item.get("content"))
-                .map(crate::adapter::content_to_text)
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .unwrap_or_default()
-        }
-        _ => String::new(),
-    };
-    let lower = prompt.to_lowercase();
-    let action = [
-        "implement",
-        "create",
-        "edit",
-        "modify",
-        "fix",
-        "run",
-        "test",
-        "inspect",
-        "read",
-        "investigate",
-        "build",
-        "commit",
-        "apply",
-        "delete",
-        "remove",
-        "update",
-        "clone",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-        || [
-            "實作", "实现", "建立", "修改", "修復", "修复", "執行", "执行", "測試", "测试", "檢查",
-            "检查", "調查", "调查", "讀取", "读取", "建置", "編譯", "编译", "提交", "刪除", "删除",
-            "克隆",
-        ]
-        .iter()
-        .any(|needle| prompt.contains(needle));
-    let workspace = [
-        "file",
-        "repo",
-        "repository",
-        "project",
-        "code",
-        "test",
-        "build",
-        "workspace",
-        "directory",
-        "path",
-        "github",
-        ".py",
-        ".rs",
-        ".ts",
-        ".tsx",
-        ".js",
-        ".json",
-        ".toml",
-        ".md",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-        || [
-            "檔案",
-            "文件",
-            "專案",
-            "项目",
-            "程式碼",
-            "代码",
-            "測試",
-            "测试",
-            "目錄",
-            "目录",
-            "路徑",
-            "工作區",
-            "工作区",
-            "倉庫",
-            "仓库",
-        ]
-        .iter()
-        .any(|needle| prompt.contains(needle));
-    action && workspace
 }
 
 struct AssistantTurnAcc {
