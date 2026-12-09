@@ -776,6 +776,14 @@ fn is_explicit_effort_validation_error(body: &Value) -> bool {
         .to_ascii_lowercase();
     message.contains("unexpected reasoning effort")
         && (message.contains("supported types") || message.contains("supported values"))
+        // A llama.cpp-style server renders the model's chat template, and the
+        // template itself refuses a value it does not know with
+        // `raise_exception('Unexpected reasoning effort ' ~ ...)`. The server
+        // reports that as a 500 "Jinja Exception: Unexpected reasoning effort
+        // <value>" -- deterministic, and about the Effort value alone.
+        || message.contains("unexpected reasoning effort")
+            && (message.contains("jinja exception") || message.contains("raise_exception"))
+        || message.contains("is not supported by the chat template")
         || message.contains("invalid reasoning_effort")
             && (message.contains("supported")
                 || message.contains("allowed")
@@ -6535,6 +6543,77 @@ mod tests {
         }
     }
 
+    /// Replays what a llama.cpp-served qwen-fast answered to direct API calls
+    /// on 2026-12-09. `reasoning_effort` is read by the chat template: it
+    /// takes none/minimal/low/high/xhigh, refuses "medium" with a 400 and an
+    /// unknown value with a 500 Jinja exception. `reasoning.effort` is ignored
+    /// outright. The probe used to file the 500s under provider errors and
+    /// show "cannot verify"; the template's refusal is a clean rejection.
+    #[tokio::test]
+    async fn a_chat_template_effort_validator_is_verified_on_the_flat_field() {
+        use axum::extract::Json;
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use axum::Router;
+
+        fn refuse(status: StatusCode, message: String) -> Response {
+            (status, Json(json!({"error": {"message": message}}))).into_response()
+        }
+
+        async fn chat(Json(body): Json<Value>) -> Response {
+            let flat = body.get("reasoning_effort").and_then(Value::as_str);
+            let kwargs = body
+                .pointer("/chat_template_kwargs/reasoning_effort")
+                .and_then(Value::as_str);
+            for (value, known) in [
+                (flat, &["none", "minimal", "low", "high", "xhigh"][..]),
+                (kwargs, &["minimal", "low", "high", "xhigh"][..]),
+            ] {
+                let Some(value) = value else { continue };
+                if value == "medium" && flat.is_some() {
+                    return refuse(
+                        StatusCode::BAD_REQUEST,
+                        "reasoning_effort \"medium\" is not supported by the chat template, supported levels: low, high, xhigh".into(),
+                    );
+                }
+                if !known.contains(&value) {
+                    return refuse(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("------------ While executing CallExpression at line 100, column 24 in source: ... ^ Error: Jinja Exception: Unexpected reasoning effort {value}"),
+                    );
+                }
+            }
+            Json(json!({"choices": [{"message": {"content": "ok"}}]})).into_response()
+        }
+
+        let app = Router::new().route("/v1/chat/completions", post(chat));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let outcome = probe_reasoning_efforts(
+            &default_client().unwrap(),
+            &format!("http://{address}/v1"),
+            None,
+            "qwen-fast",
+            WireFormat::Chat,
+            EffortMetadata::default(),
+        )
+        .await;
+        server.abort();
+
+        match outcome {
+            EffortProbeOutcome::Supported {
+                levels, transport, ..
+            } => {
+                assert_eq!(transport, ReasoningEffortTransport::ChatField);
+                assert_eq!(levels, ["none", "minimal", "low", "high", "xhigh"]);
+            }
+            other => panic!("expected Supported on the flat field, got {other:?}"),
+        }
+    }
+
     /// A provider that cleanly validates and rejects every level (including
     /// the negative control) is a genuine, trustworthy "does not support
     /// Effort control" verdict -- not a probe failure.
@@ -6896,6 +6975,40 @@ mod tests {
         let diagnostic = effort_probe_diagnostic("provider_ignores_unknown_effort");
         assert!(diagnostic.contains("invalid Effort value"));
         assert!(diagnostic.contains("unlikely to change"));
+    }
+
+    /// Verbatim shapes from a llama.cpp-served qwen-fast (2026-12-09, direct
+    /// API calls): the chat template rejects an unknown value with a 500 and
+    /// an unsupported level with a 400. Neither is a provider failure.
+    #[test]
+    fn a_chat_template_refusing_the_effort_value_is_a_rejection() {
+        let invalid = Ok((
+            500,
+            json!({"error": {"message": "------------ While executing CallExpression at line 100, column 24 in source: ...low', 'off') -%}\n {{- raise_exception('Unexpected reasoning effort ' ~ reason... ^ Error: Jinja Exception: Unexpected reasoning effort __vellum_probe_invalid_effort__"}}),
+            None,
+        ));
+        assert_eq!(
+            classify_effort_candidate(&invalid),
+            EffortCandidateOutcome::Rejected
+        );
+        let unsupported = Ok((
+            400,
+            json!({"error": {"message": "reasoning_effort \"medium\" is not supported by the chat template, supported levels: low, high, xhigh"}}),
+            None,
+        ));
+        assert_eq!(
+            classify_effort_candidate(&unsupported),
+            EffortCandidateOutcome::Rejected
+        );
+        let template_crash = Ok((
+            500,
+            json!({"error": {"message": "Jinja Exception: list index out of range"}}),
+            None,
+        ));
+        assert_eq!(
+            classify_effort_candidate(&template_crash),
+            EffortCandidateOutcome::Inconclusive
+        );
     }
 
     #[test]
