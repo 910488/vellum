@@ -7029,6 +7029,15 @@ impl ProxyRuntime {
                                 .find_map(|line| strip_sse_field(line, "data"))
                                 .unwrap_or("");
                             let upstream_done = data.trim() == "[DONE]";
+                            if let Some(error) = chat_stream_error_frame(data) {
+                                let message = error.to_string();
+                                stream_error = Some(message.clone());
+                                yield ok(Bytes::from(failed_sse_event_with_category(
+                                    error.category(),
+                                    &message,
+                                )));
+                                break 'upstream;
+                            }
                             delta_observer
                                 .observe_chat_data(data, started.elapsed().as_millis() as u64);
                             let produced = adapter.push_data(data);
@@ -9547,6 +9556,53 @@ fn provider_error_from_upstream(
         crate::opencode::parse_retry_after(headers)
     };
     provider_error_for_status_with_retry(status, &message, retry_after, true)
+}
+
+/// A Chat Completions relay can accept the request (HTTP 200), open the
+/// stream, and then send the refusal as a data frame:
+/// `{"error": {"message": "...Free usage exceeded...", "type": "upstream_error"}}`.
+/// The Chat adapter reads only `choices[].delta`, so the frame was dropped and
+/// the turn ended as "Upstream model ended without a native tool call or
+/// user-visible answer", hiding the real reason (and its retry time).
+fn chat_stream_error_frame(data: &str) -> Option<RuntimeError> {
+    let value: Value = serde_json::from_str(data.trim()).ok()?;
+    let error = value.get("error")?;
+    if value
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|choices| !choices.is_empty())
+    {
+        return None;
+    }
+    let message = match error {
+        Value::String(message) => message.as_str(),
+        Value::Object(_) => error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("upstream stream error"),
+        _ => return None,
+    };
+    let lower = message.to_ascii_lowercase();
+    let quota = ["usage exceeded", "quota", "rate limit", "too many requests"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    let status = error
+        .get("code")
+        .and_then(Value::as_u64)
+        .or_else(|| error.get("status").and_then(Value::as_u64))
+        .and_then(|status| u16::try_from(status).ok())
+        .filter(|status| (400..600).contains(status));
+    Some(match status {
+        Some(status) => provider_error_for_status(status, message),
+        None if quota => provider_error_for_status(429, message),
+        None => {
+            let mut event = value.clone();
+            if error.is_string() {
+                event["error"] = json!({"message": message});
+            }
+            provider_error_from_terminal_event(&event)
+        }
+    })
 }
 
 fn provider_error_from_terminal_event(event: &Value) -> RuntimeError {
@@ -13807,6 +13863,68 @@ mod tests {
     /// Go: the first request omits replay, the provider supplies authoritative
     /// evidence that it is required, and the same route succeeds on one
     /// rebuilt request carrying the tool-bound reasoning.
+    #[tokio::test]
+    async fn chat_stream_error_frame_reaches_codex_with_its_reason() {
+        // Verbatim from the 806-2 relay on 2026-12-09: HTTP 200, then a single
+        // error frame with the OpenCode Zen free-usage refusal.
+        let frame = "data: {\"error\":{\"message\":\"\\u4e0a\\u6e38\\u62d2\\u7edd\\u8bf7\\u6c42\\uff1aFree usage exceeded, subscribe to Go\\uff0c\\u4e0a\\u6e38\\u5efa\\u8bae\\u7ea6 529 \\u5206\\u949f\\u540e\\u518d\\u8bd5\",\"type\":\"upstream_error\"}}\n\ndata: [DONE]\n\n";
+        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: frame.as_bytes().to_vec(),
+        }]));
+        let mut route = sample_route(None);
+        route.auth_kind = RuntimeAuthKind::None;
+        route.wire = RuntimeWireFormat::Chat;
+        let runtime = ProxyRuntime::new(
+            Arc::new(FixedCatalog {
+                routes: vec![route],
+            }),
+            Arc::new(MemoryCredentialProvider::new()),
+            Arc::new(UnconfiguredOfficialAuthProvider),
+            Arc::new(CountingRequestLifecycle::new()),
+            transport.clone(),
+        );
+        let response = runtime
+            .execute(
+                request(json!({
+                    "model": "vlm-test",
+                    "stream": true,
+                    "input": [{"type": "message", "role": "user", "content": "hi"}]
+                })),
+                "chat-stream-error-frame",
+            )
+            .await
+            .unwrap();
+        let RuntimeResponse::Sse(mut stream) = response else {
+            panic!("streaming Chat request must return SSE");
+        };
+        let mut transcript = String::new();
+        while let Some(chunk) = stream.next().await {
+            transcript.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        }
+        assert!(transcript.contains("Free usage exceeded"), "{transcript}");
+        assert!(transcript.contains("provider_quota"), "{transcript}");
+        assert!(
+            !transcript.contains("without a native tool call"),
+            "the real reason must not be replaced by an empty completion: {transcript}"
+        );
+    }
+
+    #[test]
+    fn a_chat_chunk_with_choices_is_not_an_error_frame() {
+        assert!(chat_stream_error_frame(
+            r#"{"choices":[{"delta":{"content":"ok"}}],"error":null}"#
+        )
+        .is_none());
+        assert!(chat_stream_error_frame(r#"{"choices":[{"delta":{"content":"ok"}}]}"#).is_none());
+        assert!(chat_stream_error_frame("[DONE]").is_none());
+        assert!(matches!(
+            chat_stream_error_frame(r#"{"error":{"message":"model overloaded","code":503}}"#),
+            Some(RuntimeError::ProviderUnavailable(_))
+        ));
+    }
+
     #[tokio::test]
     async fn chat_stream_recovers_from_runtime_reasoning_replay_requirement() {
         let transport = Arc::new(RecordingTransport::new(vec![
