@@ -2242,3 +2242,96 @@ fn an_unbound_thread_whose_saved_model_has_no_matching_route_keeps_the_refusal()
         assert!(state.store.get(thread).unwrap().is_none());
     }
 }
+
+fn bridge_only_with_qwen_route(temp: &tempfile::TempDir) -> BridgeState {
+    let mut bridge = state(temp);
+    bridge.enhanced_digest.clear();
+    bridge.providers = TrustedProviderSet::new(vec!["openai".into(), "qwen".into()], Vec::new());
+    bridge
+        .attestation
+        .mark_exited(ExecutionPlane::EnhancedCodex);
+    bridge.model_provider_map.models.insert(
+        "vlm-qwen".into(),
+        ModelProviderRoute {
+            provider_id: "qwen".into(),
+            child_provider_id: "vellum".into(),
+        },
+    );
+    bridge
+}
+
+/// Desktop let the user continue an Official thread on a third-party model,
+/// then "fork" failed with "bound to provider openai-official; switching to
+/// 806-2 requires a new thread" -- although a fork is that new thread. The
+/// fork now binds to the model it asks for when both run in the same Codex.
+#[test]
+fn forking_an_official_thread_onto_a_third_party_model_binds_the_fork_to_that_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut bridge = bridge_only_with_qwen_route(&temp);
+    bridge
+        .on_client_line(
+            r#"{"id":1,"method":"thread/start","params":{"model":"gpt-6","modelProvider":"openai"}}"#,
+        )
+        .unwrap();
+    bridge
+        .on_child_line(
+            ExecutionPlane::OfficialCodex,
+            r#"{"id":1,"result":{"thread":{"id":"official-thread"}}}"#,
+        )
+        .unwrap();
+
+    let actions = bridge
+        .on_client_line(
+            r#"{"id":2,"method":"thread/fork","params":{"threadId":"official-thread","model":"vlm-qwen"}}"#,
+        )
+        .unwrap();
+    assert!(matches!(
+        &actions[0],
+        BridgeAction::ToChild(ExecutionPlane::OfficialCodex, request)
+            if request["params"]["modelProvider"] == "vellum"
+    ));
+    bridge
+        .on_child_line(
+            ExecutionPlane::OfficialCodex,
+            r#"{"id":2,"result":{"thread":{"id":"forked-thread"}}}"#,
+        )
+        .unwrap();
+    let fork = bridge.store.get("forked-thread").unwrap().unwrap();
+    assert_eq!(fork.provider_id, "qwen");
+    assert_eq!(fork.model_id, "vlm-qwen");
+    let source = bridge.store.get("official-thread").unwrap().unwrap();
+    assert_eq!(source.provider_id, "openai");
+}
+
+/// With an Enhanced core the third-party route runs in a different Codex
+/// than the Official thread's history, so the fork still fails closed.
+#[test]
+fn forking_across_planes_still_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut bridge = state(&temp);
+    bridge.model_provider_map.models.insert(
+        "vlm-qwen".into(),
+        ModelProviderRoute {
+            provider_id: "qwen".into(),
+            child_provider_id: "vellum".into(),
+        },
+    );
+    bridge
+        .on_client_line(
+            r#"{"id":1,"method":"thread/start","params":{"model":"gpt-6","modelProvider":"openai"}}"#,
+        )
+        .unwrap();
+    bridge
+        .on_child_line(
+            ExecutionPlane::OfficialCodex,
+            r#"{"id":1,"result":{"thread":{"id":"official-thread"}}}"#,
+        )
+        .unwrap();
+    let forked = bridge.on_client_line(
+        r#"{"id":2,"method":"thread/fork","params":{"threadId":"official-thread","model":"vlm-qwen"}}"#,
+    );
+    assert!(matches!(
+        forked,
+        Err(BridgeError::ProviderSwitchForbidden { .. })
+    ));
+}

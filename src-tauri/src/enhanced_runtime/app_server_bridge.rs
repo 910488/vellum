@@ -1391,7 +1391,26 @@ impl BridgeState {
             "thread/fork" => {
                 let thread_id = required_string(params, "threadId")?;
                 let binding = self.require_binding(thread_id)?;
-                let child_provider_id = self.ensure_provider_does_not_switch(params, &binding)?;
+                let child_provider_id = match self.ensure_provider_does_not_switch(params, &binding)
+                {
+                    Ok(child_provider_id) => child_provider_id,
+                    // A fork is the new thread the guard asks for. Desktop
+                    // lets a thread change model mid-way -- an Official
+                    // thread continued on a third-party model keeps its
+                    // Official binding -- and then forks it with the current
+                    // model. Bind the fork to that model's route, exactly as
+                    // thread/start would, as long as it runs in the same
+                    // Codex that holds the source thread's history.
+                    Err(forbidden @ BridgeError::ProviderSwitchForbidden { .. }) => {
+                        let (pending, child_provider_id) =
+                            self.pending_from_provider(params, None, false)?;
+                        if pending.plane != binding.plane {
+                            return Err(forbidden);
+                        }
+                        return Ok((pending.plane, Some(pending), Some(child_provider_id)));
+                    }
+                    Err(error) => return Err(error),
+                };
                 Ok((
                     binding.plane,
                     Some(PendingBinding {
