@@ -547,6 +547,7 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                 match value["kind"].as_str() {
                     Some("open") => {
                         clients.insert(client);
+                        failed_sockets.retain(|(id, _)| *id != client);
                         continue;
                     }
                     Some("message") => Event::Client(client, value["message"].clone()),
@@ -700,6 +701,7 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                 }
                 clients.retain(|client| *client == 0);
                 sockets.retain(|(client, _), _| *client == 0);
+                failed_sockets.retain(|(client, _)| *client == 0);
                 observations.remote.clients.clear();
                 observations.remote.state = "failed".into();
                 observations.remote.last_failure_stage = Some("relayProcess".into());
@@ -710,6 +712,9 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
         for action in actions {
             match action {
                 BridgeAction::ToChild(plane, value) => {
+                    if readmit_after_core_failure(&mut failed_sockets, client, plane, &value) {
+                        sockets.remove(&(client, plane));
+                    }
                     if failed_sockets.contains(&(client, plane))
                         || (!sockets.contains_key(&(client, plane))
                             && value["method"] != "initialize")
@@ -858,9 +863,67 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
     Ok(())
 }
 
+/// Lets a client that re-initializes after its core connection failed start
+/// over on a fresh connection; returns whether the failure was cleared.
+///
+/// A request on a failed connection is refused with "Core connection
+/// unavailable; reconnect and initialize before retrying". Codex Desktop's
+/// durable host does exactly that, and comes back on the same relay
+/// connection number, so refusing the `initialize` too left it refused for
+/// good: no app-server, and Desktop reported account authentication as
+/// unavailable until Vellum was restarted. Only `initialize` clears the
+/// mark -- it opens a new session, so nothing uncertain is replayed.
+fn readmit_after_core_failure(
+    failed_sockets: &mut HashSet<(u64, ExecutionPlane)>,
+    client: u64,
+    plane: ExecutionPlane,
+    request: &Value,
+) -> bool {
+    request["method"] == "initialize" && failed_sockets.remove(&(client, plane))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialize_after_a_core_failure_starts_a_fresh_connection() {
+        let plane = ExecutionPlane::OfficialCodex;
+        let mut failed = HashSet::from([(1, plane)]);
+        let read = json!({"id": 7, "method": "account/read"});
+        assert!(!readmit_after_core_failure(&mut failed, 1, plane, &read));
+        assert!(failed.contains(&(1, plane)), "other requests stay refused");
+
+        let initialize = json!({"id": 8, "method": "initialize"});
+        assert!(!readmit_after_core_failure(
+            &mut failed,
+            2,
+            plane,
+            &initialize
+        ));
+        assert!(
+            failed.contains(&(1, plane)),
+            "another client cannot clear it"
+        );
+        assert!(!readmit_after_core_failure(
+            &mut failed,
+            1,
+            ExecutionPlane::EnhancedCodex,
+            &initialize
+        ));
+
+        assert!(readmit_after_core_failure(
+            &mut failed,
+            1,
+            plane,
+            &initialize
+        ));
+        assert!(failed.is_empty());
+        assert!(
+            !readmit_after_core_failure(&mut failed, 1, plane, &initialize),
+            "a healthy connection's initialize is not a readmission"
+        );
+    }
     #[test]
     fn handoff_inject_response_never_consumes_desktop_or_relay_numeric_ids() {
         use crate::enhanced_runtime::{
