@@ -5269,15 +5269,24 @@ impl ProxyRuntime {
                 }
                 responses_body
             }
-            RuntimeWireFormat::Chat => crate::profile_adapter::responses_to_chat_with_profile(
-                &responses_body,
-                &HarnessProfile::generic(RuntimeWireFormat::Chat),
-            )
-            .map_err(|error| {
-                CodexLocalAttemptError::Fatal(RuntimeError::Compaction(format!(
-                    "codex_local_v0_150: cannot lower summarizer body to chat wire: {error}"
-                )))
-            })?,
+            RuntimeWireFormat::Chat => {
+                let mut chat = crate::profile_adapter::responses_to_chat_with_profile(
+                    &responses_body,
+                    &HarnessProfile::generic(RuntimeWireFormat::Chat),
+                )
+                .map_err(|error| {
+                    CodexLocalAttemptError::Fatal(RuntimeError::Compaction(format!(
+                        "codex_local_v0_150: cannot lower summarizer body to chat wire: {error}"
+                    )))
+                })?;
+                // A summary of a long thread is itself long output; the
+                // provider default cut these off before they finished.
+                crate::profile_adapter::apply_output_headroom(
+                    &ProfileAdapterRoute::from(route),
+                    &mut chat,
+                );
+                chat
+            }
         };
 
         let encoded_body = serde_json::to_vec(&body).map_err(|error| {

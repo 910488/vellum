@@ -67,6 +67,9 @@ pub struct ProfileAdapterRoute {
     /// see `apply_reasoning_effort_transport`. Read from
     /// `RuntimeModelRoute::reasoning_capabilities`, never re-derived here.
     pub reasoning_effort_transport: RuntimeReasoningEffortTransport,
+    /// Bounds the output headroom: input plus `max_tokens` must still fit,
+    /// or a provider such as vLLM refuses the request outright.
+    pub context_window: Option<u64>,
 }
 
 impl From<&crate::route::RuntimeModelRoute> for ProfileAdapterRoute {
@@ -81,6 +84,7 @@ impl From<&crate::route::RuntimeModelRoute> for ProfileAdapterRoute {
             chat_capabilities: route.chat_capabilities.clone(),
             tool_capabilities: route.tool_capabilities.clone(),
             reasoning_effort_transport: route.reasoning_capabilities.reasoning_effort_transport,
+            context_window: route.context_window,
         }
     }
 }
@@ -311,6 +315,7 @@ pub fn prepare_upstream_request_details(
         replay,
     );
     let chat_provenance = projection.provenance.clone();
+    apply_output_headroom(route, &mut chat);
     apply_provider_chat_options(route, &mut chat);
     if let Some(effort) = canonical_effort.as_deref() {
         apply_reasoning_effort_transport(&mut chat, effort, route.reasoning_effort_transport);
@@ -581,6 +586,44 @@ fn model_visible_tools(
 }
 
 /// Provider Chat options applied after the Responses→Chat conversion.
+/// A context-clamped headroom smaller than this is not worth sending: the
+/// provider's own default is at least as large.
+const MIN_OUTPUT_HEADROOM: u64 = 4_096;
+/// Slack for the byte/4 input estimate, which undercounts CJK and code.
+const OUTPUT_HEADROOM_MARGIN: u64 = 2_048;
+
+/// Ask for the verified output ceiling when the client set none. A provider's
+/// default cap is what cuts a long tool call or a deep reasoning pass short,
+/// and Codex never sends `max_output_tokens` on its own.
+pub(crate) fn apply_output_headroom(route: &ProfileAdapterRoute, body: &mut Value) {
+    let Some(limit) = route.chat_capabilities.max_output_tokens else {
+        return;
+    };
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    if object.contains_key("max_tokens") || object.contains_key("max_completion_tokens") {
+        return;
+    }
+    let budget = match route.context_window {
+        Some(window) => {
+            let input: u64 = ["messages", "tools"]
+                .iter()
+                .filter_map(|key| object.get(*key))
+                .map(crate::compaction::estimate_json_tokens)
+                .sum();
+            window
+                .saturating_sub(input)
+                .saturating_sub(OUTPUT_HEADROOM_MARGIN)
+                .min(limit)
+        }
+        None => limit,
+    };
+    if budget >= MIN_OUTPUT_HEADROOM {
+        object.insert("max_tokens".into(), json!(budget));
+    }
+}
+
 fn apply_provider_chat_options(route: &ProfileAdapterRoute, body: &mut Value) {
     let nvidia_nim = route
         .base_url
@@ -2804,6 +2847,7 @@ mod tests {
             chat_capabilities: RuntimeChatCapabilities::default(),
             tool_capabilities: crate::route::RuntimeToolCapabilities::default(),
             reasoning_effort_transport: RuntimeReasoningEffortTransport::None,
+            context_window: None,
         }
     }
 
@@ -2818,7 +2862,72 @@ mod tests {
             chat_capabilities: RuntimeChatCapabilities::tool_call_bound_reasoning(),
             tool_capabilities: crate::route::RuntimeToolCapabilities::default(),
             reasoning_effort_transport: RuntimeReasoningEffortTransport::None,
+            context_window: None,
         }
+    }
+
+    fn headroom_route(limit: Option<u64>, context_window: Option<u64>) -> ProfileAdapterRoute {
+        let mut route = reasoning_chat_route();
+        route.chat_capabilities.max_output_tokens = limit;
+        route.context_window = context_window;
+        route
+    }
+
+    #[test]
+    fn a_verified_output_ceiling_is_sent_when_the_client_set_none() {
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        apply_output_headroom(&headroom_route(Some(32_768), None), &mut body);
+        assert_eq!(body["max_tokens"], 32_768);
+    }
+
+    #[test]
+    fn no_output_ceiling_is_sent_for_an_unverified_model() {
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        apply_output_headroom(&headroom_route(None, Some(128_000)), &mut body);
+        assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn a_client_output_cap_is_left_alone() {
+        let mut body = json!({"messages": [], "max_completion_tokens": 512});
+        apply_output_headroom(&headroom_route(Some(32_768), None), &mut body);
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["max_completion_tokens"], 512);
+    }
+
+    #[test]
+    fn the_output_ceiling_shrinks_to_fit_the_context_window() {
+        let filler = "x".repeat(4 * 20_000);
+        let mut body = json!({"messages": [{"role": "user", "content": filler}]});
+        apply_output_headroom(&headroom_route(Some(32_768), Some(40_000)), &mut body);
+        let sent = body["max_tokens"].as_u64().unwrap();
+        assert!(sent < 20_000 && sent >= MIN_OUTPUT_HEADROOM, "{sent}");
+
+        let filler = "x".repeat(4 * 38_000);
+        let mut full = json!({"messages": [{"role": "user", "content": filler}]});
+        apply_output_headroom(&headroom_route(Some(32_768), Some(40_000)), &mut full);
+        assert!(full.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn a_translated_chat_request_carries_the_verified_ceiling() {
+        let route = headroom_route(Some(32_768), Some(262_144));
+        let profile = resolve_with_options(
+            RuntimeProviderKind::OpenAiCompatible,
+            RuntimeWireFormat::Chat,
+            HarnessOptions::default(),
+            true,
+        );
+        let chat = prepare_upstream_request_with_environment(
+            &json!({"model": "m", "input": "hi", "stream": true}),
+            &route,
+            &profile,
+            &executor_environment(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(chat["max_tokens"], 32_768);
     }
 
     fn ultra_request() -> Value {
@@ -3441,6 +3550,7 @@ mod tests {
             chat_capabilities: RuntimeChatCapabilities::default(),
             tool_capabilities: crate::route::RuntimeToolCapabilities::default(),
             reasoning_effort_transport: RuntimeReasoningEffortTransport::None,
+            context_window: None,
         };
         let request = json!({
             "model": "qwen",
@@ -3648,6 +3758,7 @@ mod tests {
             chat_capabilities: RuntimeChatCapabilities::default(),
             tool_capabilities: crate::route::RuntimeToolCapabilities::default(),
             reasoning_effort_transport: RuntimeReasoningEffortTransport::None,
+            context_window: None,
         };
         let request = json!({
             "model": "vlm-qwen38",
@@ -3727,6 +3838,7 @@ mod tests {
             chat_capabilities: RuntimeChatCapabilities::default(),
             tool_capabilities: crate::route::RuntimeToolCapabilities::default(),
             reasoning_effort_transport: RuntimeReasoningEffortTransport::None,
+            context_window: None,
         };
         let responses = prepare_upstream_request_with_environment(
             &request,
@@ -4889,6 +5001,7 @@ mod tests {
             chat_capabilities: RuntimeChatCapabilities::default(),
             tool_capabilities: crate::route::RuntimeToolCapabilities::default(),
             reasoning_effort_transport: transport,
+            context_window: None,
         }
     }
 
@@ -4905,6 +5018,7 @@ mod tests {
             chat_capabilities: RuntimeChatCapabilities::tool_call_bound_reasoning(),
             tool_capabilities: crate::route::RuntimeToolCapabilities::default(),
             reasoning_effort_transport: transport,
+            context_window: None,
         }
     }
 
@@ -5413,6 +5527,7 @@ Keep going", crate::compaction::OFFICIAL_SUMMARY_PREFIX),
             chat_capabilities: RuntimeChatCapabilities::default(),
             tool_capabilities: crate::route::RuntimeToolCapabilities::default(),
             reasoning_effort_transport: RuntimeReasoningEffortTransport::None,
+            context_window: None,
         };
 
         let prepared = prepare_upstream_request_with_environment(

@@ -119,6 +119,7 @@ export type ReasoningReplay = "none" | "toolCallBound";
 export interface RuntimeChatCapabilities {
   continuationTail?: ContinuationTail;
   reasoningReplay?: ReasoningReplay;
+  maxOutputTokens?: number | null;
 }
 
 export type ReasoningEffortTransport =

@@ -266,6 +266,13 @@ pub struct RuntimeChatCapabilities {
     pub continuation_tail: ContinuationTail,
     #[serde(default)]
     pub reasoning_replay: ReasoningReplay,
+    /// Largest `max_tokens` this model's provider was seen to accept. Chat
+    /// providers default to a small output cap (llama.cpp: 16 384), and a
+    /// long command or a deep reasoning pass runs into it mid-stream. `None`
+    /// means unverified: Vellum then sends no cap and the provider default
+    /// stands, because an unaccepted value fails the whole request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// Probe version that persists [`RuntimeChatCapabilities`] instead of relying
@@ -292,8 +299,8 @@ impl RuntimeChatCapabilities {
         }
         if chat_wire && reasoning && self.reasoning_replay == ReasoningReplay::None {
             Self {
-                continuation_tail: self.continuation_tail,
                 reasoning_replay: ReasoningReplay::ToolCallBound,
+                ..self
             }
         } else {
             self
@@ -308,6 +315,7 @@ impl RuntimeChatCapabilities {
         Self {
             continuation_tail: ContinuationTail::NeutralUserBridge,
             reasoning_replay: ReasoningReplay::None,
+            max_output_tokens: None,
         }
     }
 
@@ -315,6 +323,7 @@ impl RuntimeChatCapabilities {
         Self {
             continuation_tail: ContinuationTail::NativeToolResult,
             reasoning_replay: ReasoningReplay::ToolCallBound,
+            max_output_tokens: None,
         }
     }
 }
