@@ -2384,6 +2384,27 @@ fn flush_chat_tool_images(projection: &mut ChatProjection, images: &mut Vec<Valu
     );
 }
 
+/// Key a replayed tool call's unparseable arguments are kept under.
+const UNPARSEABLE_ARGUMENTS_FIELD: &str = "unparseable_arguments";
+
+/// Tool-call arguments a Chat provider will accept when they are replayed.
+///
+/// A call cut off by the provider's output limit is stored by Codex exactly as
+/// it arrived: half a JSON object. llama.cpp parses every replayed call's
+/// arguments, so from then on each request fails with "Failed to parse tool
+/// call arguments as JSON" and the thread can never take another turn. The
+/// raw text is kept, losslessly, as a string inside a valid object so the
+/// model still sees what it sent; an empty string becomes `{}`.
+fn replayable_chat_arguments(arguments: &str) -> String {
+    if arguments.trim().is_empty() {
+        return "{}".to_string();
+    }
+    if serde_json::from_str::<Value>(arguments).is_ok() {
+        return arguments.to_string();
+    }
+    json!({ UNPARSEABLE_ARGUMENTS_FIELD: arguments }).to_string()
+}
+
 fn chat_tool_call_value(item: &Value, item_type: Option<&str>) -> Value {
     let call_id = item
         .get("call_id")
@@ -2396,10 +2417,11 @@ fn chat_tool_call_value(item: &Value, item_type: Option<&str>) -> Value {
             item.get("input").cloned().unwrap_or_else(|| json!("")),
         )
     } else {
-        item.get("arguments")
-            .and_then(Value::as_str)
-            .unwrap_or("{}")
-            .to_string()
+        replayable_chat_arguments(
+            item.get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}"),
+        )
     };
     json!({
         "id": call_id,
@@ -4067,6 +4089,50 @@ mod tests {
         .unwrap_err();
 
         assert!(error.contains("does not declare vision support"), "{error}");
+    }
+
+    /// A call truncated by the output limit must not poison every later
+    /// request: the Chat provider parses replayed arguments.
+    #[test]
+    fn a_truncated_tool_call_in_history_is_replayed_as_valid_json() {
+        let truncated = "{\"cmd\":\"python - <<'EOF'\\nimport struct";
+        let converted = responses_to_chat(&json!({
+            "model": "qwen3.8-27b",
+            "tools": [{
+                "type": "function",
+                "name": "exec_command",
+                "parameters": {"type": "object"}
+            }],
+            "input": [
+                {"type": "message", "role": "user", "content": "go"},
+                {"type": "function_call", "call_id": "call_cut", "name": "exec_command", "arguments": truncated},
+                {"type": "function_call_output", "call_id": "call_cut", "output": "failed to parse"},
+                {"type": "function_call", "call_id": "call_empty", "name": "exec_command", "arguments": ""},
+                {"type": "function_call_output", "call_id": "call_empty", "output": "ok"},
+                {"type": "function_call", "call_id": "call_ok", "name": "exec_command", "arguments": "{\"cmd\":\"ls\"}"},
+                {"type": "function_call_output", "call_id": "call_ok", "output": "ok"},
+                {"type": "message", "role": "user", "content": "continue"}
+            ]
+        }))
+        .unwrap();
+        let calls: Vec<&Value> = converted["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message.get("tool_calls").and_then(Value::as_array))
+            .flatten()
+            .collect();
+        let arguments = |id: &str| -> Value {
+            let call = calls.iter().find(|call| call["id"] == id).expect(id);
+            serde_json::from_str(call["function"]["arguments"].as_str().unwrap())
+                .expect("replayed arguments must be valid JSON")
+        };
+        assert_eq!(
+            arguments("call_cut"),
+            json!({ UNPARSEABLE_ARGUMENTS_FIELD: truncated })
+        );
+        assert_eq!(arguments("call_empty"), json!({}));
+        assert_eq!(arguments("call_ok"), json!({"cmd": "ls"}));
     }
 
     #[test]
