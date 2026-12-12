@@ -1608,6 +1608,15 @@ pub(crate) fn codex_desktop_pid() -> Option<u32> {
         .filter(|pid| *pid != 0)
 }
 
+/// The executable of the running Codex Desktop main process.
+#[cfg(target_os = "windows")]
+pub(crate) fn codex_desktop_executable() -> Option<std::path::PathBuf> {
+    discover_codex_process()
+        .ok()
+        .flatten()
+        .map(|target| target.executable)
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn codex_process_identity() -> Option<String> {
     discover_codex_process()
