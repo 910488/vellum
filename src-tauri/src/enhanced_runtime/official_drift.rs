@@ -210,7 +210,7 @@ const DESKTOP_CORE_COPIES: &str = "desktop-cores";
 /// Opening for execute asks Windows the same access question `CreateProcess`
 /// does, without starting anything.
 #[cfg(windows)]
-fn may_execute(path: &Path) -> bool {
+pub(crate) fn may_execute(path: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_EXECUTE: u32 = 0x0020;
     std::fs::OpenOptions::new()
@@ -220,7 +220,7 @@ fn may_execute(path: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn may_execute(_path: &Path) -> bool {
+pub(crate) fn may_execute(_path: &Path) -> bool {
     true
 }
 
@@ -418,7 +418,7 @@ pub fn successor_candidates() -> Vec<PathBuf> {
 /// A Store update stages the whole new package beside the running one, long
 /// before Desktop restarts into it, and its core runs from there as is.
 #[cfg(windows)]
-fn staged_desktop_cores() -> Vec<PathBuf> {
+pub(crate) fn staged_desktop_cores() -> Vec<PathBuf> {
     /// How many staged versions are worth checking. Older ones are leftovers
     /// the Store has not removed yet; nothing will start them again.
     const NEWEST: usize = 2;
@@ -458,7 +458,7 @@ fn staged_desktop_cores() -> Vec<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn staged_desktop_cores() -> Vec<PathBuf> {
+pub(crate) fn staged_desktop_cores() -> Vec<PathBuf> {
     Vec::new()
 }
 
