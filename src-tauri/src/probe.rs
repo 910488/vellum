@@ -2588,7 +2588,107 @@ pub fn merge_chat_capability_observations(
             ReasoningReplayObservation::ConfirmedNone => ReasoningReplay::None,
             ReasoningReplayObservation::Inconclusive => existing.reasoning_replay,
         },
+        max_output_tokens: existing.max_output_tokens,
     }
+}
+
+/// Output ceilings worth asking for, largest first. Chat providers that do
+/// not publish a limit commonly default to 16 384 or less; anything past
+/// 32 768 mostly buys reasoning a model then never finishes.
+const OUTPUT_HEADROOM_CANDIDATES: [u64; 2] = [32_768, 16_384];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputHeadroomObservation {
+    Accepted(u64),
+    Rejected,
+    Inconclusive,
+}
+
+impl OutputHeadroomObservation {
+    pub fn merge(self, existing: Option<u64>) -> Option<u64> {
+        match self {
+            Self::Accepted(limit) => Some(limit),
+            Self::Rejected => None,
+            Self::Inconclusive => existing,
+        }
+    }
+}
+
+/// Which output ceiling the provider accepts for this model. The request
+/// streams and is dropped once the status arrives: a provider validates
+/// `max_tokens` before it generates anything, so the answer is in the status
+/// line and waiting for the reply would only spend the budget being tested.
+async fn probe_chat_output_headroom(
+    client: &reqwest::Client,
+    v1: &str,
+    api_key: Option<&str>,
+    model: &str,
+) -> (OutputHeadroomObservation, Vec<crate::model::ProbeAttempt>) {
+    let url = format!("{v1}/chat/completions");
+    let mut attempts = Vec::new();
+    for limit in OUTPUT_HEADROOM_CANDIDATES {
+        let mut body = build_chat_body(".", model);
+        body["max_tokens"] = json!(limit);
+        body["stream"] = json!(true);
+        apply_chat_probe_options(v1, model, &mut body);
+        let started = std::time::Instant::now();
+        let mut request = client
+            .post(&url)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .timeout(tool_probe_timeout(v1))
+            .json(&body);
+        request = apply_opencode_probe_identity(request, &url, &body);
+        if let Some(key) = api_key {
+            request = request.bearer_auth(key);
+        }
+        let (status, timeout, message) = match request.send().await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let message = if (200..300).contains(&status) {
+                    None
+                } else {
+                    response
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .map(|body| bounded_probe_message(&error_message(&body)))
+                };
+                (Some(status), false, message)
+            }
+            Err(error) => (
+                None,
+                error.is_timeout(),
+                Some(bounded_probe_message(&error.to_string())),
+            ),
+        };
+        let verdict = match status {
+            Some(status) if (200..300).contains(&status) => {
+                Some(OutputHeadroomObservation::Accepted(limit))
+            }
+            Some(400 | 413 | 422) => None,
+            _ => Some(OutputHeadroomObservation::Inconclusive),
+        };
+        attempts.push(crate::model::ProbeAttempt {
+            stage: "output_headroom".into(),
+            wire: Some(WireFormat::Chat),
+            outcome: match verdict {
+                Some(OutputHeadroomObservation::Accepted(_)) => "success".into(),
+                None => "rejected".into(),
+                _ if timeout => "timeout".into(),
+                _ => "inconclusive".into(),
+            },
+            status,
+            duration_ms: started.elapsed().as_millis() as u64,
+            timeout,
+            retry_after: None,
+            message: message.or_else(|| Some(format!("max_tokens={limit}"))),
+            model_response_kind: None,
+        });
+        if let Some(verdict) = verdict {
+            return (verdict, attempts);
+        }
+    }
+    (OutputHeadroomObservation::Rejected, attempts)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3030,8 +3130,16 @@ async fn probe_model_capability(
     } else {
         ReasoningReplayObservation::Inconclusive
     };
-    let chat_capabilities =
+    let mut chat_capabilities =
         merge_chat_capability_observations(existing_chat, tail_observation, reasoning_observation);
+    if verified_wire == Some(WireFormat::Chat)
+        && tool_calling == Some(true)
+        && streaming == Some(true)
+    {
+        let (headroom, attempts) = probe_chat_output_headroom(client, v1, api_key, &model).await;
+        probe_attempts.extend(attempts);
+        chat_capabilities.max_output_tokens = headroom.merge(existing_chat.max_output_tokens);
+    }
 
     let probe_issue = if tool_calling == Some(true) {
         policy_issue.or(streaming_issue)
@@ -3783,6 +3891,7 @@ mod tests {
         let existing = RuntimeChatCapabilities {
             continuation_tail: ContinuationTail::NeutralUserBridge,
             reasoning_replay: ReasoningReplay::ToolCallBound,
+            max_output_tokens: Some(16_384),
         };
         let merged = merge_chat_capability_observations(
             &existing,
@@ -3806,10 +3915,66 @@ mod tests {
     }
 
     #[test]
+    fn output_headroom_keeps_the_old_ceiling_only_when_the_probe_says_nothing() {
+        assert_eq!(
+            OutputHeadroomObservation::Accepted(32_768).merge(Some(16_384)),
+            Some(32_768)
+        );
+        assert_eq!(
+            OutputHeadroomObservation::Rejected.merge(Some(16_384)),
+            None
+        );
+        assert_eq!(
+            OutputHeadroomObservation::Inconclusive.merge(Some(16_384)),
+            Some(16_384)
+        );
+    }
+
+    #[tokio::test]
+    async fn output_headroom_settles_on_the_largest_ceiling_the_provider_accepts() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+
+        async fn chat(Json(body): Json<Value>) -> axum::response::Response {
+            assert_eq!(body["stream"], true);
+            if body["max_tokens"].as_u64().unwrap_or(0) > 20_000 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": {"message": "max_tokens must be <= 20000"}})),
+                )
+                    .into_response();
+            }
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: [DONE]\n\n",
+            )
+                .into_response()
+        }
+
+        let app = Router::new().route("/v1/chat/completions", post(chat));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (observation, attempts) = probe_chat_output_headroom(
+            &default_client().unwrap(),
+            &format!("http://{address}/v1"),
+            None,
+            "m",
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(observation, OutputHeadroomObservation::Accepted(16_384));
+        let outcomes: Vec<_> = attempts.iter().map(|a| a.outcome.as_str()).collect();
+        assert_eq!(outcomes, ["rejected", "success"]);
+        assert_eq!(attempts[0].status, Some(400));
+    }
+
+    #[test]
     fn chat_capability_merge_persists_confirmed_observations() {
         let existing = RuntimeChatCapabilities {
             continuation_tail: ContinuationTail::NeutralUserBridge,
             reasoning_replay: ReasoningReplay::ToolCallBound,
+            max_output_tokens: Some(16_384),
         };
         let merged = merge_chat_capability_observations(
             &existing,

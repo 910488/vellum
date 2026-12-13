@@ -48,6 +48,7 @@ fn profile_adapter_route(route: &Route, model: &ModelRoute) -> ProfileAdapterRou
             .map(|capability| capability.chat_capabilities.clone())
             .unwrap_or_default(),
         reasoning_effort_transport: model.reasoning_effort_transport.into(),
+        context_window: model.context_window,
         tool_capabilities: vellum_proxy_runtime::route::RuntimeToolCapabilities {
             tool_calling: route
                 .model_capabilities
