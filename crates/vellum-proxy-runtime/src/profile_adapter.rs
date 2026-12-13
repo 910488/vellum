@@ -2901,7 +2901,7 @@ mod tests {
         let mut body = json!({"messages": [{"role": "user", "content": filler}]});
         apply_output_headroom(&headroom_route(Some(32_768), Some(40_000)), &mut body);
         let sent = body["max_tokens"].as_u64().unwrap();
-        assert!(sent < 20_000 && sent >= MIN_OUTPUT_HEADROOM, "{sent}");
+        assert!((MIN_OUTPUT_HEADROOM..20_000).contains(&sent), "{sent}");
 
         let filler = "x".repeat(4 * 38_000);
         let mut full = json!({"messages": [{"role": "user", "content": filler}]});
