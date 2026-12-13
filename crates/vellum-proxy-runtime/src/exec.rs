@@ -7068,6 +7068,11 @@ impl ProxyRuntime {
                                     } else {
                                         std::mem::take(&mut guarded_events)
                                     }
+                                } else if guarded_events
+                                    .iter()
+                                    .any(|event| event.contains("event: response.incomplete"))
+                                {
+                                    std::mem::take(&mut guarded_events)
                                 } else {
                                     Vec::new()
                                 }
@@ -7085,6 +7090,10 @@ impl ProxyRuntime {
                                     }
                                 };
                                 for event in events {
+                                if event.contains("event: response.incomplete") {
+                                    // Terminal for Codex; not a disconnect.
+                                    completed_seen = true;
+                                }
                                 if event.contains("event: response.completed") {
                                     completed_seen = true;
                                     if !terminal_response_recorded {
@@ -7156,6 +7165,11 @@ impl ProxyRuntime {
                         } else {
                             std::mem::take(&mut guarded_events)
                         }
+                    } else if guarded_events
+                        .iter()
+                        .any(|event| event.contains("event: response.incomplete"))
+                    {
+                        std::mem::take(&mut guarded_events)
                     } else {
                         Vec::new()
                     }
@@ -7173,6 +7187,9 @@ impl ProxyRuntime {
                         }
                     };
                     for event in events {
+                        if event.contains("event: response.incomplete") {
+                            completed_seen = true;
+                        }
                         if event.contains("event: response.completed") {
                             completed_seen = true;
                             if !terminal_response_recorded {

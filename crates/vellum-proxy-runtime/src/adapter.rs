@@ -947,6 +947,8 @@ pub struct ChatSseAdapter {
     started: bool,
     finished: bool,
     terminal_seen: bool,
+    /// The provider stopped at its output limit (`finish_reason: "length"`).
+    length_cut: bool,
     message_added: bool,
     reasoning_added: bool,
     reasoning_index: Option<usize>,
@@ -1221,6 +1223,7 @@ impl ChatSseAdapter {
             started: false,
             finished: false,
             terminal_seen: false,
+            length_cut: false,
             message_added: false,
             reasoning_added: false,
             reasoning_index: None,
@@ -1442,11 +1445,12 @@ impl ChatSseAdapter {
         // on sight of the reason latched the adapter shut one frame too early
         // and threw that chunk away, so every provider that follows the spec
         // was reported to Codex as a turn that cost zero tokens.
-        if value
+        if let Some(reason) = value
             .pointer("/choices/0/finish_reason")
-            .is_some_and(|reason| !reason.is_null())
+            .filter(|reason| !reason.is_null())
         {
             self.terminal_seen = true;
+            self.length_cut |= reason == "length";
         }
         events
     }
@@ -1493,6 +1497,13 @@ impl ChatSseAdapter {
     }
 
     fn finish(&mut self) -> Vec<String> {
+        if self.length_cut {
+            // A call cut off mid-arguments is half a JSON object. Handed to
+            // Codex it is stored as is, and a provider that parses replayed
+            // arguments then refuses every later request of the thread.
+            self.tool_calls
+                .retain(|_, call| serde_json::from_str::<Value>(&call.arguments).is_ok());
+        }
         let mut events = self.ensure_started();
         let trailing = self.content_filter.finish();
         if !trailing.is_empty() {
@@ -1686,6 +1697,20 @@ impl ChatSseAdapter {
                     "item": item
                 })));
             }
+        }
+        if self.length_cut {
+            // Report the output limit as Responses does. Codex ends the turn
+            // on `response.incomplete` with "Incomplete response returned,
+            // reason: max_output_tokens"; a failure instead is retried with
+            // the same request, which hits the same limit every time.
+            let mut response = self.completed_response();
+            response["status"] = json!("incomplete");
+            response["incomplete_details"] = json!({"reason": "max_output_tokens"});
+            events.push(self.event(json!({
+                "type": "response.incomplete",
+                "response": response
+            })));
+            return events;
         }
         if self.text.trim().is_empty() && self.tool_calls.is_empty() {
             let mut response = json!({
@@ -1939,6 +1964,59 @@ mod tests {
         assert_eq!(usage["input_tokens"], 1339);
         assert_eq!(usage["output_tokens"], 59);
         assert_eq!(usage["total_tokens"], 1398);
+    }
+
+    /// Reasoning that runs into the output limit, with no answer yet, is the
+    /// output limit -- not an empty completion to retry.
+    #[test]
+    fn a_length_finish_is_reported_as_an_incomplete_response() {
+        let mut adapter = ChatSseAdapter::new("third-party");
+        adapter.push_data(
+            &json!({"choices": [{"delta": {"reasoning_content": "thinking"}, "finish_reason": null}]})
+                .to_string(),
+        );
+        adapter
+            .push_data(&json!({"choices": [{"delta": {}, "finish_reason": "length"}]}).to_string());
+        let events = adapter.push_data("[DONE]");
+        let terminal = events
+            .iter()
+            .find(|event| event.contains("event: response.incomplete"))
+            .expect("an incomplete response");
+        assert!(terminal.contains("max_output_tokens"));
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.contains("response.failed")
+                    || event.contains("response.completed"))
+        );
+    }
+
+    /// A tool call cut off mid-arguments never reaches Codex; a complete one
+    /// from the same response still does.
+    #[test]
+    fn a_length_finish_drops_the_tool_call_it_cut_off() {
+        let mut adapter = ChatSseAdapter::new("third-party");
+        adapter.push_data(
+            &json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_ok", "type": "function",
+                 "function": {"name": "exec_command", "arguments": "{\"cmd\":\"ls\"}"}},
+                {"index": 1, "id": "call_cut", "type": "function",
+                 "function": {"name": "write_file", "arguments": "{\"path\":\"a\",\"content\":\"1 2 3"}}
+            ]}, "finish_reason": "length"}]})
+            .to_string(),
+        );
+        let events = adapter.push_data("[DONE]");
+        let done = events
+            .iter()
+            .filter(|event| event.contains("event: response.output_item.done"))
+            .collect::<Vec<_>>();
+        assert!(done.iter().any(|event| event.contains("call_ok")));
+        assert!(!done.iter().any(|event| event.contains("call_cut")));
+        let terminal = events
+            .iter()
+            .find(|event| event.contains("event: response.incomplete"))
+            .expect("an incomplete response");
+        assert!(!terminal.contains("call_cut"));
     }
 
     /// A server that closes straight after the final choice chunk still
