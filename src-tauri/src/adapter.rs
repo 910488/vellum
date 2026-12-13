@@ -2389,9 +2389,10 @@ mod tests {
     fn a_turn_that_only_reasons_reports_the_thinking_and_still_fails_closed() {
         // The budget ran out mid-thought, so there is no answer. Two things have
         // to hold: the reasoning the model did produce must reach Codex rather
-        // than being thrown away, and the turn must still fail explicitly
+        // than being thrown away, and the turn must still end explicitly
         // instead of completing with nothing — Vellum cannot invent an answer
-        // the model never gave.
+        // the model never gave. A length cut ends as an incomplete response,
+        // which Codex reports once instead of retrying the same request.
         let events = stream_events(&[
             json!({"choices": [{"delta": {"reasoning": "still thinking"}}]}),
             json!({"choices": [{"delta": {}, "finish_reason": "length"}]}),
@@ -2402,7 +2403,7 @@ mod tests {
             "reasoning-only turn came out empty"
         );
         assert!(
-            events.contains("empty_completion"),
+            events.contains("event: response.incomplete") && events.contains("max_output_tokens"),
             "must not pretend it answered"
         );
         assert!(!events.contains("response.completed"));
