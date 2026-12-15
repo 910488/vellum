@@ -352,6 +352,29 @@ pub fn compare_named(sender: &Documents, reader: &Documents, name: &str) -> Incl
     accepts(sender, reader, sent, read, &mut BTreeSet::new(), 0)
 }
 
+/// [`compare_named`] for a response the bridge rewrites: the sender's schema
+/// is read at its `definition` arm when it has one, because that is the only
+/// shape the reader is ever handed.
+pub fn compare_named_arm(
+    sender: &Documents,
+    reader: &Documents,
+    name: &str,
+    definition: &str,
+) -> Inclusion {
+    let (Some(sent), Some(read)) = (named(sender, name), named(reader, name)) else {
+        return Inclusion::Unknown(format!("missing schema {name}"));
+    };
+    let sent = sent
+        .value
+        .pointer(&format!("/definitions/{definition}"))
+        .map(|value| Node {
+            file: sent.file,
+            value,
+        })
+        .unwrap_or(sent);
+    accepts(sender, reader, sent, read, &mut BTreeSet::new(), 0)
+}
+
 fn method_node<'a>(
     documents: &'a Documents,
     node: Node<'a>,

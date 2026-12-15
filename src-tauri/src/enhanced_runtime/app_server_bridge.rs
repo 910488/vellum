@@ -929,7 +929,8 @@ struct BridgeState {
     /// Where Vellum advertises Desktop's backend relay, if this bridge may
     /// point Desktop at it (see `backend_relay`).
     backend_relay: Option<PathBuf>,
-    server_requests: HashMap<String, (ExecutionPlane, Value)>,
+    /// Translated id -> (plane, the child's own id, method).
+    server_requests: HashMap<String, (ExecutionPlane, Value, String)>,
     next_server_request: u64,
     /// Official `thread/resume` requests that named `vellum-official`, by
     /// request id, kept in case Official refuses the switch (see
@@ -1353,13 +1354,18 @@ impl BridgeState {
             return Err(BridgeError::Protocol("response without id".into()));
         };
         let key = id_key(id);
-        let Some((plane, original_id)) = self.server_requests.remove(&key) else {
+        let Some((plane, original_id, method)) = self.server_requests.remove(&key) else {
             return Err(BridgeError::Protocol(format!(
                 "unknown server request response id {key}"
             )));
         };
         self.ensure_plane_available(plane)?;
         value["id"] = original_id;
+        if plane == ExecutionPlane::EnhancedCodex && method == "item/tool/call" {
+            if let Some(result) = value.get_mut("result") {
+                super::contracts::legacy_dynamic_tool_reply(result);
+            }
+        }
         Ok(vec![BridgeAction::ToChild(plane, value)])
     }
 
@@ -1560,9 +1566,10 @@ impl BridgeState {
             let original_id = value["id"].clone();
             let translated = format!("vellum:{}:{}", plane.as_str(), self.next_server_request);
             self.next_server_request += 1;
+            let method = value["method"].as_str().unwrap_or_default().to_string();
             self.server_requests.insert(
                 id_key(&Value::String(translated.clone())),
-                (plane, original_id),
+                (plane, original_id, method),
             );
             value["id"] = Value::String(translated);
             return Ok(vec![BridgeAction::ToClient(value)]);
