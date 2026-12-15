@@ -78,6 +78,7 @@ pub mod subagent_graph;
 pub mod task_efficiency;
 pub mod task_stall;
 pub mod tool_output_normalizer;
+pub mod tool_repetition;
 pub mod tool_result_pruner;
 pub mod tool_semantics;
 pub mod trajectory;

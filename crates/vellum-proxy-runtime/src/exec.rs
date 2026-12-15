@@ -453,6 +453,10 @@ pub struct ProxyRuntime {
     /// [`crate::search_loop::DEFAULT_SEARCH_TOOL_LOOP_LIMIT`]; overridable via
     /// [`Self::with_search_tool_loop_limit`].
     search_tool_loop_limit: u8,
+    /// Identical consecutive tool calls a third-party turn may make before
+    /// the request fails with `tool_repetition_limit` (see
+    /// [`crate::tool_repetition`]). `0` disables the check.
+    identical_tool_call_limit: usize,
     /// Where *this request's* Auto Review policy comes from. Never read
     /// outside of building a fresh [`RuntimeSnapshot`] — a source must be
     /// asked again for every new request, never memoized on `self`, or a
@@ -907,6 +911,7 @@ impl ProxyRuntime {
             search_engine: Arc::new(DisabledSearchEngine),
             web_search_wrapper_enabled: false,
             search_tool_loop_limit: crate::search_loop::DEFAULT_SEARCH_TOOL_LOOP_LIMIT,
+            identical_tool_call_limit: crate::tool_repetition::DEFAULT_IDENTICAL_TOOL_CALL_LIMIT,
             review_source: default_review_settings_source(),
             harness_options: HarnessOptions::default(),
             delegation_runtime_wired: false,
@@ -1223,6 +1228,18 @@ impl ProxyRuntime {
 
     pub fn search_tool_loop_limit(&self) -> u8 {
         self.search_tool_loop_limit
+    }
+
+    /// Override how many identical consecutive tool calls a third-party turn
+    /// may make before Vellum stops it (see [`crate::tool_repetition`]). `0`
+    /// turns the limit off.
+    pub fn with_identical_tool_call_limit(mut self, limit: usize) -> Self {
+        self.identical_tool_call_limit = limit;
+        self
+    }
+
+    pub fn identical_tool_call_limit(&self) -> usize {
+        self.identical_tool_call_limit
     }
 
     /// Configure a fixed, never-changing Auto Review / Guardian policy
@@ -4044,6 +4061,27 @@ impl ProxyRuntime {
 
         // Trajectory diagnostics and independent task recovery.
         let current_input_items = crate::request::request_input_items(&execution_body);
+        // The one loop stop Vellum applies: an explicit, visible limit on a
+        // third-party turn repeating the same call with the same result. It
+        // never edits the conversation or the tool list; it fails this
+        // request before any upstream call, and the next user message starts
+        // a new count. A compaction request ends on its own prompt, not a
+        // tool result, so it is never stopped here.
+        if route.provider_kind != RuntimeProviderKind::Official && !local_compaction_trigger {
+            if let Err(error) = crate::tool_repetition::enforce_identical_tool_call_limit(
+                &current_input_items,
+                self.identical_tool_call_limit,
+            ) {
+                tracing::warn!(
+                    route_id = %route.route_id,
+                    model = %route.upstream_model,
+                    conversation = %redacted_identity(&conversation_key),
+                    limit = self.identical_tool_call_limit,
+                    "[ToolRepetition] stopped a turn that kept repeating one tool call"
+                );
+                return Err(error);
+            }
+        }
         if let Ok(portable_items) = crate::compaction::sanitize_portable_history_with_provenance(
             &current_input_items,
             &replay.item_identities,
@@ -4293,7 +4331,8 @@ impl ProxyRuntime {
                 ));
 
                 // Trajectory analysis is diagnostic only. Repeated calls must not
-                // remove tools, inject loop warnings, or terminate a conversation.
+                // remove tools or inject loop warnings; the only stop is the
+                // explicit identical-call limit enforced above.
                 if recovery_policy.task_efficiency {
                     if let Some(eff_state) = efficiency_state_ref.as_mut() {
                         let live_key = format!("{}:{}", conversation_key, route.route_id);
@@ -9706,6 +9745,7 @@ fn outcome_for_error(error: &RuntimeError) -> &'static str {
         "provider_protocol" | "invalid_request" => "protocol_failure",
         "client_cancel" => "client_cancel",
         "proxy_stopped" => "user_stopped_proxy",
+        "tool_repetition_limit" => "tool_repetition_limit",
         _ => "provider_failure",
     }
 }
@@ -14397,6 +14437,113 @@ mod tests {
             1,
             "the capped-out turn must still record exactly one usage row: {records:?}"
         );
+    }
+
+    /// A turn whose last `count` exec calls were identical, as Codex sends
+    /// it: every result carries a fresh chunk id and wall time.
+    fn repeated_exec_turn(count: usize) -> Value {
+        let mut input =
+            vec![json!({"type": "message", "role": "user", "content": "check the build"})];
+        for n in 0..count {
+            let call_id = format!("call_{n}");
+            input.push(json!({
+                "type": "function_call", "call_id": call_id, "name": "exec_command",
+                "arguments": "{\"cmd\":\"Get-Status\",\"shell\":\"powershell\"}",
+            }));
+            input.push(json!({
+                "type": "function_call_output", "call_id": call_id,
+                "output": format!(
+                    "Chunk ID: {n:06x}\nWall time: 0.{:04} seconds\nProcess exited with code 0\nOriginal token count: 3\nOutput:\nnothing changed",
+                    2800 + n
+                ),
+            }));
+        }
+        json!({"model": "vlm-test", "input": input})
+    }
+
+    fn repetition_runtime(transport: Arc<RecordingTransport>) -> ProxyRuntime {
+        ProxyRuntime::new(
+            Arc::new(FixedCatalog {
+                routes: vec![chat_route()],
+            }),
+            Arc::new(MemoryCredentialProvider::new()),
+            Arc::new(UnconfiguredOfficialAuthProvider),
+            Arc::new(CountingRequestLifecycle::new()),
+            transport,
+        )
+    }
+
+    /// 01a26d85: qwen4 ran one PowerShell check 109 times in a row, each
+    /// result identical, until the context filled and compaction failed.
+    /// At the limit the request fails before reaching the provider, with a
+    /// category and message the user sees and a usage row that says why.
+    #[tokio::test]
+    async fn third_party_turn_stops_at_the_identical_tool_call_limit() {
+        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: chat_ok_body(),
+        }]));
+        let runtime = repetition_runtime(transport.clone());
+        assert_eq!(
+            runtime.identical_tool_call_limit(),
+            crate::tool_repetition::DEFAULT_IDENTICAL_TOOL_CALL_LIMIT
+        );
+        let limit = runtime.identical_tool_call_limit();
+
+        let error = runtime
+            .execute(request(repeated_exec_turn(limit)), "repetition-stop")
+            .await
+            .unwrap_err();
+        assert_eq!(error.category(), "tool_repetition_limit");
+        assert!(
+            error.to_string().contains("`exec_command` 10 times"),
+            "{error}"
+        );
+        assert_eq!(
+            transport.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the stopped turn must not ask the model for another step"
+        );
+        let records = runtime.usage_records().unwrap();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(
+            records[0].error_category.as_deref(),
+            Some("tool_repetition_limit")
+        );
+        assert_eq!(records[0].outcome.as_deref(), Some("tool_repetition_limit"));
+        assert_eq!(records[0].status, 400);
+    }
+
+    #[tokio::test]
+    async fn third_party_turn_below_the_identical_tool_call_limit_reaches_the_provider() {
+        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: chat_ok_body(),
+        }]));
+        let runtime = repetition_runtime(transport.clone());
+        let limit = runtime.identical_tool_call_limit();
+        runtime
+            .execute(request(repeated_exec_turn(limit - 1)), "repetition-below")
+            .await
+            .unwrap();
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn identical_tool_call_limit_of_zero_turns_the_stop_off() {
+        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: chat_ok_body(),
+        }]));
+        let runtime = repetition_runtime(transport.clone()).with_identical_tool_call_limit(0);
+        runtime
+            .execute(request(repeated_exec_turn(40)), "repetition-off")
+            .await
+            .unwrap();
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     struct FailingSearchEngine;
