@@ -286,8 +286,9 @@ impl RuntimeChatCapabilities {
 
     /// Older Chat+reasoning routes required `reasoning_content` on tool
     /// continuation. Settings that predate capability persistence inherit
-    /// [`ReasoningReplay::ToolCallBound`]. New probes only persist that value
-    /// after a successful round-trip observation.
+    /// [`ReasoningReplay::ToolCallBound`]. New probes persist that value only
+    /// after a live round trip: the provider either demanded the reasoning
+    /// back or accepted it from a model that produced some.
     pub fn migrate_legacy(
         self,
         chat_wire: bool,
