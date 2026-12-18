@@ -2872,35 +2872,49 @@ async fn probe_chat_reasoning_replay(
     else {
         return ReasoningReplayObservation::Inconclusive;
     };
-    match classify_reasoning_continuation(status, &error_message(&response)) {
-        ReasoningContinuationClass::Success => ReasoningReplayObservation::ConfirmedNone,
-        ReasoningContinuationClass::UnsupportedShape | ReasoningContinuationClass::Inconclusive => {
-            ReasoningReplayObservation::Inconclusive
-        }
-        ReasoningContinuationClass::MissingReasoning => {
-            let Some(reasoning) = reasoning else {
+    let accepted_without_reasoning =
+        match classify_reasoning_continuation(status, &error_message(&response)) {
+            ReasoningContinuationClass::Success => true,
+            ReasoningContinuationClass::MissingReasoning => false,
+            ReasoningContinuationClass::UnsupportedShape
+            | ReasoningContinuationClass::Inconclusive => {
                 return ReasoningReplayObservation::Inconclusive;
-            };
-            continuation["messages"] =
-                Value::Array(with_provider_reasoning(&without_reasoning, &reasoning));
-            let Ok((status, response, _)) = post_json_with_timeout(
-                client,
-                &url,
-                api_key,
-                continuation,
-                Some(tool_probe_timeout(v1)),
-            )
-            .await
-            else {
-                return ReasoningReplayObservation::Inconclusive;
-            };
-            match classify_reasoning_continuation(status, &error_message(&response)) {
-                ReasoningContinuationClass::Success => {
-                    ReasoningReplayObservation::ConfirmedToolCallBound
-                }
-                _ => ReasoningReplayObservation::Inconclusive,
             }
+        };
+    // A provider that takes the turn back without reasoning does not require
+    // it, but a model that reasons still needs it. Chat templates that keep
+    // thinking across tool turns (Qwen4's, for one) render a missing one as an
+    // empty think block; after a few of those the model stops thinking and
+    // starts repeating its last call. So a model that reasons is
+    // given its reasoning back whenever the provider accepts it, not only
+    // when the provider insists on it.
+    let Some(reasoning) = reasoning else {
+        return if accepted_without_reasoning {
+            ReasoningReplayObservation::ConfirmedNone
+        } else {
+            ReasoningReplayObservation::Inconclusive
+        };
+    };
+    continuation["messages"] =
+        Value::Array(with_provider_reasoning(&without_reasoning, &reasoning));
+    let Ok((status, response, _)) = post_json_with_timeout(
+        client,
+        &url,
+        api_key,
+        continuation,
+        Some(tool_probe_timeout(v1)),
+    )
+    .await
+    else {
+        return ReasoningReplayObservation::Inconclusive;
+    };
+    match classify_reasoning_continuation(status, &error_message(&response)) {
+        ReasoningContinuationClass::Success => ReasoningReplayObservation::ConfirmedToolCallBound,
+        // Taken back without reasoning and refused with it: never send it.
+        _ if accepted_without_reasoning && (400..500).contains(&status) && status != 429 => {
+            ReasoningReplayObservation::ConfirmedNone
         }
+        _ => ReasoningReplayObservation::Inconclusive,
     }
 }
 
@@ -5719,6 +5733,139 @@ mod tests {
             observation,
             ReasoningReplayObservation::ConfirmedToolCallBound
         );
+    }
+
+    /// A Chat endpoint for the reasoning-replay probe that never requires
+    /// reasoning: the first tool call carries `first_reasoning` (if any), the
+    /// continuation without reasoning is accepted, and the continuation with
+    /// it is answered with `with_reasoning`. Returns the stages it saw.
+    async fn probe_reasoning_against(
+        first_reasoning: Option<&'static str>,
+        with_reasoning: (u16, Value),
+    ) -> (ReasoningReplayObservation, Vec<String>) {
+        use axum::extract::Json;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_for_handler = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen_for_handler.clone();
+                let with_reasoning = with_reasoning.clone();
+                async move {
+                    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+                    let has_reasoning = messages.iter().any(|message| {
+                        message
+                            .get("reasoning_content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.is_empty())
+                    });
+                    let stage = if messages.len() <= 1 {
+                        "first"
+                    } else if has_reasoning {
+                        "with-reasoning"
+                    } else {
+                        "without-reasoning"
+                    };
+                    seen.lock().unwrap().push(stage.to_string());
+                    match stage {
+                        "first" => {
+                            let mut message = json!({
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_probe",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "vellum_probe_tool",
+                                        "arguments": "{\"value\":\"ok\"}"
+                                    }
+                                }]
+                            });
+                            if let Some(reasoning) = first_reasoning {
+                                message["reasoning_content"] = json!(reasoning);
+                            }
+                            Json(json!({"choices": [{"message": message}]})).into_response()
+                        }
+                        "without-reasoning" => {
+                            Json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                                .into_response()
+                        }
+                        _ => (
+                            StatusCode::from_u16(with_reasoning.0).unwrap(),
+                            Json(with_reasoning.1),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let observation = probe_chat_reasoning_replay(
+            &default_client().unwrap(),
+            &format!("http://{address}/v1"),
+            None,
+            "qwen4-35b",
+        )
+        .await;
+        server.abort();
+        let seen = seen.lock().unwrap().clone();
+        (observation, seen)
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_model_gets_its_reasoning_back_when_the_provider_accepts_it() {
+        let (observation, seen) = probe_reasoning_against(
+            Some("need the probe tool"),
+            (200, json!({"choices": [{"message": {"content": "ok"}}]})),
+        )
+        .await;
+        assert_eq!(seen, ["first", "without-reasoning", "with-reasoning"]);
+        assert_eq!(
+            observation,
+            ReasoningReplayObservation::ConfirmedToolCallBound
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_the_provider_refuses_is_never_replayed() {
+        let (observation, _) = probe_reasoning_against(
+            Some("need the probe tool"),
+            (
+                400,
+                json!({"error": {"message": "unknown field reasoning_content is not supported"}}),
+            ),
+        )
+        .await;
+        assert_eq!(observation, ReasoningReplayObservation::ConfirmedNone);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_did_not_reason_is_not_asked_to_replay() {
+        let (observation, seen) = probe_reasoning_against(
+            None,
+            (200, json!({"choices": [{"message": {"content": "ok"}}]})),
+        )
+        .await;
+        assert_eq!(seen, ["first", "without-reasoning"]);
+        assert_eq!(observation, ReasoningReplayObservation::ConfirmedNone);
+    }
+
+    #[tokio::test]
+    async fn an_outage_on_the_replay_check_keeps_what_was_known() {
+        let (observation, _) = probe_reasoning_against(
+            Some("need the probe tool"),
+            (503, json!({"error": {"message": "overloaded"}})),
+        )
+        .await;
+        assert_eq!(observation, ReasoningReplayObservation::Inconclusive);
     }
 
     #[tokio::test]
