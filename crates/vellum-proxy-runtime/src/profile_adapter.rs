@@ -29,7 +29,7 @@ use crate::replay::{
 };
 use crate::route::{
     RuntimeChatCapabilities, RuntimeProviderKind, RuntimeReasoningEffortTransport,
-    RuntimeWireFormat,
+    RuntimeWireFormat, CHAT_REASONING_BUDGET_FIELD,
 };
 use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
@@ -594,7 +594,8 @@ const OUTPUT_HEADROOM_MARGIN: u64 = 2_048;
 
 /// Ask for the verified output ceiling when the client set none. A provider's
 /// default cap is what cuts a long tool call or a deep reasoning pass short,
-/// and Codex never sends `max_output_tokens` on its own.
+/// and Codex never sends `max_output_tokens` on its own. Where the provider
+/// enforces a thinking budget, thinking is also kept inside that ceiling.
 pub(crate) fn apply_output_headroom(route: &ProfileAdapterRoute, body: &mut Value) {
     let Some(limit) = route.chat_capabilities.max_output_tokens else {
         return;
@@ -602,9 +603,45 @@ pub(crate) fn apply_output_headroom(route: &ProfileAdapterRoute, body: &mut Valu
     let Some(object) = body.as_object_mut() else {
         return;
     };
-    if object.contains_key("max_tokens") || object.contains_key("max_completion_tokens") {
-        return;
+    let ceiling =
+        if object.contains_key("max_tokens") || object.contains_key("max_completion_tokens") {
+            let Some(client_cap) = ["max_tokens", "max_completion_tokens"]
+                .iter()
+                .find_map(|key| object.get(*key).and_then(Value::as_u64))
+            else {
+                return;
+            };
+            client_cap
+        } else {
+            let Some(ceiling) = output_ceiling(route, object, limit) else {
+                return;
+            };
+            object.insert("max_tokens".into(), json!(ceiling));
+            ceiling
+        };
+    if route.chat_capabilities.reasoning_budget && !object.contains_key(CHAT_REASONING_BUDGET_FIELD)
+    {
+        object.insert(
+            CHAT_REASONING_BUDGET_FIELD.into(),
+            json!(reasoning_budget_within(ceiling)),
+        );
     }
+}
+
+/// How much of the output ceiling a thinking pass may spend. The other
+/// quarter is kept for the reply, because a tool call that writes a file can
+/// be long. Without the cap, a model that keeps thinking spends the whole
+/// ceiling and never makes the call. Qwen4 at IQ2 did this on one request in
+/// three at 28K tokens in.
+pub(crate) fn reasoning_budget_within(ceiling: u64) -> u64 {
+    ceiling - ceiling / 4
+}
+
+fn output_ceiling(
+    route: &ProfileAdapterRoute,
+    object: &serde_json::Map<String, Value>,
+    limit: u64,
+) -> Option<u64> {
     let budget = match route.context_window {
         Some(window) => {
             let input: u64 = ["messages", "tools"]
@@ -619,9 +656,7 @@ pub(crate) fn apply_output_headroom(route: &ProfileAdapterRoute, body: &mut Valu
         }
         None => limit,
     };
-    if budget >= MIN_OUTPUT_HEADROOM {
-        object.insert("max_tokens".into(), json!(budget));
-    }
+    (budget >= MIN_OUTPUT_HEADROOM).then_some(budget)
 }
 
 fn apply_provider_chat_options(route: &ProfileAdapterRoute, body: &mut Value) {
@@ -2907,6 +2942,51 @@ mod tests {
         let mut full = json!({"messages": [{"role": "user", "content": filler}]});
         apply_output_headroom(&headroom_route(Some(32_768), Some(40_000)), &mut full);
         assert!(full.get("max_tokens").is_none());
+    }
+
+    fn budget_route(limit: Option<u64>, context_window: Option<u64>) -> ProfileAdapterRoute {
+        let mut route = headroom_route(limit, context_window);
+        route.chat_capabilities.reasoning_budget = true;
+        route
+    }
+
+    #[test]
+    fn thinking_is_kept_inside_the_output_ceiling_where_the_provider_enforces_it() {
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        apply_output_headroom(&budget_route(Some(32_768), None), &mut body);
+        assert_eq!(body["max_tokens"], 32_768);
+        assert_eq!(body[CHAT_REASONING_BUDGET_FIELD], 24_576);
+    }
+
+    #[test]
+    fn no_thinking_budget_is_sent_to_a_provider_not_seen_enforcing_one() {
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        apply_output_headroom(&headroom_route(Some(32_768), None), &mut body);
+        assert!(body.get(CHAT_REASONING_BUDGET_FIELD).is_none());
+    }
+
+    #[test]
+    fn the_thinking_budget_follows_a_client_output_cap() {
+        let mut body = json!({"messages": [], "max_completion_tokens": 1_024});
+        apply_output_headroom(&budget_route(Some(32_768), None), &mut body);
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body[CHAT_REASONING_BUDGET_FIELD], 768);
+    }
+
+    #[test]
+    fn a_client_thinking_budget_is_left_alone() {
+        let mut body = json!({"messages": [], CHAT_REASONING_BUDGET_FIELD: 100});
+        apply_output_headroom(&budget_route(Some(32_768), None), &mut body);
+        assert_eq!(body[CHAT_REASONING_BUDGET_FIELD], 100);
+    }
+
+    #[test]
+    fn no_thinking_budget_without_a_known_ceiling() {
+        let filler = "x".repeat(4 * 38_000);
+        let mut full = json!({"messages": [{"role": "user", "content": filler}]});
+        apply_output_headroom(&budget_route(Some(32_768), Some(40_000)), &mut full);
+        assert!(full.get("max_tokens").is_none());
+        assert!(full.get(CHAT_REASONING_BUDGET_FIELD).is_none());
     }
 
     #[test]
