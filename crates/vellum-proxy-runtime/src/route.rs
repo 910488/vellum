@@ -273,11 +273,24 @@ pub struct RuntimeChatCapabilities {
     /// stands, because an unaccepted value fails the whole request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
+    /// The provider ends a thinking pass once it has spent a per-request
+    /// token budget ([`CHAT_REASONING_BUDGET_FIELD`]). Some reasoning models
+    /// can think until the output ceiling runs out and never reach the tool
+    /// call. Vellum then sets the budget below the ceiling, leaving room for
+    /// the reply. `false` means unverified, because other providers may
+    /// refuse the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reasoning_budget: bool,
 }
 
 /// Probe version that persists [`RuntimeChatCapabilities`] instead of relying
 /// on the legacy `reasoning=true` Chat migration.
 pub const CHAT_CAPABILITY_PROBE_VERSION: u32 = 5;
+
+/// Request field that caps a thinking pass, in tokens. This is the field
+/// llama.cpp's server reads. When the budget runs out, the server closes the
+/// thinking block itself and the model goes on to answer.
+pub const CHAT_REASONING_BUDGET_FIELD: &str = "thinking_budget_tokens";
 
 impl RuntimeChatCapabilities {
     pub fn is_default(&self) -> bool {
@@ -317,6 +330,7 @@ impl RuntimeChatCapabilities {
             continuation_tail: ContinuationTail::NeutralUserBridge,
             reasoning_replay: ReasoningReplay::None,
             max_output_tokens: None,
+            reasoning_budget: false,
         }
     }
 
@@ -325,6 +339,7 @@ impl RuntimeChatCapabilities {
             continuation_tail: ContinuationTail::NativeToolResult,
             reasoning_replay: ReasoningReplay::ToolCallBound,
             max_output_tokens: None,
+            reasoning_budget: false,
         }
     }
 }

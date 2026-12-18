@@ -231,7 +231,7 @@ pub use route::{
     RuntimeAuthKind, RuntimeChatCapabilities, RuntimeCompactionCapabilities, RuntimeModelRoute,
     RuntimeProviderKind, RuntimeProviderProfile, RuntimeReasoningCapabilities,
     RuntimeReasoningEffortTransport, RuntimeToolCapabilities, RuntimeWireFormat,
-    CHAT_CAPABILITY_PROBE_VERSION,
+    CHAT_CAPABILITY_PROBE_VERSION, CHAT_REASONING_BUDGET_FIELD,
 };
 pub use runtime::{bind_and_serve_static, serve_proxy, serve_proxy_with_router, ProxyServeOptions};
 pub use search::{

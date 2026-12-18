@@ -120,6 +120,7 @@ export interface RuntimeChatCapabilities {
   continuationTail?: ContinuationTail;
   reasoningReplay?: ReasoningReplay;
   maxOutputTokens?: number | null;
+  reasoningBudget?: boolean;
 }
 
 export type ReasoningEffortTransport =

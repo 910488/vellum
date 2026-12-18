@@ -16,7 +16,7 @@ use crate::model::{
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use vellum_proxy_runtime::CHAT_CAPABILITY_PROBE_VERSION;
+use vellum_proxy_runtime::{CHAT_CAPABILITY_PROBE_VERSION, CHAT_REASONING_BUDGET_FIELD};
 
 /// 可達性探測超時。使用者在等，連不上就連不上（doc/03：5–8s）。
 ///
@@ -2589,6 +2589,7 @@ pub fn merge_chat_capability_observations(
             ReasoningReplayObservation::Inconclusive => existing.reasoning_replay,
         },
         max_output_tokens: existing.max_output_tokens,
+        reasoning_budget: existing.reasoning_budget,
     }
 }
 
@@ -2689,6 +2690,162 @@ async fn probe_chat_output_headroom(
         }
     }
     (OutputHeadroomObservation::Rejected, attempts)
+}
+
+/// Thinking budget the reasoning-budget probe asks for. It is far below what
+/// the probe question takes to think through, so an enforced budget shows.
+const REASONING_BUDGET_PROBE_TOKENS: u64 = 32;
+/// Output cap on the probe requests. A thinking pass that runs into it is
+/// already long enough to tell the two cases apart.
+const REASONING_BUDGET_PROBE_MAX_TOKENS: u64 = 768;
+/// Reasoning at or under this many characters stopped near the budget.
+const REASONING_BUDGET_SHORT_CHARS: usize = 400;
+/// Reasoning at or over this many characters went well past the budget.
+const REASONING_BUDGET_LONG_CHARS: usize = 800;
+const REASONING_BUDGET_PROBE_PROMPT: &str =
+    "Without writing code, work out 7^13 mod 101 step by step. Reply with only the final number.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningBudgetObservation {
+    Enforced,
+    NotEnforced,
+    Inconclusive,
+}
+
+impl ReasoningBudgetObservation {
+    pub fn merge(self, existing: bool) -> bool {
+        match self {
+            Self::Enforced => true,
+            Self::NotEnforced => false,
+            Self::Inconclusive => existing,
+        }
+    }
+}
+
+fn chat_reasoning_chars(body: &Value) -> usize {
+    body.pointer("/choices/0/message")
+        .and_then(|message| {
+            message
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .or_else(|| message.get("reasoning").and_then(Value::as_str))
+        })
+        .map(|text| text.trim().chars().count())
+        .unwrap_or(0)
+}
+
+fn reasoning_budget_attempt(
+    result: &AppResult<(u16, Value, Option<String>)>,
+    started: std::time::Instant,
+    outcome: &str,
+    detail: String,
+) -> crate::model::ProbeAttempt {
+    let (status, message) = match result {
+        Ok((status, body, _)) if !(200..300).contains(status) => {
+            (Some(*status), bounded_probe_message(&error_message(body)))
+        }
+        Ok((status, _, _)) => (Some(*status), detail),
+        Err(error) => (None, bounded_probe_message(&error.to_string())),
+    };
+    crate::model::ProbeAttempt {
+        stage: "reasoning_budget".into(),
+        wire: Some(WireFormat::Chat),
+        outcome: outcome.into(),
+        status,
+        duration_ms: started.elapsed().as_millis() as u64,
+        timeout: false,
+        retry_after: None,
+        message: Some(message),
+        model_response_kind: None,
+    }
+}
+
+/// Checks whether the provider ends a thinking pass at a per-request budget.
+///
+/// The budgeted request goes first, so a provider that refuses the field, or
+/// lets the model think past it, is settled in one request. Only a short
+/// thinking pass needs the unbudgeted control request. The control tells an
+/// enforced budget apart from a model that had little to think about.
+async fn probe_chat_reasoning_budget(
+    client: &reqwest::Client,
+    v1: &str,
+    api_key: Option<&str>,
+    model: &str,
+) -> (ReasoningBudgetObservation, Vec<crate::model::ProbeAttempt>) {
+    let url = format!("{v1}/chat/completions");
+    let request = |budget: Option<u64>| {
+        let mut body = build_chat_body(REASONING_BUDGET_PROBE_PROMPT, model);
+        body["max_tokens"] = json!(REASONING_BUDGET_PROBE_MAX_TOKENS);
+        apply_chat_probe_options(v1, model, &mut body);
+        if let Some(budget) = budget {
+            body[CHAT_REASONING_BUDGET_FIELD] = json!(budget);
+        }
+        body
+    };
+    let mut attempts = Vec::new();
+
+    let started = std::time::Instant::now();
+    let budgeted = post_json_with_timeout(
+        client,
+        &url,
+        api_key,
+        request(Some(REASONING_BUDGET_PROBE_TOKENS)),
+        Some(tool_probe_timeout(v1)),
+    )
+    .await;
+    let budgeted_chars = match &budgeted {
+        Ok((status, body, _)) if (200..300).contains(status) => chat_reasoning_chars(body),
+        _ => 0,
+    };
+    let detail = format!("budget={REASONING_BUDGET_PROBE_TOKENS} reasoning_chars={budgeted_chars}");
+    let verdict = match &budgeted {
+        Ok((status, _, _)) if (200..300).contains(status) => (budgeted_chars
+            > REASONING_BUDGET_SHORT_CHARS)
+            .then_some(ReasoningBudgetObservation::NotEnforced),
+        Ok((400 | 422, _, _)) => Some(ReasoningBudgetObservation::NotEnforced),
+        _ => Some(ReasoningBudgetObservation::Inconclusive),
+    };
+    let outcome = match verdict {
+        Some(ReasoningBudgetObservation::NotEnforced) => "rejected",
+        Some(_) => "inconclusive",
+        None => "success",
+    };
+    attempts.push(reasoning_budget_attempt(
+        &budgeted, started, outcome, detail,
+    ));
+    if let Some(verdict) = verdict {
+        return (verdict, attempts);
+    }
+
+    let started = std::time::Instant::now();
+    let control = post_json_with_timeout(
+        client,
+        &url,
+        api_key,
+        request(None),
+        Some(tool_probe_timeout(v1)),
+    )
+    .await;
+    let control_chars = match &control {
+        Ok((status, body, _)) if (200..300).contains(status) => chat_reasoning_chars(body),
+        _ => 0,
+    };
+    let verdict = if control_chars >= REASONING_BUDGET_LONG_CHARS {
+        ReasoningBudgetObservation::Enforced
+    } else {
+        ReasoningBudgetObservation::Inconclusive
+    };
+    attempts.push(reasoning_budget_attempt(
+        &control,
+        started,
+        if verdict == ReasoningBudgetObservation::Enforced {
+            "success"
+        } else {
+            "inconclusive"
+        },
+        format!("budget=none reasoning_chars={control_chars}"),
+    ));
+    (verdict, attempts)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3153,6 +3310,12 @@ async fn probe_model_capability(
         let (headroom, attempts) = probe_chat_output_headroom(client, v1, api_key, &model).await;
         probe_attempts.extend(attempts);
         chat_capabilities.max_output_tokens = headroom.merge(existing_chat.max_output_tokens);
+        // A thinking budget is only ever sent inside a known output ceiling.
+        if reasoning_supported && chat_capabilities.max_output_tokens.is_some() {
+            let (budget, attempts) = probe_chat_reasoning_budget(client, v1, api_key, &model).await;
+            probe_attempts.extend(attempts);
+            chat_capabilities.reasoning_budget = budget.merge(existing_chat.reasoning_budget);
+        }
     }
 
     let probe_issue = if tool_calling == Some(true) {
@@ -3906,6 +4069,7 @@ mod tests {
             continuation_tail: ContinuationTail::NeutralUserBridge,
             reasoning_replay: ReasoningReplay::ToolCallBound,
             max_output_tokens: Some(16_384),
+            reasoning_budget: true,
         };
         let merged = merge_chat_capability_observations(
             &existing,
@@ -3989,6 +4153,7 @@ mod tests {
             continuation_tail: ContinuationTail::NeutralUserBridge,
             reasoning_replay: ReasoningReplay::ToolCallBound,
             max_output_tokens: Some(16_384),
+            reasoning_budget: true,
         };
         let merged = merge_chat_capability_observations(
             &existing,
@@ -5866,6 +6031,100 @@ mod tests {
         )
         .await;
         assert_eq!(observation, ReasoningReplayObservation::Inconclusive);
+    }
+
+    /// A Chat endpoint for the reasoning-budget probe. `budgeted` answers a
+    /// request that carries the thinking budget; `control` answers one that
+    /// does not. Each is a status and the reasoning length to return. Returns
+    /// the requests it saw.
+    async fn probe_budget_against(
+        budgeted: (u16, usize),
+        control: (u16, usize),
+    ) -> (ReasoningBudgetObservation, Vec<String>) {
+        use axum::extract::Json;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_for_handler = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen_for_handler.clone();
+                async move {
+                    let has_budget = body.get(CHAT_REASONING_BUDGET_FIELD).is_some();
+                    seen.lock().unwrap().push(
+                        if has_budget { "budgeted" } else { "control" }.to_string(),
+                    );
+                    let (status, chars) = if has_budget { budgeted } else { control };
+                    if status != 200 {
+                        return (
+                            StatusCode::from_u16(status).unwrap(),
+                            Json(json!({"error": {"message": "unknown field thinking_budget_tokens"}})),
+                        )
+                            .into_response();
+                    }
+                    Json(json!({"choices": [{"message": {
+                        "content": "42",
+                        "reasoning_content": "r".repeat(chars)
+                    }}]}))
+                    .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (observation, attempts) = probe_chat_reasoning_budget(
+            &default_client().unwrap(),
+            &format!("http://{address}/v1"),
+            None,
+            "qwen4-35b",
+        )
+        .await;
+        server.abort();
+        assert!(attempts.iter().all(|a| a.stage == "reasoning_budget"));
+        let seen = seen.lock().unwrap().clone();
+        (observation, seen)
+    }
+
+    #[tokio::test]
+    async fn a_budget_the_provider_enforces_is_proved_against_an_unbudgeted_control() {
+        let (observation, seen) = probe_budget_against((200, 120), (200, 3_000)).await;
+        assert_eq!(seen, ["budgeted", "control"]);
+        assert_eq!(observation, ReasoningBudgetObservation::Enforced);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_thinks_past_the_budget_settles_it_in_one_request() {
+        let (observation, seen) = probe_budget_against((200, 3_000), (200, 3_000)).await;
+        assert_eq!(seen, ["budgeted"]);
+        assert_eq!(observation, ReasoningBudgetObservation::NotEnforced);
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_refuses_the_budget_field_never_gets_it() {
+        let (observation, seen) = probe_budget_against((400, 0), (200, 3_000)).await;
+        assert_eq!(seen, ["budgeted"]);
+        assert_eq!(observation, ReasoningBudgetObservation::NotEnforced);
+    }
+
+    #[tokio::test]
+    async fn a_model_with_little_to_think_about_proves_nothing() {
+        let (observation, seen) = probe_budget_against((200, 120), (200, 150)).await;
+        assert_eq!(seen, ["budgeted", "control"]);
+        assert_eq!(observation, ReasoningBudgetObservation::Inconclusive);
+        assert!(observation.merge(true));
+    }
+
+    #[tokio::test]
+    async fn an_outage_during_the_budget_probe_keeps_what_was_known() {
+        let (observation, _) = probe_budget_against((503, 0), (200, 3_000)).await;
+        assert_eq!(observation, ReasoningBudgetObservation::Inconclusive);
+        assert!(!observation.merge(false));
     }
 
     #[tokio::test]
