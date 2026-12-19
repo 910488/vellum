@@ -378,7 +378,7 @@ pub fn compare(pinned: &ProtocolSurface, desktop: &ProtocolSurface) -> ProtocolC
     }
 
     if !pinned.documents.is_empty() && !desktop.documents.is_empty() {
-        use super::schema_contract::{compare_method, compare_named, Inclusion};
+        use super::schema_contract::{compare_method, compare_named, compare_named_arm, Inclusion};
         let mut record = |subject: &str, result: Inclusion| {
             let (kind, reason) = match result {
                 Inclusion::Compatible => return,
@@ -413,10 +413,17 @@ pub fn compare(pinned: &ProtocolSurface, desktop: &ProtocolSurface) -> ProtocolC
             } else {
                 (desktop, pinned)
             };
-            record(
-                method,
-                compare_named(&sender.documents, &reader.documents, name),
-            );
+            let normalized = super::contracts::NORMALIZED_RESPONSES
+                .iter()
+                .find(|(normalized, _)| normalized == method)
+                .map(|(_, arm)| *arm);
+            let inclusion = match normalized {
+                Some(arm) if !*core_writes => {
+                    compare_named_arm(&sender.documents, &reader.documents, name, arm)
+                }
+                _ => compare_named(&sender.documents, &reader.documents, name),
+            };
+            record(method, inclusion);
         }
     } else {
         for (name, ours) in &pinned.shapes {
@@ -748,6 +755,60 @@ mod tests {
         assert!(!result.verdict.may_arm());
         assert_eq!(result.routed_deltas().count(), 1);
         assert_eq!(result.blocking_deltas().count(), 1);
+    }
+
+    /// Codex 0.178 made the `item/tool/call` reply a union. The bridge
+    /// rewrites the new arms for the pinned core, so only the content-items
+    /// arm is what that core reads; judging the whole union withheld Enhanced
+    /// from every Desktop that shipped it.
+    #[test]
+    fn a_dynamic_tool_reply_union_is_judged_by_the_arm_the_bridge_delivers() {
+        let items = serde_json::json!({
+            "oneOf": [{
+                "type": "object",
+                "properties": {"type": {"enum": ["inputText"]}, "text": {"type": "string"}},
+                "required": ["text", "type"]
+            }]
+        });
+        let content_items = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "contentItems": {"type": "array", "items": {"$ref": "#/definitions/Item"}},
+                "success": {"type": "boolean"}
+            },
+            "required": ["contentItems", "success"]
+        });
+        let response = |schema: Value, digest: &str| ProtocolSurface {
+            documents: [("DynamicToolCallResponse.json".into(), schema)]
+                .into_iter()
+                .collect(),
+            schema_sha256: digest.into(),
+            methods: BTreeMap::new(),
+            shapes: BTreeMap::new(),
+        };
+        let mut pinned = content_items.clone();
+        pinned["title"] = "DynamicToolCallResponse".into();
+        pinned["definitions"] = serde_json::json!({"Item": items});
+        let desktop = serde_json::json!({
+            "title": "DynamicToolCallResult",
+            "anyOf": [
+                {"$ref": "#/definitions/DynamicToolCallContentItems"},
+                {
+                    "type": "object",
+                    "properties": {"errorMessage": {"type": "string"}, "success": {"const": false}},
+                    "required": ["errorMessage", "success"]
+                }
+            ],
+            "definitions": {"DynamicToolCallContentItems": content_items, "Item": items}
+        });
+
+        let result = compare(&response(pinned, "pinned"), &response(desktop, "desktop"));
+        assert!(
+            result.blocking_deltas().next().is_none(),
+            "{:?}",
+            result.deltas
+        );
+        assert!(result.verdict.may_arm());
     }
 
     #[test]
