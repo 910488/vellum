@@ -2615,23 +2615,34 @@ impl OutputHeadroomObservation {
     }
 }
 
-/// Which output ceiling the provider accepts for this model. The request
-/// streams and is dropped once the status arrives: a provider validates
-/// `max_tokens` before it generates anything, so the answer is in the status
-/// line and waiting for the reply would only spend the budget being tested.
-async fn probe_chat_output_headroom(
+/// Which output ceiling the provider accepts for this model, on the wire it
+/// was verified on (`max_tokens` on Chat, `max_output_tokens` on Responses).
+/// The request streams and is dropped once the status arrives: a provider
+/// validates the cap before it generates anything, so the answer is in the
+/// status line and waiting for the reply would only spend the budget being
+/// tested.
+async fn probe_output_headroom(
     client: &reqwest::Client,
     v1: &str,
     api_key: Option<&str>,
     model: &str,
+    wire: WireFormat,
 ) -> (OutputHeadroomObservation, Vec<crate::model::ProbeAttempt>) {
-    let url = format!("{v1}/chat/completions");
+    let (url, cap) = match wire {
+        WireFormat::Chat => (format!("{v1}/chat/completions"), "max_tokens"),
+        WireFormat::Responses => (format!("{v1}/responses"), "max_output_tokens"),
+    };
     let mut attempts = Vec::new();
     for limit in OUTPUT_HEADROOM_CANDIDATES {
-        let mut body = build_chat_body(".", model);
-        body["max_tokens"] = json!(limit);
+        let mut body = match wire {
+            WireFormat::Chat => build_chat_body(".", model),
+            WireFormat::Responses => build_responses_body(".", model),
+        };
+        body[cap] = json!(limit);
         body["stream"] = json!(true);
-        apply_chat_probe_options(v1, model, &mut body);
+        if wire == WireFormat::Chat {
+            apply_chat_probe_options(v1, model, &mut body);
+        }
         let started = std::time::Instant::now();
         let mut request = client
             .post(&url)
@@ -2671,7 +2682,7 @@ async fn probe_chat_output_headroom(
         };
         attempts.push(crate::model::ProbeAttempt {
             stage: "output_headroom".into(),
-            wire: Some(WireFormat::Chat),
+            wire: Some(wire),
             outcome: match verdict {
                 Some(OutputHeadroomObservation::Accepted(_)) => "success".into(),
                 None => "rejected".into(),
@@ -2682,7 +2693,7 @@ async fn probe_chat_output_headroom(
             duration_ms: started.elapsed().as_millis() as u64,
             timeout,
             retry_after: None,
-            message: message.or_else(|| Some(format!("max_tokens={limit}"))),
+            message: message.or_else(|| Some(format!("{cap}={limit}"))),
             model_response_kind: None,
         });
         if let Some(verdict) = verdict {
@@ -2722,7 +2733,30 @@ impl ReasoningBudgetObservation {
     }
 }
 
-fn chat_reasoning_chars(body: &Value) -> usize {
+/// How much thinking a probe reply carries: `reasoning_content` on Chat,
+/// the reasoning items' text on Responses (llama.cpp puts it in `content`).
+fn reasoning_chars(body: &Value) -> usize {
+    if let Some(output) = body.get("output").and_then(Value::as_array) {
+        return output
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+            .map(|item| {
+                let text = |key: &str| {
+                    item.get(key)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|part| part.get("text").and_then(Value::as_str))
+                        .map(|text| text.trim().chars().count())
+                        .sum::<usize>()
+                };
+                match text("content") {
+                    0 => text("summary"),
+                    chars => chars,
+                }
+            })
+            .sum();
+    }
     body.pointer("/choices/0/message")
         .and_then(|message| {
             message
@@ -2739,6 +2773,7 @@ fn reasoning_budget_attempt(
     started: std::time::Instant,
     outcome: &str,
     detail: String,
+    wire: WireFormat,
 ) -> crate::model::ProbeAttempt {
     let (status, message) = match result {
         Ok((status, body, _)) if !(200..300).contains(status) => {
@@ -2749,7 +2784,7 @@ fn reasoning_budget_attempt(
     };
     crate::model::ProbeAttempt {
         stage: "reasoning_budget".into(),
-        wire: Some(WireFormat::Chat),
+        wire: Some(wire),
         outcome: outcome.into(),
         status,
         duration_ms: started.elapsed().as_millis() as u64,
@@ -2766,17 +2801,31 @@ fn reasoning_budget_attempt(
 /// lets the model think past it, is settled in one request. Only a short
 /// thinking pass needs the unbudgeted control request. The control tells an
 /// enforced budget apart from a model that had little to think about.
-async fn probe_chat_reasoning_budget(
+async fn probe_reasoning_budget(
     client: &reqwest::Client,
     v1: &str,
     api_key: Option<&str>,
     model: &str,
+    wire: WireFormat,
 ) -> (ReasoningBudgetObservation, Vec<crate::model::ProbeAttempt>) {
-    let url = format!("{v1}/chat/completions");
+    let url = match wire {
+        WireFormat::Chat => format!("{v1}/chat/completions"),
+        WireFormat::Responses => format!("{v1}/responses"),
+    };
     let request = |budget: Option<u64>| {
-        let mut body = build_chat_body(REASONING_BUDGET_PROBE_PROMPT, model);
-        body["max_tokens"] = json!(REASONING_BUDGET_PROBE_MAX_TOKENS);
-        apply_chat_probe_options(v1, model, &mut body);
+        let mut body = match wire {
+            WireFormat::Chat => {
+                let mut body = build_chat_body(REASONING_BUDGET_PROBE_PROMPT, model);
+                body["max_tokens"] = json!(REASONING_BUDGET_PROBE_MAX_TOKENS);
+                apply_chat_probe_options(v1, model, &mut body);
+                body
+            }
+            WireFormat::Responses => {
+                let mut body = build_responses_body(REASONING_BUDGET_PROBE_PROMPT, model);
+                body["max_output_tokens"] = json!(REASONING_BUDGET_PROBE_MAX_TOKENS);
+                body
+            }
+        };
         if let Some(budget) = budget {
             body[CHAT_REASONING_BUDGET_FIELD] = json!(budget);
         }
@@ -2794,7 +2843,7 @@ async fn probe_chat_reasoning_budget(
     )
     .await;
     let budgeted_chars = match &budgeted {
-        Ok((status, body, _)) if (200..300).contains(status) => chat_reasoning_chars(body),
+        Ok((status, body, _)) if (200..300).contains(status) => reasoning_chars(body),
         _ => 0,
     };
     let detail = format!("budget={REASONING_BUDGET_PROBE_TOKENS} reasoning_chars={budgeted_chars}");
@@ -2811,7 +2860,7 @@ async fn probe_chat_reasoning_budget(
         None => "success",
     };
     attempts.push(reasoning_budget_attempt(
-        &budgeted, started, outcome, detail,
+        &budgeted, started, outcome, detail, wire,
     ));
     if let Some(verdict) = verdict {
         return (verdict, attempts);
@@ -2827,7 +2876,7 @@ async fn probe_chat_reasoning_budget(
     )
     .await;
     let control_chars = match &control {
-        Ok((status, body, _)) if (200..300).contains(status) => chat_reasoning_chars(body),
+        Ok((status, body, _)) if (200..300).contains(status) => reasoning_chars(body),
         _ => 0,
     };
     let verdict = if control_chars >= REASONING_BUDGET_LONG_CHARS {
@@ -2844,6 +2893,7 @@ async fn probe_chat_reasoning_budget(
             "inconclusive"
         },
         format!("budget=none reasoning_chars={control_chars}"),
+        wire,
     ));
     (verdict, attempts)
 }
@@ -3303,16 +3353,18 @@ async fn probe_model_capability(
     };
     let mut chat_capabilities =
         merge_chat_capability_observations(existing_chat, tail_observation, reasoning_observation);
-    if verified_wire == Some(WireFormat::Chat)
-        && tool_calling == Some(true)
-        && streaming == Some(true)
+    // Both wires: llama.cpp's Responses endpoint has no output cap of its
+    // own, and a model there once thought until the whole context was full.
+    if let Some(wire) =
+        verified_wire.filter(|_| tool_calling == Some(true) && streaming == Some(true))
     {
-        let (headroom, attempts) = probe_chat_output_headroom(client, v1, api_key, &model).await;
+        let (headroom, attempts) = probe_output_headroom(client, v1, api_key, &model, wire).await;
         probe_attempts.extend(attempts);
         chat_capabilities.max_output_tokens = headroom.merge(existing_chat.max_output_tokens);
         // A thinking budget is only ever sent inside a known output ceiling.
         if reasoning_supported && chat_capabilities.max_output_tokens.is_some() {
-            let (budget, attempts) = probe_chat_reasoning_budget(client, v1, api_key, &model).await;
+            let (budget, attempts) =
+                probe_reasoning_budget(client, v1, api_key, &model, wire).await;
             probe_attempts.extend(attempts);
             chat_capabilities.reasoning_budget = budget.merge(existing_chat.reasoning_budget);
         }
@@ -4132,11 +4184,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (observation, attempts) = probe_chat_output_headroom(
+        let (observation, attempts) = probe_output_headroom(
             &default_client().unwrap(),
             &format!("http://{address}/v1"),
             None,
             "m",
+            WireFormat::Chat,
         )
         .await;
         server.abort();
@@ -4145,6 +4198,51 @@ mod tests {
         let outcomes: Vec<_> = attempts.iter().map(|a| a.outcome.as_str()).collect();
         assert_eq!(outcomes, ["rejected", "success"]);
         assert_eq!(attempts[0].status, Some(400));
+    }
+
+    #[tokio::test]
+    async fn output_headroom_on_the_responses_wire_asks_with_max_output_tokens() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+
+        async fn responses(Json(body): Json<Value>) -> axum::response::Response {
+            assert_eq!(body["stream"], true);
+            assert!(body.get("max_tokens").is_none());
+            if body["max_output_tokens"].as_u64().unwrap_or(0) > 20_000 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": {"message": "max_output_tokens must be <= 20000"}})),
+                )
+                    .into_response();
+            }
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: [DONE]\n\n",
+            )
+                .into_response()
+        }
+
+        let app = Router::new().route("/v1/responses", post(responses));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (observation, attempts) = probe_output_headroom(
+            &default_client().unwrap(),
+            &format!("http://{address}/v1"),
+            None,
+            "m",
+            WireFormat::Responses,
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(observation, OutputHeadroomObservation::Accepted(16_384));
+        assert!(attempts
+            .iter()
+            .all(|attempt| attempt.wire == Some(WireFormat::Responses)));
+        assert_eq!(
+            attempts[1].message.as_deref(),
+            Some("max_output_tokens=16384")
+        );
     }
 
     #[test]
@@ -6078,17 +6176,68 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (observation, attempts) = probe_chat_reasoning_budget(
+        let (observation, attempts) = probe_reasoning_budget(
             &default_client().unwrap(),
             &format!("http://{address}/v1"),
             None,
             "qwen4-35b",
+            WireFormat::Chat,
         )
         .await;
         server.abort();
         assert!(attempts.iter().all(|a| a.stage == "reasoning_budget"));
         let seen = seen.lock().unwrap().clone();
         (observation, seen)
+    }
+
+    /// llama.cpp's Responses endpoint returns the thinking as a reasoning
+    /// item's `reasoning_text` content, with an empty summary.
+    #[tokio::test]
+    async fn the_budget_probe_reads_responses_reasoning_items() {
+        use axum::extract::Json;
+        use axum::routing::post;
+        use axum::Router;
+
+        let app = Router::new().route(
+            "/v1/responses",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["max_output_tokens"], REASONING_BUDGET_PROBE_MAX_TOKENS);
+                let chars = if body.get(CHAT_REASONING_BUDGET_FIELD).is_some() {
+                    120
+                } else {
+                    3_000
+                };
+                Json(json!({"output": [
+                    {
+                        "type": "reasoning",
+                        "summary": [],
+                        "content": [{"type": "reasoning_text", "text": "r".repeat(chars)}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "42"}]
+                    }
+                ]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (observation, attempts) = probe_reasoning_budget(
+            &default_client().unwrap(),
+            &format!("http://{address}/v1"),
+            None,
+            "qwen4-35b",
+            WireFormat::Responses,
+        )
+        .await;
+        server.abort();
+        assert_eq!(observation, ReasoningBudgetObservation::Enforced);
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts
+            .iter()
+            .all(|attempt| attempt.wire == Some(WireFormat::Responses)));
     }
 
     #[tokio::test]
