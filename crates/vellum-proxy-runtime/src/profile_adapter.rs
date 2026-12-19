@@ -296,6 +296,9 @@ pub fn prepare_upstream_request_details(
                 RuntimeReasoningEffortTransport::ProviderSpecific,
             );
         }
+        if compatible_responses {
+            apply_output_headroom(route, &mut canonical);
+        }
         return Ok(PreparedUpstreamRequest {
             body: canonical,
             chat_diagnostics: None,
@@ -598,10 +601,14 @@ const MIN_OUTPUT_HEADROOM: u64 = 4_096;
 /// Slack for the byte/4 input estimate, which undercounts CJK and code.
 const OUTPUT_HEADROOM_MARGIN: u64 = 2_048;
 
-/// Ask for the verified output ceiling when the client set none. A provider's
-/// default cap is what cuts a long tool call or a deep reasoning pass short,
-/// and Codex never sends `max_output_tokens` on its own. Where the provider
-/// enforces a thinking budget, thinking is also kept inside that ceiling.
+/// Ask for the verified output ceiling when the client set none, on either
+/// wire. A provider's default cap is what cuts a long tool call or a deep
+/// reasoning pass short, and Codex never sends `max_output_tokens` on its
+/// own. Where the provider enforces a thinking budget, thinking is also kept
+/// inside that ceiling.
+///
+/// On the Responses wire llama.cpp's default is no cap at all: a Qwen4 step
+/// once thought for 74K tokens, until the 262K context was full.
 pub(crate) fn apply_output_headroom(route: &ProfileAdapterRoute, body: &mut Value) {
     let Some(limit) = route.chat_capabilities.max_output_tokens else {
         return;
@@ -609,22 +616,25 @@ pub(crate) fn apply_output_headroom(route: &ProfileAdapterRoute, body: &mut Valu
     let Some(object) = body.as_object_mut() else {
         return;
     };
-    let ceiling =
-        if object.contains_key("max_tokens") || object.contains_key("max_completion_tokens") {
-            let Some(client_cap) = ["max_tokens", "max_completion_tokens"]
-                .iter()
-                .find_map(|key| object.get(*key).and_then(Value::as_u64))
-            else {
-                return;
-            };
-            client_cap
-        } else {
-            let Some(ceiling) = output_ceiling(route, object, limit) else {
-                return;
-            };
-            object.insert("max_tokens".into(), json!(ceiling));
-            ceiling
+    let (client_caps, cap): (&[&str], &str) = match route.wire {
+        RuntimeWireFormat::Chat => (&["max_tokens", "max_completion_tokens"], "max_tokens"),
+        RuntimeWireFormat::Responses => (&["max_output_tokens"], "max_output_tokens"),
+    };
+    let ceiling = if client_caps.iter().any(|key| object.contains_key(*key)) {
+        let Some(client_cap) = client_caps
+            .iter()
+            .find_map(|key| object.get(*key).and_then(Value::as_u64))
+        else {
+            return;
         };
+        client_cap
+    } else {
+        let Some(ceiling) = output_ceiling(route, object, limit) else {
+            return;
+        };
+        object.insert(cap.into(), json!(ceiling));
+        ceiling
+    };
     if route.chat_capabilities.reasoning_budget && !object.contains_key(CHAT_REASONING_BUDGET_FIELD)
     {
         object.insert(
@@ -650,11 +660,7 @@ fn output_ceiling(
 ) -> Option<u64> {
     let budget = match route.context_window {
         Some(window) => {
-            let input: u64 = ["messages", "tools"]
-                .iter()
-                .filter_map(|key| object.get(*key))
-                .map(crate::compaction::estimate_json_tokens)
-                .sum();
+            let input = estimated_input_tokens(route.wire, object);
             window
                 .saturating_sub(input)
                 .saturating_sub(OUTPUT_HEADROOM_MARGIN)
@@ -663,6 +669,36 @@ fn output_ceiling(
         None => limit,
     };
     (budget >= MIN_OUTPUT_HEADROOM).then_some(budget)
+}
+
+fn estimated_input_tokens(wire: RuntimeWireFormat, object: &serde_json::Map<String, Value>) -> u64 {
+    let keys: &[&str] = match wire {
+        RuntimeWireFormat::Chat => &["messages", "tools"],
+        RuntimeWireFormat::Responses => &["instructions", "input", "tools"],
+    };
+    let total: u64 = keys
+        .iter()
+        .filter_map(|key| object.get(*key))
+        .map(crate::compaction::estimate_json_tokens)
+        .sum();
+    // A replayed reasoning item carries its text twice, as `summary` and as
+    // `content`, and the server renders only `content`.
+    let repeated: u64 = object
+        .get("input")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item.get("type").and_then(Value::as_str) == Some("reasoning")
+                && item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| !parts.is_empty())
+        })
+        .filter_map(|item| item.get("summary"))
+        .map(crate::compaction::estimate_json_tokens)
+        .sum();
+    total.saturating_sub(repeated)
 }
 
 fn apply_provider_chat_options(route: &ProfileAdapterRoute, body: &mut Value) {
@@ -913,6 +949,7 @@ pub fn normalize_compatible_responses_request(
     object.remove("client_metadata");
     let mut tools = normalize_responses_input_and_tools(object, profile, true)?;
     normalize_compatible_function_call_outputs(object);
+    drop_unanswered_reasoning(object);
     if !web_search_enabled {
         tools.retain(|tool| function_tool_name(tool) != Some("web_search"));
     }
@@ -934,6 +971,40 @@ pub fn normalize_compatible_responses_request(
     // transform.
     fold_compatible_responses_instructions(object);
     Ok(())
+}
+
+/// Drop each reasoning item that no tool call or answer follows. The Chat
+/// projection already drops such an item (see `flush_assistant_turn`).
+///
+/// This is the thinking of a response the server cut off: it hit the
+/// context or the output limit before the model acted. It is as long as the
+/// room that was left, so sent back it makes every later request too long
+/// for the same server, and so does the compaction request that should have
+/// freed the room. A Qwen4 thread on llama.cpp stopped for good this way:
+/// 74K tokens of thinking filled a 262K context.
+fn drop_unanswered_reasoning(object: &mut serde_json::Map<String, Value>) {
+    let Some(Value::Array(items)) = object.get_mut("input") else {
+        return;
+    };
+    let mut answered = false;
+    let mut keep = vec![true; items.len()];
+    for (index, item) in items.iter().enumerate().rev() {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("message");
+        if kind == "reasoning" {
+            keep[index] = answered;
+        } else {
+            // A model's own output: an answer, or a call of any tool kind
+            // (`function_call`, `custom_tool_call`, `web_search_call`, ...).
+            answered = kind.ends_with("_call")
+                || (kind == "message"
+                    && item.get("role").and_then(Value::as_str) == Some("assistant"));
+        }
+    }
+    let mut keep = keep.into_iter();
+    items.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// Lower rich function results to the portable subset implemented by strict
@@ -3078,6 +3149,87 @@ mod tests {
         assert!(full.get("max_tokens").is_none());
     }
 
+    fn responses_budget_route(context_window: Option<u64>) -> ProfileAdapterRoute {
+        let mut route = compatible_responses_route();
+        route.chat_capabilities.max_output_tokens = Some(32_768);
+        route.chat_capabilities.reasoning_budget = true;
+        route.context_window = context_window;
+        route
+    }
+
+    fn prepare_compatible_responses(request: &Value, route: &ProfileAdapterRoute) -> Value {
+        prepare_upstream_request_with_environment(
+            request,
+            route,
+            &resolve_with_options(
+                RuntimeProviderKind::OpenAiCompatible,
+                RuntimeWireFormat::Responses,
+                HarnessOptions::default(),
+                false,
+            ),
+            &executor_environment(),
+            None,
+            false,
+        )
+        .unwrap()
+    }
+
+    /// llama.cpp's Responses endpoint has no output cap of its own, so a
+    /// model could think until the context was full.
+    #[test]
+    fn a_compatible_responses_request_gets_the_verified_ceiling_and_thinking_budget() {
+        let prepared = prepare_compatible_responses(
+            &agent_loop_request(1, false),
+            &responses_budget_route(None),
+        );
+        assert_eq!(prepared["max_output_tokens"], 32_768);
+        assert_eq!(prepared[CHAT_REASONING_BUDGET_FIELD], 24_576);
+        assert!(prepared.get("max_tokens").is_none());
+
+        let unverified = prepare_compatible_responses(
+            &agent_loop_request(1, false),
+            &compatible_responses_route(),
+        );
+        assert!(unverified.get("max_output_tokens").is_none());
+        assert!(unverified.get(CHAT_REASONING_BUDGET_FIELD).is_none());
+
+        let mut capped = agent_loop_request(1, false);
+        capped["max_output_tokens"] = json!(1_024);
+        let capped = prepare_compatible_responses(&capped, &responses_budget_route(None));
+        assert_eq!(capped["max_output_tokens"], 1_024);
+        assert_eq!(capped[CHAT_REASONING_BUDGET_FIELD], 768);
+    }
+
+    /// The ceiling shrinks to what is left of the context, and replayed
+    /// thinking, sent as both `summary` and `content`, counts once.
+    #[test]
+    fn the_responses_ceiling_fits_the_context_and_counts_replayed_thinking_once() {
+        let thinking = "x".repeat(4 * 6_000);
+        let ceiling = |summary: Value| {
+            let mut request = agent_loop_request(1, false);
+            request["input"].as_array_mut().unwrap().insert(
+                2,
+                json!({
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": summary,
+                    "content": [{"type": "reasoning_text", "text": thinking}]
+                }),
+            );
+            let prepared =
+                prepare_compatible_responses(&request, &responses_budget_route(Some(30_000)));
+            assert_eq!(
+                prepared[CHAT_REASONING_BUDGET_FIELD],
+                reasoning_budget_within(prepared["max_output_tokens"].as_u64().unwrap())
+            );
+            prepared["max_output_tokens"].as_u64().unwrap()
+        };
+        let repeated = ceiling(json!([{"type": "summary_text", "text": thinking}]));
+        let once = ceiling(json!([]));
+        assert!(repeated < 30_000 - 6_000, "{repeated}");
+        assert!(repeated.abs_diff(once) <= 4, "{repeated} vs {once}");
+    }
+
     fn budget_route(limit: Option<u64>, context_window: Option<u64>) -> ProfileAdapterRoute {
         let mut route = headroom_route(limit, context_window);
         route.chat_capabilities.reasoning_budget = true;
@@ -3867,6 +4019,73 @@ mod tests {
             .expect("the reasoning item must be replayed");
         assert!(reasoning["summary"].is_array());
         assert_eq!(reasoning["content"][0]["text"], thinking);
+    }
+
+    fn reasoning_item(id: &str, text: &str) -> Value {
+        json!({
+            "type": "reasoning",
+            "id": id,
+            "summary": [{"type": "summary_text", "text": text}],
+            "content": [{"type": "reasoning_text", "text": text}]
+        })
+    }
+
+    fn replayed_reasoning_ids(request: &Value) -> Vec<String> {
+        let profile = resolve_with_options(
+            RuntimeProviderKind::OpenAiCompatible,
+            RuntimeWireFormat::Responses,
+            HarnessOptions::default(),
+            false,
+        );
+        let prepared = prepare_upstream_request_with_environment(
+            request,
+            &compatible_responses_route(),
+            &profile,
+            &executor_environment(),
+            None,
+            false,
+        )
+        .unwrap();
+        prepared["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .map(|item| item["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// The thinking of a response the server cut off has no tool call or
+    /// answer after it. It is as long as the room that was left, so sent
+    /// back it would make the next request, compaction included, too long.
+    #[test]
+    fn compatible_responses_drops_reasoning_that_nothing_answered() {
+        let mut request = agent_loop_request(1, false);
+        let input = request["input"].as_array_mut().unwrap();
+        input.insert(2, reasoning_item("rs_called", "Run the build."));
+        input.push(reasoning_item("rs_answered", "It built."));
+        input.push(json!({"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": "The build passed."}
+        ]}));
+        input.push(json!({"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "run the tests"}
+        ]}));
+        input.push(reasoning_item("rs_cut_off", "The tests are in"));
+        input.push(json!({"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "is it done?"}
+        ]}));
+        assert_eq!(
+            replayed_reasoning_ids(&request),
+            ["rs_called", "rs_answered"]
+        );
+
+        // Nothing at all after it: the input ends with the cut-off thinking.
+        let mut request = agent_loop_request(1, false);
+        request["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(reasoning_item("rs_last", "The tests are in"));
+        assert!(replayed_reasoning_ids(&request).is_empty());
     }
 
     #[test]

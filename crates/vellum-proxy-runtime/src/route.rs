@@ -266,9 +266,12 @@ pub struct RuntimeChatCapabilities {
     pub continuation_tail: ContinuationTail,
     #[serde(default)]
     pub reasoning_replay: ReasoningReplay,
-    /// Largest `max_tokens` this model's provider was seen to accept. Chat
-    /// providers default to a small output cap (llama.cpp: 16 384), and a
-    /// long command or a deep reasoning pass runs into it mid-stream. `None`
+    /// Largest output cap this model's provider was seen to accept, on the
+    /// wire the model was verified on (`max_tokens` on Chat,
+    /// `max_output_tokens` on Responses). Chat providers default to a small
+    /// cap (llama.cpp: 16 384), and a long command or a deep reasoning pass
+    /// runs into it mid-stream. llama.cpp's Responses endpoint has none at
+    /// all, so a model there can think until the context is full. `None`
     /// means unverified: Vellum then sends no cap and the provider default
     /// stands, because an unaccepted value fails the whole request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
