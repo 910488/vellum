@@ -304,19 +304,24 @@ pub fn response_contains_visible_text(response: &Value) -> bool {
     response
         .get("output")
         .and_then(Value::as_array)
-        .is_some_and(|output| {
-            output.iter().any(|item| {
-                item.get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| {
-                        parts.iter().any(|part| {
-                            part.get("text")
-                                .and_then(Value::as_str)
-                                .is_some_and(|text| !text.trim().is_empty())
-                        })
-                    })
+        .is_some_and(|output| output.iter().any(item_has_visible_text))
+}
+
+/// Whether an output item shows the user any text. A reasoning item does
+/// not, even though it can carry the server's thinking as `reasoning_text`
+/// content: a turn with only reasoning is still a turn that said nothing.
+fn item_has_visible_text(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) != Some("reasoning")
+        && item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
             })
-        })
 }
 
 pub fn set_message_phase_at_pointer(value: &mut Value, pointer: &str, phase: &str) {
@@ -359,17 +364,14 @@ pub fn assign_response_message_phases(response: &mut Value) {
 /// Third-party providers may deliver reasoning as raw provider text or as a
 /// readable summary. Normalize every reasoning object to the readable
 /// `summary` form Codex understands and never forward opaque ciphertext.
+/// `reasoning_text` content stays: Codex stores it and sends it back, and an
+/// OpenAI-compatible Responses server reads the model's earlier thinking only
+/// from there.
 pub fn normalize_third_party_readable_reasoning(value: &mut Value) {
     match value {
         Value::Object(object) => {
             if object.get("type").and_then(Value::as_str) == Some("reasoning") {
-                let readable = object
-                    .get("reasoning_content")
-                    .or_else(|| object.get("content"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_string);
+                let readable = crate::adapter::readable_reasoning_text(object);
                 let has_summary =
                     object
                         .get("summary")
@@ -390,7 +392,17 @@ pub fn normalize_third_party_readable_reasoning(value: &mut Value) {
                     }
                 }
                 object.remove("encrypted_content");
-                object.remove("content");
+                match crate::adapter::reasoning_text_content(object.get("content")) {
+                    Some(text) => {
+                        object.insert(
+                            "content".into(),
+                            json!([{"type": "reasoning_text", "text": text}]),
+                        );
+                    }
+                    None => {
+                        object.remove("content");
+                    }
+                }
             }
             object.remove("reasoning_content");
             for child in object.values_mut() {
@@ -795,17 +807,7 @@ impl ThirdPartySseNormalizer {
             "response.output_item.added" | "response.output_item.done"
         ) {
             if let Some(item) = value.get_mut("item") {
-                if item
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| {
-                        parts.iter().any(|part| {
-                            part.get("text")
-                                .and_then(Value::as_str)
-                                .is_some_and(|text| !text.trim().is_empty())
-                        })
-                    })
-                {
+                if item_has_visible_text(item) {
                     self.saw_visible_text = true;
                 }
                 let item_id = item
@@ -1087,6 +1089,83 @@ mod reasoning_preview_tests {
                 "delta {chunk:?} was not forwarded verbatim: {block}"
             );
         }
+    }
+
+    /// llama.cpp's `/v1/responses` streams thinking as `reasoning_text` and
+    /// closes the item with it in `content`. Codex records that item, so the
+    /// text has to survive for the next request to carry it back.
+    #[test]
+    fn a_reasoning_text_item_reaches_codex_with_its_content_and_a_summary() {
+        let thinking = "\nThe build script lives in the root.\n";
+        let mut normalizer = ThirdPartySseNormalizer::new(&json!({}), false);
+        let event = format_sse_value(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": thinking}],
+                    "encrypted_content": ""
+                }
+            }),
+        );
+        let blocks = normalizer.push_block(&event).expect("well-formed");
+        let data = blocks
+            .iter()
+            .flat_map(|block| block.lines())
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("the item is forwarded");
+        let forwarded: Value = serde_json::from_str(data).unwrap();
+        let item = &forwarded["item"];
+        assert_eq!(
+            item["content"],
+            json!([{"type": "reasoning_text", "text": thinking}])
+        );
+        assert_eq!(item["summary"][0]["text"], thinking.trim());
+        assert!(item.get("encrypted_content").is_none());
+    }
+
+    /// The thinking a reasoning item carries is not an answer: a turn that
+    /// produced only reasoning still fails so Codex can retry it.
+    #[test]
+    fn a_turn_with_only_reasoning_text_still_fails() {
+        let reasoning = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "Thinking about it."}]
+        });
+        let mut normalizer = ThirdPartySseNormalizer::new(&json!({}), false);
+        let mut transcript = normalizer
+            .push_block(&format_sse_value(
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": reasoning.clone()
+                }),
+            ))
+            .expect("well-formed")
+            .join("");
+        transcript.push_str(
+            &normalizer
+                .push_block(&format_sse_value(
+                    "response.completed",
+                    json!({
+                        "type": "response.completed",
+                        "response": {"output": [reasoning]}
+                    }),
+                ))
+                .expect("well-formed")
+                .join(""),
+        );
+        assert!(
+            transcript.contains("retry the turn"),
+            "a reasoning-only turn must fail: {transcript}"
+        );
     }
 
     #[test]

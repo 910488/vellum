@@ -562,23 +562,57 @@ fn reasoning_has_summary_text(summary: Option<&Value>) -> bool {
     })
 }
 
+/// The text of a reasoning item's `reasoning_text` content parts, joined,
+/// exactly as the provider wrote it. `None` when none of it is visible.
+///
+/// OpenAI-compatible Responses servers (llama.cpp, vLLM) put a model's
+/// thinking here rather than in `summary`.
+pub fn reasoning_text_content(content: Option<&Value>) -> Option<String> {
+    let text = content?
+        .as_array()?
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("reasoning_text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Readable reasoning on a reasoning item, wherever the provider put it:
+/// Chat-style `reasoning_content`, a plain `content` string, or Responses
+/// `reasoning_text` parts. Trimmed, for the `summary` Codex shows.
+pub fn readable_reasoning_text(object: &serde_json::Map<String, Value>) -> Option<String> {
+    ["reasoning_content", "content"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_str))
+        .map(str::to_string)
+        .or_else(|| reasoning_text_content(object.get("content")))
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
 /// Remove provider-owned ciphertext while preserving a readable reasoning
 /// summary. This is the portable baseline for unprobed transitions. Empty
 /// reasoning items are removed rather than sending malformed placeholders.
 pub fn strip_opaque_reasoning_keep_summary(value: &mut Value) {
+    strip_opaque_reasoning(value, false);
+}
+
+/// [`strip_opaque_reasoning_keep_summary`] for an OpenAI-compatible
+/// Responses route: a reasoning item also keeps its `reasoning_text` content.
+/// That is where these servers emit a model's thinking and the only place
+/// they read it back from. llama.cpp renders `content`, never `summary`, into
+/// the chat template, and refuses a reasoning item without it.
+pub fn strip_opaque_reasoning_keep_readable(value: &mut Value) {
+    strip_opaque_reasoning(value, true);
+}
+
+fn strip_opaque_reasoning(value: &mut Value, keep_reasoning_text: bool) {
     match value {
         Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("reasoning")
-                && !reasoning_has_summary_text(object.get("summary"))
-            {
-                let readable = object
-                    .get("reasoning_content")
-                    .or_else(|| object.get("content"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_string);
-                if let Some(readable) = readable {
+            let reasoning = object.get("type").and_then(Value::as_str) == Some("reasoning");
+            if reasoning && !reasoning_has_summary_text(object.get("summary")) {
+                if let Some(readable) = readable_reasoning_text(object) {
                     object.insert(
                         "summary".into(),
                         json!([{"type": "summary_text", "text": readable}]),
@@ -587,16 +621,26 @@ pub fn strip_opaque_reasoning_keep_summary(value: &mut Value) {
             }
             object.remove("encrypted_content");
             object.remove("reasoning_content");
-            if object.get("type").and_then(Value::as_str) == Some("reasoning") {
-                object.remove("content");
+            if reasoning {
+                match reasoning_text_content(object.get("content")) {
+                    Some(text) if keep_reasoning_text => {
+                        object.insert(
+                            "content".into(),
+                            json!([{"type": "reasoning_text", "text": text}]),
+                        );
+                    }
+                    _ => {
+                        object.remove("content");
+                    }
+                }
             }
             for child in object.values_mut() {
-                strip_opaque_reasoning_keep_summary(child);
+                strip_opaque_reasoning(child, keep_reasoning_text);
             }
         }
         Value::Array(values) => {
             for child in values.iter_mut() {
-                strip_opaque_reasoning_keep_summary(child);
+                strip_opaque_reasoning(child, keep_reasoning_text);
             }
             values.retain(|child| {
                 if child.get("type").and_then(Value::as_str) != Some("reasoning") {
@@ -604,6 +648,7 @@ pub fn strip_opaque_reasoning_keep_summary(value: &mut Value) {
                 }
                 reasoning_has_summary_text(child.get("summary"))
                     || nonempty_json_string(child.get("content"))
+                    || reasoning_text_content(child.get("content")).is_some()
             });
         }
         _ => {}

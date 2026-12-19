@@ -83,19 +83,15 @@ fn assign_response_message_phases(response: &mut Value) {
 }
 
 /// Fold third-party readable reasoning (`reasoning_content` / `content`) into
-/// a `summary`, and strip opaque provider ciphertext and raw reasoning text
-/// from reasoning items so nothing provider-private reaches Codex history.
+/// a `summary`, and strip opaque provider ciphertext so nothing
+/// provider-private reaches Codex history. `reasoning_text` content stays:
+/// Codex stores it and sends it back, and an OpenAI-compatible Responses
+/// server reads the model's earlier thinking only from there.
 fn normalize_third_party_readable_reasoning(value: &mut Value) {
     match value {
         Value::Object(object) => {
             if object.get("type").and_then(Value::as_str) == Some("reasoning") {
-                let readable = object
-                    .get("reasoning_content")
-                    .or_else(|| object.get("content"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_string);
+                let readable = crate::adapter::readable_reasoning_text(object);
                 let has_summary =
                     object
                         .get("summary")
@@ -116,7 +112,17 @@ fn normalize_third_party_readable_reasoning(value: &mut Value) {
                     }
                 }
                 object.remove("encrypted_content");
-                object.remove("content");
+                match crate::adapter::reasoning_text_content(object.get("content")) {
+                    Some(text) => {
+                        object.insert(
+                            "content".into(),
+                            serde_json::json!([{"type": "reasoning_text", "text": text}]),
+                        );
+                    }
+                    None => {
+                        object.remove("content");
+                    }
+                }
             }
             object.remove("reasoning_content");
             for child in object.values_mut() {
@@ -241,6 +247,35 @@ mod tests {
         assert_eq!(reasoning["summary"][0]["text"], "provider thought");
         assert!(reasoning.get("reasoning_content").is_none());
         assert!(reasoning.get("content").is_none());
+    }
+
+    /// The shape llama.cpp's `/v1/responses` returns for a thinking model.
+    #[test]
+    fn reasoning_text_content_is_kept_and_folded_into_summary() {
+        let request = json!({"model": "m"});
+        let thinking = "\nThe build script lives in the root.\n";
+        let body = json!({
+            "id": "resp_1",
+            "object": "response",
+            "status": "completed",
+            "output": [{
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": thinking}],
+                "encrypted_content": ""
+            }]
+        });
+        let normalized =
+            normalize_non_streaming_response(&request, RuntimeWireFormat::Responses, "m", body)
+                .unwrap();
+        let reasoning = &normalized["output"][0];
+        assert_eq!(reasoning["summary"][0]["text"], thinking.trim());
+        assert_eq!(
+            reasoning["content"],
+            json!([{"type": "reasoning_text", "text": thinking}])
+        );
+        assert!(reasoning.get("encrypted_content").is_none());
     }
 
     #[test]
