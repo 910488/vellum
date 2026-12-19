@@ -304,19 +304,24 @@ pub fn response_contains_visible_text(response: &Value) -> bool {
     response
         .get("output")
         .and_then(Value::as_array)
-        .is_some_and(|output| {
-            output.iter().any(|item| {
-                item.get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| {
-                        parts.iter().any(|part| {
-                            part.get("text")
-                                .and_then(Value::as_str)
-                                .is_some_and(|text| !text.trim().is_empty())
-                        })
-                    })
+        .is_some_and(|output| output.iter().any(item_has_visible_text))
+}
+
+/// Whether an output item shows the user any text. A reasoning item does
+/// not, even though it can carry the server's thinking as `reasoning_text`
+/// content: a turn with only reasoning is still a turn that said nothing.
+fn item_has_visible_text(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) != Some("reasoning")
+        && item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
             })
-        })
 }
 
 pub fn set_message_phase_at_pointer(value: &mut Value, pointer: &str, phase: &str) {
@@ -802,17 +807,7 @@ impl ThirdPartySseNormalizer {
             "response.output_item.added" | "response.output_item.done"
         ) {
             if let Some(item) = value.get_mut("item") {
-                if item
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| {
-                        parts.iter().any(|part| {
-                            part.get("text")
-                                .and_then(Value::as_str)
-                                .is_some_and(|text| !text.trim().is_empty())
-                        })
-                    })
-                {
+                if item_has_visible_text(item) {
                     self.saw_visible_text = true;
                 }
                 let item_id = item
@@ -1131,6 +1126,46 @@ mod reasoning_preview_tests {
         );
         assert_eq!(item["summary"][0]["text"], thinking.trim());
         assert!(item.get("encrypted_content").is_none());
+    }
+
+    /// The thinking a reasoning item carries is not an answer: a turn that
+    /// produced only reasoning still fails so Codex can retry it.
+    #[test]
+    fn a_turn_with_only_reasoning_text_still_fails() {
+        let reasoning = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "Thinking about it."}]
+        });
+        let mut normalizer = ThirdPartySseNormalizer::new(&json!({}), false);
+        let mut transcript = normalizer
+            .push_block(&format_sse_value(
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": reasoning.clone()
+                }),
+            ))
+            .expect("well-formed")
+            .join("");
+        transcript.push_str(
+            &normalizer
+                .push_block(&format_sse_value(
+                    "response.completed",
+                    json!({
+                        "type": "response.completed",
+                        "response": {"output": [reasoning]}
+                    }),
+                ))
+                .expect("well-formed")
+                .join(""),
+        );
+        assert!(
+            transcript.contains("retry the turn"),
+            "a reasoning-only turn must fail: {transcript}"
+        );
     }
 
     #[test]

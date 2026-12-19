@@ -1036,14 +1036,20 @@ fn portable_compatible_tool_output(output: Value) -> String {
     text.join("\n")
 }
 
-/// Fold the system/developer items that open the input into the top-level
+/// Fold the system/developer items of the opening into the top-level
 /// `instructions`, and keep each later one where it stands (see
 /// [`append_later_instruction`]).
 ///
-/// Codex adds developer notices in the middle of a turn: `<command_sessions>`
-/// whenever a background command starts or ends. Moving them up into
-/// `instructions` rewrote the start of the prompt each time, so a
-/// prefix-caching server had to process the whole conversation again. On a
+/// The opening is everything before the model's first output: Codex's
+/// context bundle (developer and user messages) and, after a compaction, the
+/// summary (a user message) with the developer instructions Codex sends
+/// again after it. That part of the history only changes when a compaction
+/// rewrites it.
+///
+/// After it, Codex adds developer notices in the middle of a turn:
+/// `<command_sessions>` whenever a background command starts or ends. Moving
+/// them up into `instructions` rewrote the start of the prompt each time, so
+/// a prefix-caching server had to process the whole conversation again. On a
 /// local Qwen4 at 175K tokens that was 130-150 seconds before every such step.
 /// Where they stand, they only add to the end of the prompt.
 fn fold_compatible_responses_instructions(object: &mut serde_json::Map<String, Value>) {
@@ -1055,11 +1061,11 @@ fn fold_compatible_responses_instructions(object: &mut serde_json::Map<String, V
     let mut opening = true;
     let mut kept = Vec::with_capacity(items.len());
     for mut item in std::mem::take(items) {
-        if !matches!(
-            item.get("role").and_then(Value::as_str),
-            Some("system" | "developer")
-        ) {
-            opening = false;
+        let role = item.get("role").and_then(Value::as_str);
+        if !matches!(role, Some("system" | "developer")) {
+            if role != Some("user") {
+                opening = false;
+            }
             kept.push(item);
             continue;
         }
@@ -2269,14 +2275,15 @@ fn assistant_has_non_reasoning_content(message: &Value) -> bool {
 
 /// Strict Chat templates (llama.cpp's Ornith parser, Qwen) accept exactly
 /// one system message, and only as the first message. The system messages
-/// that open the conversation collapse into that head; a later one stays
-/// where it stands (see [`append_later_instruction`]). Codex adds
-/// developer notices in the middle of a turn (`<command_sessions>` whenever a
-/// background command starts or ends), and moving them into the head
-/// rewrote the start of the prompt each time, so a prefix-caching provider
-/// had to process the whole conversation again. A notice that falls between
-/// a tool call and its results waits until the results are in, so it never
-/// splits the pairing.
+/// of the opening collapse into that head: everything before the model's
+/// first output, counting a compaction checkpoint as part of the opening
+/// (see [`fold_compatible_responses_instructions`]). A later one stays where
+/// it stands (see [`append_later_instruction`]). Codex adds developer notices
+/// in the middle of a turn (`<command_sessions>` whenever a background
+/// command starts or ends), and moving them into the head rewrote the start
+/// of the prompt each time, so a prefix-caching provider had to process the
+/// whole conversation again. A notice that falls between a tool call and its
+/// results waits until the results are in, so it never splits the pairing.
 fn collapse_system_messages_to_head(projection: ChatProjection) -> ChatProjection {
     let mut system = Vec::new();
     let mut system_provenance = None;
@@ -2304,7 +2311,8 @@ fn collapse_system_messages_to_head(projection: ChatProjection) -> ChatProjectio
             }
             continue;
         }
-        opening = false;
+        opening = opening
+            && (role == Some("user") || crate::replay::is_chat_checkpoint_message(&message));
         if role != Some("tool") {
             place_chat_notices(&mut rest, notices.drain(..));
         }
@@ -3564,13 +3572,16 @@ mod tests {
         );
     }
 
+    /// The opening lasts until the model's first output, so a system item
+    /// between user messages still joins the instructions; one after the
+    /// model has answered becomes a user message where it stands.
     #[test]
-    fn compatible_responses_turns_later_system_items_into_user_messages_in_place() {
+    fn compatible_responses_keeps_system_items_after_model_output_in_place() {
         let mut object = json!({
             "instructions": "catalog instructions",
             "input": [
                 {"type": "message", "role": "user", "content": "first"},
-                {"type": "message", "role": "system", "content": "late system"},
+                {"type": "message", "role": "system", "content": "opening system"},
                 {"type": "message", "role": "assistant", "content": "reply"},
                 {"type": "message", "role": "developer", "content": [
                     {"type": "input_text", "text": "checkpoint"}
@@ -3580,17 +3591,19 @@ mod tests {
         });
         fold_compatible_responses_instructions(object.as_object_mut().unwrap());
 
-        assert_eq!(object["instructions"], "catalog instructions");
+        assert_eq!(
+            object["instructions"],
+            "catalog instructions\n\nopening system"
+        );
         let input = object["input"].as_array().unwrap();
         assert_eq!(
             input
                 .iter()
                 .map(|item| item["role"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["user", "user", "assistant", "user", "user"]
+            ["user", "assistant", "user", "user"]
         );
-        assert_eq!(input[1]["content"], "late system");
-        assert_eq!(input[3]["content"][0]["text"], "checkpoint");
+        assert_eq!(input[2]["content"][0]["text"], "checkpoint");
     }
 
     fn compatible_responses_route() -> ProfileAdapterRoute {
@@ -5237,6 +5250,81 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("install the extension"));
+    }
+
+    /// After a compaction Codex sends the summary as a user message, then its
+    /// developer instructions again, and a background command can add a
+    /// notice before the model answers. All of that is the opening: the
+    /// developer text joins the instructions and the summary stays the last
+    /// thing the model reads.
+    #[test]
+    fn compatible_responses_folds_the_developer_items_after_a_compaction_summary() {
+        let mut object = json!({
+            "instructions": "base",
+            "input": [
+                {"type": "message", "role": "developer", "content": "<permissions instructions>"},
+                {"type": "message", "role": "user", "content": "<environment_context>"},
+                native_local_compaction_summary("{\"next\":\"run the tests\"}"),
+                {"type": "message", "role": "developer", "content": "<collaboration_mode>"},
+                {"type": "message", "role": "developer", "content": "<command_sessions>running 1</command_sessions>"}
+            ]
+        });
+        fold_compatible_responses_instructions(object.as_object_mut().unwrap());
+
+        assert_eq!(
+            object["instructions"],
+            "base\n\n<permissions instructions>\n\n<collaboration_mode>\n\n<command_sessions>running 1</command_sessions>"
+        );
+        let input = object["input"].as_array().unwrap();
+        assert_eq!(
+            input
+                .iter()
+                .map(|item| item["role"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["user", "user"]
+        );
+        assert!(
+            crate::adapter::content_to_plain_string(&input[1]["content"])
+                .starts_with(crate::compaction::OFFICIAL_SUMMARY_PREFIX)
+        );
+    }
+
+    /// On Chat the same opening keeps the checkpoint the last message before
+    /// the fixed continuation the model resumes from: a notice there as a
+    /// user message would have taken that place.
+    #[test]
+    fn a_notice_after_a_compaction_checkpoint_keeps_the_resume_continuation() {
+        let converted = responses_to_chat(&json!({
+            "model": "vlm-qwen",
+            "stream": false,
+            "input": [
+                {"role": "user", "content": "install the extension on the emulator"},
+                native_local_compaction_summary("{\"next\":\"push the unpacked folder\"}"),
+                {"type": "message", "role": "developer", "content": "<collaboration_mode>"},
+                {"type": "message", "role": "developer", "content": "<command_sessions>running 1</command_sessions>"}
+            ]
+        }))
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .count(),
+            1
+        );
+        assert_eq!(messages[0]["role"], "system");
+        let head = messages[0]["content"].as_str().unwrap();
+        assert!(head.contains("<collaboration_mode>"));
+        assert!(head.contains("<command_sessions>running 1</command_sessions>"));
+        assert!(crate::replay::is_chat_checkpoint_message(
+            &messages[messages.len() - 2]
+        ));
+        assert_eq!(resume_continuations(messages), 1);
+        assert_eq!(
+            messages.last().unwrap()["content"],
+            crate::replay::CHAT_CHECKPOINT_RESUME_TEXT
+        );
     }
 
     /// The turn Codex sends immediately after a mid-turn local compaction:
