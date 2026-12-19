@@ -121,6 +121,13 @@ pub enum RuntimeError {
     #[error("tool loop limit exceeded: {0}")]
     ToolLoopLimit(String),
 
+    /// A third-party turn kept making the same tool call and getting the same
+    /// result (see [`crate::tool_repetition`]). A 400 on purpose: resending
+    /// the request would hit the limit again, and Codex retries every failure
+    /// whose code does not say the input itself is the problem.
+    #[error("tool repetition limit: {0}")]
+    ToolRepetitionLimit(String),
+
     /// Auto Review / Guardian failed.
     #[error("review error: {0}")]
     Review(String),
@@ -201,6 +208,7 @@ impl RuntimeError {
             Self::History(_) => "history",
             Self::Search(_) => "search",
             Self::ToolLoopLimit(_) => "tool_loop_limit",
+            Self::ToolRepetitionLimit(_) => "tool_repetition_limit",
             Self::Review(_) => "review",
             Self::LifecycleDraining(_) => "lifecycle_draining",
             Self::ProxyStopped(_) => "proxy_stopped",
@@ -219,7 +227,8 @@ impl RuntimeError {
             Self::InvalidRequest(_)
             | Self::HarnessMismatch(_)
             | Self::ProviderRequestRejected { .. }
-            | Self::PreviousResponseNotFound(_) => StatusCode::BAD_REQUEST,
+            | Self::PreviousResponseNotFound(_)
+            | Self::ToolRepetitionLimit(_) => StatusCode::BAD_REQUEST,
             Self::UnsupportedMode(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::UnsupportedMedia(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::RouteNotFound(_) | Self::RouteInactive(_) => StatusCode::NOT_FOUND,
@@ -377,6 +386,7 @@ mod tests {
             RuntimeError::History("h".into()),
             RuntimeError::Search("s".into()),
             RuntimeError::ToolLoopLimit("web_search".into()),
+            RuntimeError::ToolRepetitionLimit("exec_command".into()),
             RuntimeError::Review("r".into()),
             RuntimeError::LifecycleDraining("d".into()),
             RuntimeError::ProxyStopped("user stopped proxy".into()),
