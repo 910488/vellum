@@ -388,13 +388,87 @@ pub fn core_version(binary: &Path) -> AppResult<String> {
         .to_string())
 }
 
+/// The Official core Codex Desktop runs.
+///
+/// Desktop used to unpack its core into `bin\<hash>\` and run it from there,
+/// so the newest copy was the current core. 26.1209 runs the core it ships in
+/// its package and no longer makes the copy, so the newest copy left behind
+/// is whatever an older Desktop unpacked: on 2026-12-12 a 0.174 core under a
+/// Desktop shipping 0.177.1. Vellum pinned that, checked Enhanced
+/// compatibility against it, and every launch then reported Official drift.
+///
+/// So the core shipped beside the running Desktop (or, with none running, the
+/// newest installed package) decides. A copy with the same bytes is still
+/// preferred, since it is what Desktop runs where it makes copies; the shipped
+/// file itself is used only where this process may execute it, and otherwise
+/// the newest copy stays the answer, as before.
 #[cfg(target_os = "windows")]
 fn desktop_binary() -> Option<PathBuf> {
     let root = dirs::data_local_dir()?
         .join("OpenAI")
         .join("Codex")
         .join("bin");
-    newest_codex_binary(&root, "codex.exe")
+    let shipped = crate::commands::runtime::codex_desktop_executable()
+        .and_then(|desktop| crate::enhanced_runtime::official_drift::desktop_shipped_core(&desktop))
+        .or_else(|| {
+            crate::enhanced_runtime::official_drift::staged_desktop_cores()
+                .into_iter()
+                .next()
+        });
+    choose_desktop_binary(
+        codex_binaries_newest_first(&root, "codex.exe"),
+        shipped.as_deref(),
+        same_bytes,
+        crate::enhanced_runtime::official_drift::may_execute,
+    )
+}
+
+/// See [`desktop_binary`].
+#[cfg(any(target_os = "windows", test))]
+fn choose_desktop_binary(
+    copies: Vec<PathBuf>,
+    shipped: Option<&Path>,
+    same: impl Fn(&Path, &Path) -> bool,
+    runnable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let Some(shipped) = shipped else {
+        return copies.into_iter().next();
+    };
+    if let Some(copy) = copies.iter().find(|copy| same(copy, shipped)) {
+        return Some(copy.clone());
+    }
+    if runnable(shipped) {
+        return Some(shipped.to_path_buf());
+    }
+    copies.into_iter().next()
+}
+
+/// Same length, then same digest. Cores are a few hundred MB, so a digest is
+/// computed only for files of equal length and remembered per file state.
+#[cfg(target_os = "windows")]
+fn same_bytes(left: &Path, right: &Path) -> bool {
+    let (Ok(left_meta), Ok(right_meta)) = (fs::metadata(left), fs::metadata(right)) else {
+        return false;
+    };
+    left_meta.len() == right_meta.len()
+        && cached_digest(left, &left_meta).is_some_and(|digest| {
+            cached_digest(right, &right_meta).as_deref() == Some(digest.as_str())
+        })
+}
+
+#[cfg(target_os = "windows")]
+fn cached_digest(path: &Path, metadata: &fs::Metadata) -> Option<String> {
+    type Key = (PathBuf, u64, Option<std::time::SystemTime>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, String>>> =
+        std::sync::OnceLock::new();
+    let key = (path.to_path_buf(), metadata.len(), metadata.modified().ok());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(digest) = cache.lock().ok()?.get(&key) {
+        return Some(digest.clone());
+    }
+    let digest = crate::enhanced_runtime::launch_manifest::sha256_file(path).ok()?;
+    cache.lock().ok()?.insert(key, digest.clone());
+    Some(digest)
 }
 
 #[cfg(target_os = "macos")]
@@ -410,9 +484,10 @@ fn desktop_binary() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn newest_codex_binary(root: &Path, name: &str) -> Option<PathBuf> {
+fn codex_binaries_newest_first(root: &Path, name: &str) -> Vec<PathBuf> {
     let mut candidates = fs::read_dir(root)
-        .ok()?
+        .into_iter()
+        .flatten()
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let path = entry.path().join(name);
@@ -421,7 +496,7 @@ fn newest_codex_binary(root: &Path, name: &str) -> Option<PathBuf> {
         })
         .collect::<Vec<_>>();
     candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
-    candidates.into_iter().next().map(|(_, path)| path)
+    candidates.into_iter().map(|(_, path)| path).collect()
 }
 
 fn desktop_schema_hash(binary: &Path) -> AppResult<String> {
@@ -699,6 +774,42 @@ fn valid_sha256(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_core_shipped_with_desktop_wins_over_a_stale_unpacked_copy() {
+        let stale = PathBuf::from(r"C:\bin\old\codex.exe");
+        let current = PathBuf::from(r"C:\bin\new\codex.exe");
+        let shipped = PathBuf::from(r"C:\WindowsApps\pkg\app\resources\codex.exe");
+        let same_as_shipped = |left: &Path, right: &Path| {
+            (left == current && right == shipped) || (left == shipped && right == current)
+        };
+
+        // Desktop 26.1209 makes no copy: only an old one is left.
+        assert_eq!(
+            choose_desktop_binary(vec![stale.clone()], Some(&shipped), |_, _| false, |_| true),
+            Some(shipped.clone())
+        );
+        // A copy of the shipped bytes is what Desktop runs where it copies.
+        assert_eq!(
+            choose_desktop_binary(
+                vec![stale.clone(), current.clone()],
+                Some(&shipped),
+                same_as_shipped,
+                |_| true
+            ),
+            Some(current.clone())
+        );
+        // Where the package's file may not be executed, keep the old answer.
+        assert_eq!(
+            choose_desktop_binary(vec![stale.clone()], Some(&shipped), |_, _| false, |_| false),
+            Some(stale.clone())
+        );
+        // No Desktop package found at all: the newest copy, as before.
+        assert_eq!(
+            choose_desktop_binary(vec![stale.clone()], None, |_, _| false, |_| true),
+            Some(stale)
+        );
+    }
 
     #[test]
     fn release_selection_requires_exact_tag_asset_url_and_publisher_digest() {
