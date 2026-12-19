@@ -359,17 +359,14 @@ pub fn assign_response_message_phases(response: &mut Value) {
 /// Third-party providers may deliver reasoning as raw provider text or as a
 /// readable summary. Normalize every reasoning object to the readable
 /// `summary` form Codex understands and never forward opaque ciphertext.
+/// `reasoning_text` content stays: Codex stores it and sends it back, and an
+/// OpenAI-compatible Responses server reads the model's earlier thinking only
+/// from there.
 pub fn normalize_third_party_readable_reasoning(value: &mut Value) {
     match value {
         Value::Object(object) => {
             if object.get("type").and_then(Value::as_str) == Some("reasoning") {
-                let readable = object
-                    .get("reasoning_content")
-                    .or_else(|| object.get("content"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_string);
+                let readable = crate::adapter::readable_reasoning_text(object);
                 let has_summary =
                     object
                         .get("summary")
@@ -390,7 +387,17 @@ pub fn normalize_third_party_readable_reasoning(value: &mut Value) {
                     }
                 }
                 object.remove("encrypted_content");
-                object.remove("content");
+                match crate::adapter::reasoning_text_content(object.get("content")) {
+                    Some(text) => {
+                        object.insert(
+                            "content".into(),
+                            json!([{"type": "reasoning_text", "text": text}]),
+                        );
+                    }
+                    None => {
+                        object.remove("content");
+                    }
+                }
             }
             object.remove("reasoning_content");
             for child in object.values_mut() {
@@ -1087,6 +1094,43 @@ mod reasoning_preview_tests {
                 "delta {chunk:?} was not forwarded verbatim: {block}"
             );
         }
+    }
+
+    /// llama.cpp's `/v1/responses` streams thinking as `reasoning_text` and
+    /// closes the item with it in `content`. Codex records that item, so the
+    /// text has to survive for the next request to carry it back.
+    #[test]
+    fn a_reasoning_text_item_reaches_codex_with_its_content_and_a_summary() {
+        let thinking = "\nThe build script lives in the root.\n";
+        let mut normalizer = ThirdPartySseNormalizer::new(&json!({}), false);
+        let event = format_sse_value(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": thinking}],
+                    "encrypted_content": ""
+                }
+            }),
+        );
+        let blocks = normalizer.push_block(&event).expect("well-formed");
+        let data = blocks
+            .iter()
+            .flat_map(|block| block.lines())
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("the item is forwarded");
+        let forwarded: Value = serde_json::from_str(data).unwrap();
+        let item = &forwarded["item"];
+        assert_eq!(
+            item["content"],
+            json!([{"type": "reasoning_text", "text": thinking}])
+        );
+        assert_eq!(item["summary"][0]["text"], thinking.trim());
+        assert!(item.get("encrypted_content").is_none());
     }
 
     #[test]

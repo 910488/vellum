@@ -229,11 +229,19 @@ pub fn prepare_upstream_request_details(
     // scrub removes every field with that name. All remaining opaque provider
     // state is still stripped below and can never reach a translated route.
     materialize_portable_agent_messages(&mut canonical);
+    let compatible_responses = route.provider_kind == RuntimeProviderKind::OpenAiCompatible
+        && route.wire == RuntimeWireFormat::Responses;
     if route.reasoning {
         // OpenAI Official returned above and remains byte-for-byte passthrough.
         // Every third-party provider uses the provider-neutral readable
         // reasoning summary. Opaque ciphertext must never enter Codex history.
-        crate::adapter::strip_opaque_reasoning_keep_summary(&mut canonical);
+        // An OpenAI-compatible Responses server also gets the readable
+        // `reasoning_text` content it produced back.
+        if compatible_responses {
+            crate::adapter::strip_opaque_reasoning_keep_readable(&mut canonical);
+        } else {
+            crate::adapter::strip_opaque_reasoning_keep_summary(&mut canonical);
+        }
     } else {
         crate::adapter::strip_cross_realm_fields(&mut canonical);
     }
@@ -250,9 +258,7 @@ pub fn prepare_upstream_request_details(
         .map(str::to_string);
     if route.provider_kind == RuntimeProviderKind::GrokCli {
         normalize_grok_responses_request(&mut canonical, profile, web_search_enabled)?;
-    } else if route.provider_kind == RuntimeProviderKind::OpenAiCompatible
-        && route.wire == RuntimeWireFormat::Responses
-    {
+    } else if compatible_responses {
         normalize_compatible_responses_request(&mut canonical, profile, web_search_enabled)?;
     }
     // Issue #6 review, P0-2: the tool-aware prompt has to reach the model.
@@ -858,7 +864,7 @@ pub fn normalize_grok_responses_request(
         object.remove("reasoning");
     }
 
-    let mut tools = normalize_responses_input_and_tools(object, profile)?;
+    let mut tools = normalize_responses_input_and_tools(object, profile, false)?;
     // Codex's local web-search compatibility wrapper is executed by Vellum,
     // not forwarded as an upstream custom function. Offer it only when the
     // caller resolved a usable local search backend (Brave key configured
@@ -905,7 +911,7 @@ pub fn normalize_compatible_responses_request(
     // public Responses schema. Strict compatible endpoints (Console Go in
     // particular) reject the whole request when it leaks through.
     object.remove("client_metadata");
-    let mut tools = normalize_responses_input_and_tools(object, profile)?;
+    let mut tools = normalize_responses_input_and_tools(object, profile, true)?;
     normalize_compatible_function_call_outputs(object);
     if !web_search_enabled {
         tools.retain(|tool| function_tool_name(tool) != Some("web_search"));
@@ -921,12 +927,11 @@ pub fn normalize_compatible_responses_request(
         }
     }
     // Some OpenAI-compatible Responses endpoints deserialize message items
-    // through their stricter Chat template. Codex may rehydrate `developer`
-    // messages after user/assistant history, but templates such as llama.cpp's
-    // Ornith parser accept exactly one system message and require it to be the
-    // first message. Fold every system/developer item into the canonical
-    // top-level `instructions` field instead of merely renaming its role in
-    // place. Official OpenAI routes never enter this compatibility transform.
+    // through their stricter Chat template. Templates such as llama.cpp's
+    // Ornith parser and Qwen's accept exactly one system message and require
+    // it to be the first message, so system/developer items cannot stay as
+    // they are. Official OpenAI routes never enter this compatibility
+    // transform.
     fold_compatible_responses_instructions(object);
     Ok(())
 }
@@ -1031,29 +1036,57 @@ fn portable_compatible_tool_output(output: Value) -> String {
     text.join("\n")
 }
 
+/// Fold the system/developer items that open the input into the top-level
+/// `instructions`, and keep each later one where it stands (see
+/// [`append_later_instruction`]).
+///
+/// Codex adds developer notices in the middle of a turn: `<command_sessions>`
+/// whenever a background command starts or ends. Moving them up into
+/// `instructions` rewrote the start of the prompt each time, so a
+/// prefix-caching server had to process the whole conversation again. On a
+/// local Qwen4 at 175K tokens that was 130-150 seconds before every such step.
+/// Where they stand, they only add to the end of the prompt.
 fn fold_compatible_responses_instructions(object: &mut serde_json::Map<String, Value>) {
     let Some(Value::Array(items)) = object.get_mut("input") else {
         return;
     };
 
     let mut folded = Vec::new();
-    items.retain(|item| {
-        if matches!(
+    let mut opening = true;
+    let mut kept = Vec::with_capacity(items.len());
+    for mut item in std::mem::take(items) {
+        if !matches!(
             item.get("role").and_then(Value::as_str),
             Some("system" | "developer")
         ) {
-            let text = item
-                .get("content")
-                .map(crate::adapter::content_to_plain_string)
-                .unwrap_or_default();
-            if !text.trim().is_empty() {
-                folded.push(text);
-            }
-            false
-        } else {
-            true
+            opening = false;
+            kept.push(item);
+            continue;
         }
-    });
+        let text = item
+            .get("content")
+            .map(crate::adapter::content_to_plain_string)
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            continue;
+        }
+        if opening {
+            folded.push(text);
+            continue;
+        }
+        match kept.last_mut() {
+            Some(previous)
+                if previous.get("type").and_then(Value::as_str) == Some("function_call_output") =>
+            {
+                append_later_instruction(previous.get_mut("output"), &text, "input_text");
+            }
+            _ => {
+                item["role"] = Value::String("user".into());
+                kept.push(item);
+            }
+        }
+    }
+    *items = kept;
     if folded.is_empty() {
         return;
     }
@@ -1072,15 +1105,20 @@ fn fold_compatible_responses_instructions(object: &mut serde_json::Map<String, V
     );
 }
 
+/// `keep_reasoning_text` keeps a reasoning item's readable `reasoning_text`
+/// content (see `crate::adapter::strip_opaque_reasoning_keep_readable`).
 fn normalize_responses_input_and_tools(
     object: &mut serde_json::Map<String, Value>,
     profile: &HarnessProfile,
+    keep_reasoning_text: bool,
 ) -> Result<Vec<Value>, String> {
     let mut embedded_tools = Vec::new();
     if let Some(Value::Array(items)) = object.get_mut("input") {
         let mut normalized = Vec::with_capacity(items.len());
         for item in std::mem::take(items) {
-            if let Some(item) = normalize_grok_input_item(item, &mut embedded_tools, profile)? {
+            if let Some(item) =
+                normalize_input_item(item, &mut embedded_tools, profile, keep_reasoning_text)?
+            {
                 normalized.push(item);
             }
         }
@@ -1222,6 +1260,15 @@ fn normalize_grok_input_item(
     embedded_tools: &mut Vec<Value>,
     profile: &HarnessProfile,
 ) -> Result<Option<Value>, String> {
+    normalize_input_item(item, embedded_tools, profile, false)
+}
+
+fn normalize_input_item(
+    item: Value,
+    embedded_tools: &mut Vec<Value>,
+    profile: &HarnessProfile,
+    keep_reasoning_text: bool,
+) -> Result<Option<Value>, String> {
     let Value::Object(mut object) = item else {
         return Ok(Some(item));
     };
@@ -1240,7 +1287,7 @@ fn normalize_grok_input_item(
             }
             Ok(None)
         }
-        "reasoning" => Ok(sanitize_grok_reasoning_item(object)),
+        "reasoning" => Ok(sanitize_grok_reasoning_item(object, keep_reasoning_text)),
         "item_reference" => Ok(None),
         "compaction" => Err(
             "unmaterialized compaction item reached Grok transform; refusing to drop context"
@@ -1467,13 +1514,19 @@ fn reasoning_has_summary_text(summary: Option<&Value>) -> bool {
     })
 }
 
-fn sanitize_grok_reasoning_item(mut object: serde_json::Map<String, Value>) -> Option<Value> {
+fn sanitize_grok_reasoning_item(
+    mut object: serde_json::Map<String, Value>,
+    keep_reasoning_text: bool,
+) -> Option<Value> {
     strip_internal_fields(&mut object);
+    let reasoning_text = keep_reasoning_text
+        .then(|| crate::adapter::reasoning_text_content(object.get("content")))
+        .flatten();
     object.remove("reasoning_content");
     object.remove("content");
     object.remove("encrypted_content");
     let has_summary = reasoning_has_summary_text(object.get("summary"));
-    if !has_summary {
+    if !has_summary && reasoning_text.is_none() {
         return None;
     }
 
@@ -1485,6 +1538,17 @@ fn sanitize_grok_reasoning_item(mut object: serde_json::Map<String, Value>) -> O
                 sanitized.insert(key.to_string(), value);
             }
         }
+    }
+    if let Some(text) = reasoning_text {
+        // llama.cpp requires the `summary` array even when it renders only
+        // `content`.
+        sanitized
+            .entry("summary")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        sanitized.insert(
+            "content".into(),
+            json!([{"type": "reasoning_text", "text": text}]),
+        );
     }
     Some(Value::Object(sanitized))
 }
@@ -1965,8 +2029,10 @@ fn responses_to_chat_projection(
     };
     project_chat_items(&mut projection, &pairs, replay_reasoning, vision)?;
     let mut projection = coalesce_adjacent_chat_assistant_messages(projection);
-    projection = reconcile_partial_chat_tool_continuations(projection)?;
+    // Before pairing: a notice recorded between a tool call and its result
+    // must not read as a call that never got one.
     projection = collapse_system_messages_to_head(projection);
+    projection = reconcile_partial_chat_tool_continuations(projection)?;
     apply_neutral_user_bridge_to_projection(&mut projection, capabilities);
     apply_checkpoint_resume_tail_to_projection(&mut projection);
     let messages = projection.messages.clone();
@@ -2201,27 +2267,50 @@ fn assistant_has_non_reasoning_content(message: &Value) -> bool {
         .is_some_and(|content| !content.trim().is_empty())
 }
 
+/// Strict Chat templates (llama.cpp's Ornith parser, Qwen) accept exactly
+/// one system message, and only as the first message. The system messages
+/// that open the conversation collapse into that head; a later one stays
+/// where it stands (see [`append_later_instruction`]). Codex adds
+/// developer notices in the middle of a turn (`<command_sessions>` whenever a
+/// background command starts or ends), and moving them into the head
+/// rewrote the start of the prompt each time, so a prefix-caching provider
+/// had to process the whole conversation again. A notice that falls between
+/// a tool call and its results waits until the results are in, so it never
+/// splits the pairing.
 fn collapse_system_messages_to_head(projection: ChatProjection) -> ChatProjection {
     let mut system = Vec::new();
     let mut system_provenance = None;
     let mut rest = ChatProjection::default();
+    let mut opening = true;
+    let mut notices = Vec::new();
     for (message, provenance) in projection.into_pairs() {
-        if message.get("role").and_then(Value::as_str) == Some("system") {
+        let role = message.get("role").and_then(Value::as_str);
+        if role == Some("system") {
             let text = message
                 .get("content")
                 .map(crate::adapter::content_to_text)
                 .and_then(|value| value.as_str().map(str::to_owned))
                 .unwrap_or_default();
-            if !text.trim().is_empty() {
+            if text.trim().is_empty() {
+                continue;
+            }
+            if opening {
                 if system_provenance.is_none() {
                     system_provenance = Some(provenance);
                 }
                 system.push(text);
+            } else {
+                notices.push((text, provenance));
             }
-        } else {
-            rest.push(message, provenance);
+            continue;
         }
+        opening = false;
+        if role != Some("tool") {
+            place_chat_notices(&mut rest, notices.drain(..));
+        }
+        rest.push(message, provenance);
     }
+    place_chat_notices(&mut rest, notices.into_iter());
     if system.is_empty() {
         return rest;
     }
@@ -2237,6 +2326,43 @@ fn collapse_system_messages_to_head(projection: ChatProjection) -> ChatProjectio
         collapsed.push(message, provenance);
     }
     collapsed
+}
+
+/// Where an instruction that arrives after the conversation has started
+/// goes, on either wire.
+///
+/// Right after a tool result it is appended to that result, the way agent
+/// harnesses deliver system reminders. As a user message there it would end
+/// the tool loop for Qwen-style templates: they render the thinking of only
+/// the assistant turns after the last real user message, so every earlier
+/// step of the loop would lose its replayed reasoning, and the provider would
+/// have to process those steps again. Anywhere else it becomes a user message
+/// where it stands.
+fn append_later_instruction(content: Option<&mut Value>, text: &str, part_type: &str) {
+    match content {
+        Some(Value::String(existing)) => {
+            if !existing.is_empty() {
+                existing.push_str("\n\n");
+            }
+            existing.push_str(text);
+        }
+        Some(Value::Array(parts)) => parts.push(json!({"type": part_type, "text": text})),
+        _ => {}
+    }
+}
+
+fn place_chat_notices(
+    projection: &mut ChatProjection,
+    notices: impl Iterator<Item = (String, ChatMessageProvenance)>,
+) {
+    for (text, provenance) in notices {
+        match projection.messages.last_mut() {
+            Some(previous) if previous.get("role").and_then(Value::as_str) == Some("tool") => {
+                append_later_instruction(previous.get_mut("content"), &text, "text");
+            }
+            _ => projection.push(json!({"role": "user", "content": text}), provenance),
+        }
+    }
 }
 
 fn normalize_chat_tool_choice(choice: &Value) -> Value {
@@ -3363,7 +3489,7 @@ mod tests {
     }
 
     #[test]
-    fn compatible_responses_folds_hydrated_instructions_to_the_system_prefix() {
+    fn compatible_responses_folds_opening_instructions_and_keeps_later_ones_in_place() {
         let profile = resolve_with_options(
             RuntimeProviderKind::OpenAiCompatible,
             RuntimeWireFormat::Responses,
@@ -3429,16 +3555,17 @@ mod tests {
                 .iter()
                 .filter_map(|item| item.get("role").and_then(Value::as_str))
                 .collect::<Vec<_>>(),
-            ["user", "assistant", "user"]
+            ["user", "assistant", "user", "user"]
         );
+        assert_eq!(input[2]["content"], "durable checkpoint");
         assert_eq!(
             request["instructions"],
-            "base harness\n\noriginal instructions\n\ndurable checkpoint"
+            "base harness\n\noriginal instructions"
         );
     }
 
     #[test]
-    fn compatible_responses_coalesces_system_and_developer_items_without_reordering_history() {
+    fn compatible_responses_turns_later_system_items_into_user_messages_in_place() {
         let mut object = json!({
             "instructions": "catalog instructions",
             "input": [
@@ -3453,19 +3580,337 @@ mod tests {
         });
         fold_compatible_responses_instructions(object.as_object_mut().unwrap());
 
+        assert_eq!(object["instructions"], "catalog instructions");
+        let input = object["input"].as_array().unwrap();
         assert_eq!(
-            object["instructions"],
-            "catalog instructions\n\nlate system\n\ncheckpoint"
-        );
-        assert_eq!(
-            object["input"]
-                .as_array()
-                .unwrap()
+            input
                 .iter()
                 .map(|item| item["role"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["user", "assistant", "user"]
+            ["user", "user", "assistant", "user", "user"]
         );
+        assert_eq!(input[1]["content"], "late system");
+        assert_eq!(input[3]["content"][0]["text"], "checkpoint");
+    }
+
+    fn compatible_responses_route() -> ProfileAdapterRoute {
+        ProfileAdapterRoute {
+            upstream_model: "qwen4-35b-a3b".into(),
+            reasoning: true,
+            vision: false,
+            provider_kind: RuntimeProviderKind::OpenAiCompatible,
+            wire: RuntimeWireFormat::Responses,
+            base_url: "http://127.0.0.1:8090/v1".into(),
+            chat_capabilities: RuntimeChatCapabilities::default(),
+            tool_capabilities: crate::route::RuntimeToolCapabilities::default(),
+            reasoning_effort_transport: RuntimeReasoningEffortTransport::None,
+            context_window: None,
+        }
+    }
+
+    /// One agent-loop step as Codex sends it: the opening developer item, the
+    /// task, then a tool call and its result per step. `notice` appends the
+    /// `<command_sessions>` developer item Codex adds after a step whose
+    /// background command started or ended.
+    fn agent_loop_request(steps: usize, notice: bool) -> Value {
+        let mut input = vec![
+            json!({"type": "message", "role": "developer", "content": [
+                {"type": "input_text", "text": "<permissions instructions>sandboxed</permissions instructions>"}
+            ]}),
+            json!({"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "build the project"}
+            ]}),
+        ];
+        for step in 0..steps {
+            input.push(json!({
+                "type": "function_call",
+                "call_id": format!("call_{step}"),
+                "name": "shell_command",
+                "arguments": "{\"command\":\"cargo build\"}"
+            }));
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": format!("call_{step}"),
+                "output": format!("step {step} output")
+            }));
+        }
+        if notice {
+            input.push(json!({"type": "message", "role": "developer", "content": [
+                {"type": "input_text", "text": "<command_sessions>running 41234</command_sessions>"}
+            ]}));
+        }
+        json!({
+            "model": "qwen4-35b-a3b",
+            "instructions": "base harness",
+            "tools": [{
+                "type": "function",
+                "name": "shell_command",
+                "description": "Run a shell command",
+                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+            }],
+            "input": input,
+            "stream": true
+        })
+    }
+
+    /// Captured from a 12-19 thread on a local llama.cpp Qwen4: every step
+    /// whose input carried a new `<command_sessions>` notice reported
+    /// `cached_input_tokens = 0` and reprocessed all 175K tokens. Each later
+    /// request must extend the earlier one instead of rewriting its start.
+    #[test]
+    fn a_mid_turn_developer_notice_only_appends_to_a_compatible_responses_prompt() {
+        let profile = resolve_with_options(
+            RuntimeProviderKind::OpenAiCompatible,
+            RuntimeWireFormat::Responses,
+            HarnessOptions::default(),
+            false,
+        );
+        let route = compatible_responses_route();
+        let prepare = |request: &Value| {
+            prepare_upstream_request_with_environment(
+                request,
+                &route,
+                &profile,
+                &executor_environment(),
+                None,
+                false,
+            )
+            .expect("an agent-loop request must translate")
+        };
+        let before = prepare(&agent_loop_request(1, false));
+        let after = prepare(&agent_loop_request(1, true));
+
+        assert_eq!(after["instructions"], before["instructions"]);
+        let earlier = before["input"].as_array().unwrap();
+        let later = after["input"].as_array().unwrap();
+        assert_eq!(later.len(), earlier.len());
+        let last = earlier.len() - 1;
+        assert_eq!(&later[..last], &earlier[..last]);
+        // The notice rides on the tool result it followed.
+        assert_eq!(later[last]["type"], "function_call_output");
+        assert_eq!(
+            later[last]["output"],
+            "step 0 output\n\n<command_sessions>running 41234</command_sessions>"
+        );
+        assert_eq!(earlier[last]["output"], "step 0 output");
+    }
+
+    #[test]
+    fn a_notice_that_does_not_follow_a_tool_result_is_a_user_message() {
+        let mut object = json!({
+            "instructions": "base",
+            "input": [
+                {"type": "message", "role": "user", "content": "first"},
+                {"type": "message", "role": "assistant", "content": "done"},
+                {"type": "message", "role": "developer", "content": "<command_sessions>none</command_sessions>"},
+                {"type": "message", "role": "user", "content": "next"}
+            ]
+        });
+        fold_compatible_responses_instructions(object.as_object_mut().unwrap());
+        let input = object["input"].as_array().unwrap();
+        assert_eq!(object["instructions"], "base");
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[2]["role"], "user");
+        assert_eq!(
+            input[2]["content"],
+            "<command_sessions>none</command_sessions>"
+        );
+    }
+
+    #[test]
+    fn a_mid_turn_developer_notice_only_appends_to_a_chat_prompt() {
+        let profile = resolve_with_options(
+            RuntimeProviderKind::OpenAiCompatible,
+            RuntimeWireFormat::Chat,
+            HarnessOptions::default(),
+            false,
+        );
+        let route = reasoning_chat_route();
+        let prepare = |request: &Value| {
+            prepare_upstream_request_with_environment(
+                request,
+                &route,
+                &profile,
+                &executor_environment(),
+                None,
+                false,
+            )
+            .expect("an agent-loop request must translate")
+        };
+        let before = prepare(&agent_loop_request(1, false));
+        let after = prepare(&agent_loop_request(1, true));
+
+        let earlier = before["messages"].as_array().unwrap();
+        let later = after["messages"].as_array().unwrap();
+        assert_eq!(later.len(), earlier.len());
+        let last = earlier.len() - 1;
+        assert_eq!(&later[..last], &earlier[..last]);
+        assert_eq!(later[last]["role"], "tool");
+        let earlier_result = earlier[last]["content"].as_str().unwrap();
+        let later_result = later[last]["content"].as_str().unwrap();
+        assert!(later_result.starts_with(earlier_result));
+        assert!(later_result.ends_with("<command_sessions>running 41234</command_sessions>"));
+        assert_eq!(
+            later
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .count(),
+            1
+        );
+        assert_eq!(later[0]["role"], "system");
+        assert!(later[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<permissions instructions>"));
+    }
+
+    /// A notice recorded between a tool call and its result still lands after
+    /// the result: a user message there would split the tool pairing.
+    #[test]
+    fn a_chat_notice_never_separates_a_tool_call_from_its_result() {
+        let mut request = agent_loop_request(1, false);
+        let input = request["input"].as_array_mut().unwrap();
+        input.insert(
+            3,
+            json!({"type": "message", "role": "developer", "content": "<command_sessions>none</command_sessions>"}),
+        );
+        let converted = responses_to_chat(&request).unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        let roles = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+        assert_eq!(messages[2]["tool_calls"][0]["id"], "call_0");
+        assert!(messages[3]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("<command_sessions>none</command_sessions>"));
+    }
+
+    /// llama.cpp's `/v1/responses` emits a model's thinking as
+    /// `reasoning_text` content, renders only that `content` back into the
+    /// chat template, and answers a reasoning item without it with
+    /// `400 item['content'] is not an array`.
+    #[test]
+    fn compatible_responses_replays_the_reasoning_text_the_server_produced() {
+        let profile = resolve_with_options(
+            RuntimeProviderKind::OpenAiCompatible,
+            RuntimeWireFormat::Responses,
+            HarnessOptions::default(),
+            false,
+        );
+        let thinking = "\nThe build script lives in the root.\n";
+        let mut request = agent_loop_request(1, false);
+        request["input"].as_array_mut().unwrap().insert(
+            2,
+            json!({
+                "type": "reasoning",
+                "id": "rs_local_1",
+                "summary": [{"type": "summary_text", "text": thinking.trim()}],
+                "content": [{"type": "reasoning_text", "text": thinking}],
+                "encrypted_content": null
+            }),
+        );
+        let prepared = prepare_upstream_request_with_environment(
+            &request,
+            &compatible_responses_route(),
+            &profile,
+            &executor_environment(),
+            None,
+            false,
+        )
+        .unwrap();
+        let reasoning = prepared["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "reasoning")
+            .expect("the reasoning item must be replayed");
+        assert_eq!(
+            reasoning["content"],
+            json!([{"type": "reasoning_text", "text": thinking}])
+        );
+        assert_eq!(reasoning["summary"][0]["text"], thinking.trim());
+        assert!(reasoning.get("encrypted_content").is_none());
+
+        // A reasoning item that only ever had `reasoning_text` still goes
+        // back, with the `summary` array llama.cpp requires.
+        request["input"][2]["summary"] = json!([]);
+        let prepared = prepare_upstream_request_with_environment(
+            &request,
+            &compatible_responses_route(),
+            &profile,
+            &executor_environment(),
+            None,
+            false,
+        )
+        .unwrap();
+        let reasoning = prepared["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "reasoning")
+            .expect("the reasoning item must be replayed");
+        assert!(reasoning["summary"].is_array());
+        assert_eq!(reasoning["content"][0]["text"], thinking);
+    }
+
+    #[test]
+    fn grok_and_chat_routes_still_drop_reasoning_text_content() {
+        let thinking = "The build script lives in the root.";
+        let mut request = agent_loop_request(1, false);
+        request["input"].as_array_mut().unwrap().insert(
+            2,
+            json!({
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": thinking}],
+                "content": [{"type": "reasoning_text", "text": thinking}]
+            }),
+        );
+        let grok = prepare_upstream_request_with_environment(
+            &request,
+            &grok_route(),
+            &resolve_with_options(
+                RuntimeProviderKind::GrokCli,
+                RuntimeWireFormat::Responses,
+                HarnessOptions::default(),
+                false,
+            ),
+            &executor_environment(),
+            None,
+            false,
+        )
+        .unwrap();
+        let reasoning = grok["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "reasoning")
+            .expect("Grok keeps the readable summary");
+        assert!(reasoning.get("content").is_none());
+
+        let chat = prepare_upstream_request_with_environment(
+            &request,
+            &reasoning_chat_route(),
+            &resolve_with_options(
+                RuntimeProviderKind::OpenAiCompatible,
+                RuntimeWireFormat::Chat,
+                HarnessOptions::default(),
+                false,
+            ),
+            &executor_environment(),
+            None,
+            false,
+        )
+        .unwrap();
+        let assistant = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .unwrap();
+        assert_eq!(assistant["reasoning_content"], thinking);
     }
 
     /// Local `web_search` wrapper request, shared by the Grok and
