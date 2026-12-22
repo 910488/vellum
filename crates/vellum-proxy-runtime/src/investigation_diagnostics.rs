@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::evidence_operation::{EvidenceChannel, EvidenceOperationKind, EvidenceResult};
 use crate::investigation_linker::{InvestigationLinkConfidence, LinkMethod};
-use crate::tool_output_normalizer::ErrorFamily;
 
 /// Projection of a single evidence operation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,8 +66,4 @@ pub fn result_class(result: &EvidenceResult) -> String {
         EvidenceResult::Completed => "completed".into(),
         EvidenceResult::Unknown => "unknown".into(),
     }
-}
-
-pub fn error_family_label(family: ErrorFamily) -> String {
-    format!("{family:?}")
 }
