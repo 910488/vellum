@@ -49,7 +49,7 @@ use crate::diagnostics::{
     SubagentGraphLinked, SubagentLinkComparison, SubagentLinkMethod, TrajectoryDecisionDiagnostic,
     UsageWriteFailure,
 };
-use crate::error::RuntimeError;
+use crate::error::{is_context_window_error, RuntimeError};
 use crate::grok_session::{conversation_key_from_request, GrokSessionRegistry};
 use crate::harness::{resolve_with_options, HarnessOptions, HarnessProfile};
 use crate::history::{
@@ -11390,6 +11390,16 @@ mod tests {
             invalid.to_response_failed_event()["response"]["error"]["code"],
             "invalid_prompt"
         );
+        let overflow = provider_error_from_upstream(
+            400,
+            br#"{"error":{"code":400,"message":"request (262175 tokens) exceeds the available context size (262144 tokens), try increasing it","type":"exceed_context_size_error"}}"#,
+            &[],
+        );
+        assert_eq!(overflow.http_status().as_u16(), 400);
+        assert_eq!(
+            overflow.to_response_failed_event()["response"]["error"]["code"],
+            "context_length_exceeded"
+        );
         let quota = provider_error_from_upstream(429, body, &[]);
         assert_eq!(quota.http_status().as_u16(), 429);
         assert_eq!(quota.category(), "provider_quota");
@@ -19214,35 +19224,9 @@ enum CodexLocalAttemptError {
     Fatal(RuntimeError),
 }
 
-/// Recognize a provider's "input is longer than my context window" rejection.
-///
-/// Codex has a typed `ContextWindowExceeded` error from a single provider.
-/// Vellum spans several, so this matches on the status plus the bounded
-/// provider diagnostic. It is deliberately conservative: a request that is
-/// merely malformed must not be mistaken for a context-window rejection, or
-/// the retreat loop would silently discard history to fix a bug it cannot fix.
-fn is_context_window_error(status: u16, diagnostic: &str) -> bool {
-    if !matches!(status, 400 | 413 | 422) {
-        return false;
-    }
-    let haystack = diagnostic.to_ascii_lowercase();
-    const SIGNALS: &[&str] = &[
-        "context_length_exceeded",
-        "context length exceeded",
-        "maximum context length",
-        "context window",
-        "too many tokens",
-        "reduce the length of the messages",
-        "input is too long",
-        "prompt is too long",
-        "request too large",
-    ];
-    SIGNALS.iter().any(|signal| haystack.contains(signal))
-}
-
 #[cfg(test)]
 mod codex_local_v0_150_transport_tests {
-    use super::is_context_window_error;
+    use crate::error::is_context_window_error;
 
     #[test]
     fn recognizes_provider_context_window_rejections() {
@@ -19257,6 +19241,12 @@ mod codex_local_v0_150_transport_tests {
         ));
         assert!(is_context_window_error(413, "Request too large for gpt-4"));
         assert!(is_context_window_error(422, "prompt is too long"));
+        // llama.cpp, whose structured type is not one of the usual names.
+        assert!(is_context_window_error(
+            400,
+            "request (262175 tokens) exceeds the available context size (262144 tokens), try increasing it"
+        ));
+        assert!(is_context_window_error(400, "exceed_context_size_error"));
     }
 
     #[test]
