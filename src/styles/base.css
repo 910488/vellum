@@ -287,28 +287,6 @@ html[data-performance="idle"] *::after {
   }
 }
 
-/* 有 sticky 子元素的區塊只能淡入，不能位移。
-   transform 會讓這個元素變成子元素的容器塊，工作面的 sticky 就改成
-   相對它計算 —— 進場那半秒工作面會跟著偏 9px，而分頁在背景時動畫會
-   停在起始影格，那 9px 就永遠不會還回來。
-
-   進場的節奏本來就是靠 opacity 的時間差在帶，位移只是加強。這一頁的
-   視線入口是工作面本身，不需要再多一次位移去指它。 */
-@media (prefers-reduced-motion: no-preference) {
-  .canvas > .remote-layout {
-    animation-name: fade;
-  }
-}
-
-@keyframes fade {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
 .canvas__head {
   display: flex;
   align-items: flex-end;
@@ -341,11 +319,6 @@ html[data-performance="idle"] *::after {
   font-weight: 600;
   letter-spacing: 0.08em;
   color: var(--ink-faint);
-}
-.eyebrow--latin {
-  text-transform: uppercase;
-  letter-spacing: 0.15em;
-  font-size: 11px;
 }
 
 /* 識別字（model id、端點）用等寬，跟周圍的說明文字分開。 */
@@ -461,20 +434,11 @@ code {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-
-.stack {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
 .rowline {
   display: flex;
   align-items: center;
   gap: 9px;
   flex-wrap: wrap;
-}
-.scroll-x {
-  overflow-x: auto;
 }
 
 /* 給讀屏軟體的文字。圖示旁邊的狀態必須有可讀名稱，
