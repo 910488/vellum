@@ -368,6 +368,11 @@ function ResetLedger({
   );
 }
 
+/** Which accounts exist and which one is selected, ignoring everything else. */
+function accountSelection(status: CodexOAuthStatus | null): string {
+  return JSON.stringify(status?.accounts.map((account) => [account.accountId, account.isDefault]) ?? null);
+}
+
 export function Models({
   active = true,
   onChanged,
@@ -426,6 +431,7 @@ export function Models({
   const [accountQuotaErrors, setAccountQuotaErrors] = useState<Record<string, string>>({});
   const [quotaPool, setQuotaPool] = useState<QuotaPoolStatus | null>(null);
   const [quotaPoolBusy, setQuotaPoolBusy] = useState(false);
+  const wasActive = useRef(active);
   const [poolRulesOpen, setPoolRulesOpen] = useState(false);
   /* 拖曳中的閘門。一次只拖得動一道，所以整頁只記一筆：哪個帳號、拉到多少。
      放開之前不寫回設定 —— 每動一格就存一次會讓一次拖曳送出上百趟往返。 */
@@ -517,6 +523,29 @@ export function Models({
       grokPollGeneration.current += 1;
     };
   }, [refreshVersion]);
+
+  /* 「現況」頁也能換帳號、開關輪替，而這一頁切走之後仍然掛著。回到這頁時
+     重讀一次本機狀態，否則這裡會繼續標示換之前的那個帳號。只有帳號或選取
+     真的變了才換掉 oauth：它一換就會重查每個帳號的額度與 Reset 券。 */
+  useEffect(() => {
+    const returned = active && !wasActive.current;
+    wasActive.current = active;
+    if (!returned) return;
+    let alive = true;
+    void Promise.allSettled([api.getCodexOAuthStatus(), api.getCodexQuotaPool()]).then(
+      ([nextOauth, nextPool]) => {
+        if (!alive) return;
+        if (nextOauth.status === "fulfilled") {
+          setOauth((current) =>
+            accountSelection(current) === accountSelection(nextOauth.value) ? current : nextOauth.value);
+        }
+        if (nextPool.status === "fulfilled") setQuotaPool(nextPool.value);
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [active]);
 
   const grokRoute = routes.find((route) => route.providerKind === "grokCli");
   const opencodePresetBaseUrl = providerPresetDraft(opencodePreset).baseUrl;

@@ -176,6 +176,32 @@ describe("Models screen Effort probe status", () => {
     vi.clearAllMocks();
   });
 
+  it("picks up an account switched elsewhere when the page is shown again", async () => {
+    const status = (selected: string) => ({ authenticated: true, defaultAccountId: selected, accounts: ["a", "b"].map(
+      (accountId) => ({ accountId, email: `${accountId}@example.test`, authenticatedAt: 1, isDefault: accountId === selected }),
+    ) });
+    apiMocks.getCodexOAuthStatus.mockResolvedValue(status("a"));
+    apiMocks.getCodexOAuthAccountQuota.mockResolvedValue([]);
+    apiMocks.getCodexOAuthResetCredits.mockResolvedValue({ credits: [], availableCount: 0 });
+    const page = (active: boolean) =>
+      <Models active={active} refreshVersion={0} onRefreshComplete={vi.fn()} onChanged={vi.fn()} />;
+    const { rerender } = render(page(true));
+    await waitFor(() => expect(apiMocks.getCodexOAuthAccountQuota).toHaveBeenCalledTimes(2));
+
+    // Coming back with nothing changed must not spend another quota lookup.
+    rerender(page(false));
+    const reads = apiMocks.getCodexOAuthStatus.mock.calls.length;
+    rerender(page(true));
+    await waitFor(() => expect(apiMocks.getCodexOAuthStatus).toHaveBeenCalledTimes(reads + 1));
+    await act(async () => {});
+    expect(apiMocks.getCodexOAuthAccountQuota).toHaveBeenCalledTimes(2);
+
+    rerender(page(false));
+    apiMocks.getCodexOAuthStatus.mockResolvedValue(status("b"));
+    rerender(page(true));
+    await waitFor(() => expect(apiMocks.getCodexOAuthAccountQuota).toHaveBeenCalledTimes(4));
+  });
+
   it("saves a gate only on commit and allows reordering a paused pool member", async () => {
     apiMocks.getCodexOAuthStatus.mockResolvedValue({ authenticated: true, defaultAccountId: "a", accounts: [
       { accountId: "a", email: "a@example.test", authenticatedAt: 1, isDefault: true },
