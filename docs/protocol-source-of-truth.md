@@ -442,8 +442,7 @@ When no member passes the automatic quota checks, a valid manually selected
 account (even outside the pool) is used; if it is paused, the first unpaused
 member with valid credentials is used instead. This fallback can cross a weekly
 floor, but never consumes a Reset credit. The request reaches upstream so its
-actual usage-limit response determines whether it can proceed. Auto Review's
-explicitly selected billing account bypasses this ordinary-request policy.
+actual usage-limit response determines whether it can proceed.
 
 The optional `balanced` strategy keeps the same admission gates and manual
 fallback. It places a new conversation on the member whose active context
@@ -731,45 +730,16 @@ transports. Guardian enablement, thresholds, review scope, approval policy and
 unknown active settings remain unchanged; Official requests and persisted user
 config are untouched.
 
-Auto Review consumes the real task diff/context and calls the configured review
-provider through the production route. Tests must exercise the same adapter and
-streaming/data-flow path; a permissive mock is not evidence of provider
-compatibility.
+An approval review (model `codex-auto-review`, or the Guardian instruction
+markers on the thread's own model) takes the normal route of the model it
+names. Vellum has no reviewer setting, no reviewer failover and no separate
+review statistics.
 
-The review result must retain:
-
-- provider/model identity;
-- completion or failure state;
-- bounded provider diagnostics;
-- structured findings when available; and
-- usage attributable to the review call.
-
-Provider rows with no review activity in the trailing seven days are omitted
-from the review-usage display. Historical records remain stored.
-
-Guardian is orchestration around actual reviews. It must not turn provider,
-authentication, quota, protocol, or parsing failures into a successful empty
-review. Retry and fallback are explicit policy decisions and remain bounded.
 Guardian is not a child-agent continuation even when Codex carries the parent
-task's typed thread metadata into the approval request. Its reviewer route is
-selected independently by Auto Review policy and is exempt from child route
-inheritance; ordinary child-agent traffic must still inherit the parent route.
-Each reviewer leg is projected against that reviewer's own context window.
-When inherited task history would overflow a smaller fallback route, preserve
-the Guardian policy and planned-action boundaries, replace inherited history
-with one explicit assessment turn, and leave tokenizer/output headroom. Chat
-reviewers must receive a semantic user turn and an explicit single-outcome JSON
-instruction; a malformed or missing outcome remains a protocol failure.
-
-Regardless of an advertised route window, one Guardian projection is capped at
-64K estimated input tokens. A 500K parent conversation is reduced while keeping
-the authorization policy and planned-action boundaries; it is never forwarded
-verbatim merely because the parent model accepts it. OpenAI-compatible routes
-whose upstream model identifies as Qwen receive a 50-second attempt
-deadline. When such a route is the fallback, its 50 seconds are reserved by
-limiting the non-Qwen primary to 20 seconds; the whole review remains bounded
-to 70 seconds so Codex still receives a terminal result before its own client
-deadline.
+task's typed thread metadata into the approval request. It is exempt from child
+route inheritance; ordinary child-agent traffic must still inherit the parent
+route. Provider, authentication, quota, protocol and parsing failures reach
+Codex as failures, never as a successful empty review.
 
 ## Streaming and error semantics
 
@@ -928,14 +898,13 @@ Usage accounting is graph-based:
 - each child task is counted once under its parent;
 - repeated lifecycle observations do not create new agents or duplicate usage;
 - system-event counts are derived from typed events, not text matching; and
-- review, compaction, and subagent usage retain their own categories before
+- compaction and subagent usage retain their own categories before
   aggregation.
 
-For third-party routes, task-stall and task-efficiency recovery run in
-production mode with bounded finalization. Official routes remain native and
-receive no Vellum-injected recovery. This prevents a non-advancing delegated
-task from remaining in advisory-only mode and issuing an unbounded sequence of
-provider turns.
+For third-party routes, the investigation, task-stall and task-efficiency
+modules only record diagnostics in production; they do not change the request.
+An evaluation run can opt into their recovery behaviour. Official routes remain
+native and receive no Vellum-injected recovery.
 
 UI summaries may abbreviate token values with `K` and `B`, but stored
 accounting retains exact values.

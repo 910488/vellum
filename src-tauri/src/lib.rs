@@ -14,7 +14,6 @@ pub mod codex_oauth;
 pub mod codex_profile;
 pub mod codex_quota;
 pub mod commands;
-pub mod compaction;
 pub mod continuation;
 pub mod credentials;
 pub mod crypto;
@@ -31,7 +30,6 @@ pub mod harness;
 pub mod history;
 pub mod install_paths;
 mod log_retention;
-pub mod loop_guard;
 pub mod model;
 pub mod panic_hook;
 pub mod policy;
@@ -43,7 +41,6 @@ pub mod proxy_runtime_bridge;
 pub mod quota;
 mod quota_pool_router;
 mod quota_pool_diagnostics;
-pub mod review;
 pub mod runtime;
 pub mod sse;
 pub mod state;
@@ -318,18 +315,6 @@ pub fn run() {
             commands::get_context_budget,
             commands::set_budget_override,
             commands::list_model_routes,
-            commands::list_review_model_routes,
-            commands::get_review_settings,
-            commands::set_review_settings,
-            commands::get_review_stats,
-            commands::get_subagent_settings,
-            commands::set_subagent_settings,
-            commands::get_compaction_preview,
-            commands::get_compaction_detail,
-            commands::get_compaction_snapshot,
-            commands::get_compaction_handoffs,
-            commands::get_compaction_transcript,
-            commands::run_review,
             commands::get_proxy_status,
             commands::get_catalog_status,
             commands::start_proxy,
@@ -388,7 +373,6 @@ pub fn run() {
             commands::get_web_search_settings,
             commands::set_web_search_settings,
             commands::probe_web_search,
-            commands::get_subagent_capability,
         ])
         .build(tauri::generate_context!())
         .expect("error while building vellum")

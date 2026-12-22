@@ -270,10 +270,6 @@ impl InvestigationLedgerMode {
         }
     }
 
-    pub fn from_env_or_default_shadow() -> Self {
-        Self::from_env()
-    }
-
     pub fn injects_recovery(self) -> bool {
         matches!(self, Self::Recover)
     }
@@ -756,43 +752,6 @@ pub fn bound_ledgers(state: &mut InvestigationLedgerState, policy: &Investigatio
             continue;
         }
         state.ledgers.retain(|e| e.ledger_id != drop_id);
-    }
-}
-
-/// Restore recovery_count from previously injected synthetic developer items.
-pub fn apply_recovery_markers(state: &mut InvestigationLedgerState, items: &[serde_json::Value]) {
-    for item in items {
-        let role = item.get("role").and_then(serde_json::Value::as_str);
-        if role != Some("developer") {
-            continue;
-        }
-        let id = item
-            .get("id")
-            .or_else(|| item.get("metadata").and_then(|m| m.get("occurrence_id")))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        // Format: synthetic:investigation_recovery:{ledger_id}:{count}
-        let Some(rest) = id.strip_prefix("synthetic:investigation_recovery:") else {
-            continue;
-        };
-        let Some((ledger_id, count_str)) = rest.rsplit_once(':') else {
-            continue;
-        };
-        let Ok(count) = count_str.parse::<u32>() else {
-            continue;
-        };
-        if let Some(entry) = state
-            .ledgers
-            .iter_mut()
-            .find(|entry| entry.ledger_id == ledger_id)
-        {
-            entry.recovery_count = entry.recovery_count.max(count);
-            entry.recovery_state = if count >= 2 {
-                RecoveryState::Escalated
-            } else {
-                RecoveryState::Warned
-            };
-        }
     }
 }
 

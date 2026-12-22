@@ -75,11 +75,7 @@ use crate::replay::{
 use crate::request::{RequestMetadata, RuntimeRequest};
 use crate::resource::{ResourceGuard, ResourcePolicy};
 use crate::response::normalize_non_streaming_response;
-use crate::review::{
-    default_review_settings_source, is_guardian_request, prepare_guardian_request,
-    resolve_guardian_route_plan, ReviewModelRoute, ReviewSettings, ReviewSettingsSource,
-    StaticReviewSettingsSource,
-};
+use crate::review::is_guardian_request;
 use crate::route::{
     ReasoningReplay, RouteCatalog, RuntimeModelRoute, RuntimeProviderKind, RuntimeWireFormat,
 };
@@ -141,63 +137,6 @@ const STREAM_OPEN_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::fro
 
 /// Used when draining a small upstream error envelope.
 const STREAM_IDLE_TIMEOUT: std::time::Duration = OFFICIAL_STREAM_IDLE_TIMEOUT;
-
-/// Default bound for one Guardian attempt before this dispatch gives up on
-/// it. Deliberately much shorter than
-/// `NON_STREAMING_TIMEOUT`/`STREAM_OPEN_HEADER_TIMEOUT`: those bound a
-/// user-facing chat turn, where a slow-but-legitimate cold start must not be
-/// cut short. Guardian is a background approval gate riding in front of that
-/// same turn — a stalled primary here must free the fallback with enough
-/// runway to still beat Codex's own client-side timeout for the whole
-/// review request (~75s, observed live). Qwen routes use the separately
-/// qualified 50s bound below. Every deadline covers the *entire* attempt, not
-/// just the header phase: headers opening, a keepalive, or a partial delta are
-/// not "done" for Guardian's purposes, only a complete, valid assessment is
-/// (see `collect_guardian_attempt`).
-const GUARDIAN_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// 806/Qwen's live-qualified Guardian deadline. Its ordinary successful tail
-/// frequently exceeds 30s; 50s covers that tail while retaining headroom
-/// below Codex's observed client-side deadline.
-const GUARDIAN_QWEN_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(50);
-
-/// When a Qwen fallback is configured, release it earlier so it can receive
-/// its full qualified 50s without extending the entire review beyond 70s.
-const GUARDIAN_PRIMARY_BEFORE_QWEN_FALLBACK_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(20);
-
-/// Total wall-clock budget for one Failover review dispatch (the primary
-/// attempt plus, if needed, one fallback attempt). Leaves headroom under
-/// Codex's own ~75s client timeout so a fallback that starts right at the
-/// primary deadline still has time to answer before Codex gives up and the
-/// review is lost regardless of what Vellum decides.
-const GUARDIAN_REVIEW_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(70);
-
-fn is_qwen_guardian_route(route: Option<&RuntimeModelRoute>) -> bool {
-    route.is_some_and(|route| {
-        route.provider_kind == RuntimeProviderKind::OpenAiCompatible
-            && route.upstream_model.to_ascii_lowercase().contains("qwen")
-    })
-}
-
-fn guardian_attempt_timeout(route: Option<&RuntimeModelRoute>) -> std::time::Duration {
-    if is_qwen_guardian_route(route) {
-        GUARDIAN_QWEN_ATTEMPT_TIMEOUT
-    } else {
-        GUARDIAN_ATTEMPT_TIMEOUT
-    }
-}
-
-fn guardian_primary_attempt_timeout(
-    primary: Option<&RuntimeModelRoute>,
-    fallback: Option<&RuntimeModelRoute>,
-) -> std::time::Duration {
-    if !is_qwen_guardian_route(primary) && is_qwen_guardian_route(fallback) {
-        GUARDIAN_PRIMARY_BEFORE_QWEN_FALLBACK_TIMEOUT
-    } else {
-        guardian_attempt_timeout(primary)
-    }
-}
 
 /// Third-party non-stream buffered response cap.
 const THIRD_PARTY_NON_STREAM_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -453,12 +392,6 @@ pub struct ProxyRuntime {
     /// [`crate::search_loop::DEFAULT_SEARCH_TOOL_LOOP_LIMIT`]; overridable via
     /// [`Self::with_search_tool_loop_limit`].
     search_tool_loop_limit: u8,
-    /// Where *this request's* Auto Review policy comes from. Never read
-    /// outside of building a fresh [`RuntimeSnapshot`] — a source must be
-    /// asked again for every new request, never memoized on `self`, or a
-    /// policy change in the UI would have no effect on an already-running
-    /// proxy (see [`ReviewSettingsSource`]).
-    review_source: Arc<dyn ReviewSettingsSource>,
     harness_options: HarnessOptions,
     delegation_runtime_wired: bool,
     task_stall_policy: TaskStallPolicy,
@@ -499,18 +432,6 @@ pub enum SubagentIdentityMode {
     Shadow,
     OfficialPreferred,
     OfficialOnly,
-}
-
-/// Auto Review provenance for one exchange (M9), threaded from
-/// [`RequestMetadata`] into every dispatch path — buffered and streaming
-/// alike — so the [`UsageRecord`] a request produces always agrees with what
-/// [`ProxyRuntime::execute_against_snapshot`] actually decided, instead of
-/// the streaming generators silently dropping it back to `None`.
-#[derive(Debug, Clone, Default)]
-struct GuardianProvenance {
-    run_id: Option<String>,
-    role: Option<String>,
-    reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -907,7 +828,6 @@ impl ProxyRuntime {
             search_engine: Arc::new(DisabledSearchEngine),
             web_search_wrapper_enabled: false,
             search_tool_loop_limit: crate::search_loop::DEFAULT_SEARCH_TOOL_LOOP_LIMIT,
-            review_source: default_review_settings_source(),
             harness_options: HarnessOptions::default(),
             delegation_runtime_wired: false,
             task_stall_policy: TaskStallPolicy::default(),
@@ -1223,27 +1143,6 @@ impl ProxyRuntime {
 
     pub fn search_tool_loop_limit(&self) -> u8 {
         self.search_tool_loop_limit
-    }
-
-    /// Configure a fixed, never-changing Auto Review / Guardian policy
-    /// (headless daemon wiring: config is loaded once at process start and
-    /// there is no live settings store to poll). For a host that has one —
-    /// Desktop's `AppState` — use [`Self::with_review_settings_source`]
-    /// instead so a policy change takes effect on the very next request
-    /// instead of requiring a proxy restart.
-    pub fn with_review_config(mut self, review: ReviewSettings) -> Self {
-        self.review_source = Arc::new(StaticReviewSettingsSource(review));
-        self
-    }
-
-    /// Configure a live Auto Review / Guardian policy source. Every new
-    /// request calls [`ReviewSettingsSource::current`] once, at snapshot
-    /// capture time, so this proxy always dispatches Guardian requests
-    /// against whatever policy is authoritative right now — never a value
-    /// frozen at construction.
-    pub fn with_review_settings_source(mut self, source: Arc<dyn ReviewSettingsSource>) -> Self {
-        self.review_source = source;
-        self
     }
 
     /// Aggregated usage for one route (M7 parity accessor).
@@ -2013,13 +1912,13 @@ impl ProxyRuntime {
         request: &RuntimeRequest,
         requested_route_id: &str,
     ) -> Result<(), RuntimeError> {
-        // Guardian is an isolated approval assessment selected by the saved
-        // Auto Review policy, not a child-agent continuation. Codex carries
-        // the parent task's typed thread metadata into this request so the
-        // assessment can see its context, but the reviewer route is expected
-        // to differ from the task route. Applying child-route inheritance here
-        // would reject every cross-provider Auto Review before dispatch.
-        if request.metadata.guardian_dispatch || is_guardian_request(&request.body) {
+        // Guardian is an isolated approval assessment, not a child-agent
+        // continuation. Codex carries the parent task's typed thread metadata
+        // into this request so the assessment can see its context, but the
+        // assessment names its own model, whose route may differ from the
+        // task route. Applying child-route inheritance here would reject the
+        // approval request of every thread that runs on another provider.
+        if is_guardian_request(&request.body) {
             return Ok(());
         }
         let Some(identity) = request.metadata.codex_identity.as_ref() else {
@@ -2604,8 +2503,11 @@ impl ProxyRuntime {
         reset_at: Option<u64>,
         allow_retry: bool,
     ) -> Result<Option<OfficialWebSocketPlan>, RuntimeError> {
-        if request.metadata.review_official_account_id.is_some() || plan.managed_auth.is_none() {
-            log::info!("[QuotaPool] event=retry_declined stage=runtime reason=explicit_billing_or_unmanaged explicit_billing={} managed={} request={}", request.metadata.review_official_account_id.is_some(), plan.managed_auth.is_some(), request.metadata.request_id);
+        if plan.managed_auth.is_none() {
+            log::info!(
+                "[QuotaPool] event=retry_declined stage=runtime reason=unmanaged request={}",
+                request.metadata.request_id
+            );
             return Ok(None);
         }
         let Some(account_hash) = plan.execution_account_hash.as_deref() else {
@@ -2939,16 +2841,12 @@ impl ProxyRuntime {
                 reasoning_tokens: details.reasoning_tokens,
                 tool_calls: details.tool_calls,
                 compaction_tokens: details.compaction_tokens,
-                review_tokens: 0,
                 status: 200,
                 error: None,
                 duration_ms,
                 first_byte_ms,
                 first_event_ms: first_byte_ms,
                 first_downstream_frame_ms,
-                review_run_id: None,
-                review_role: None,
-                review_reason: None,
                 request_id: Some(parent_request_id.to_string()),
                 connection_id: Some(connection_id.to_string()),
                 conversation_identity: Some(conversation_key.to_string()),
@@ -2987,8 +2885,7 @@ impl ProxyRuntime {
         let lifecycle_guard = self.begin_lifecycle()?;
         let (cancel_guard, cancel_rx) = self.register_request_cancel(execution_id);
         let snapshot = RuntimeSnapshot::capture_from(self.catalog.as_ref())
-            .with_web_search_enabled(self.web_search_wrapper_enabled)
-            .with_review_settings(self.review_source.current());
+            .with_web_search_enabled(self.web_search_wrapper_enabled);
         let started = std::time::Instant::now();
         let catalog_id = request
             .body
@@ -3089,703 +2986,6 @@ impl ProxyRuntime {
             // never returned.
             other => other,
         }
-    }
-
-    /// Executes one request against a captured snapshot. Auto Review (M9):
-    /// a guardian request is detected here and dispatched through the
-    /// configured review route plan (primary, then failover) instead of the
-    /// normal route, mirroring Desktop's `forward_response` guardian branch.
-    ///
-    /// The policy read here is `snapshot.review_settings()` — resolved once,
-    /// at snapshot capture, from [`Self::review_source`] — never `self`
-    /// directly. That is what lets a policy edit reach the very next request
-    /// (a fresh snapshot re-reads the source) while never retroactively
-    /// changing which route an already-dispatched request resolved against
-    /// (it keeps reading its own captured snapshot).
-    async fn execute_against_snapshot(
-        &self,
-        snapshot: &RuntimeSnapshot,
-        request: &RuntimeRequest,
-        execution_id: &str,
-    ) -> Result<RuntimeResponse, RuntimeError> {
-        let review = snapshot.review_settings();
-        if review.before_send && is_guardian_request(&request.body) {
-            return self
-                .execute_guardian_dispatch(snapshot, request, execution_id)
-                .await;
-        }
-        self.execute_against_snapshot_inner(snapshot, request, execution_id)
-            .await
-    }
-
-    /// Auto Review / Guardian dispatch (M9; Failover timeout fix). Tries the
-    /// primary reviewer, and — if it fails in a fallback-eligible way
-    /// (including not producing a valid assessment within its route-qualified
-    /// attempt deadline, see `review_failure_allows_fallback`) — retries
-    /// against the configured fallback with whatever remains of
-    /// `GUARDIAN_REVIEW_TOTAL_BUDGET`. Each leg is buffered and validated in
-    /// full before either winning (its content reaches the client) or being
-    /// discarded in favor of the other leg — see `collect_guardian_attempt`
-    /// for why a leg dispatches under a synthetic execution id rather than
-    /// `execution_id` directly, and why that is what makes it safe for this
-    /// function (not the leg's own inner dispatch) to be the one that claims
-    /// `execution_id`'s terminal outcome.
-    async fn execute_guardian_dispatch(
-        &self,
-        snapshot: &RuntimeSnapshot,
-        request: &RuntimeRequest,
-        execution_id: &str,
-    ) -> Result<RuntimeResponse, RuntimeError> {
-        let review = snapshot.review_settings();
-        let routes = snapshot
-            .routes
-            .iter()
-            .map(|snap| ReviewModelRoute {
-                route_id: snap.route.route_id.clone(),
-                catalog_id: snap.route.catalog_id.clone(),
-                upstream_model: snap.route.upstream_model.clone(),
-            })
-            .collect::<Vec<_>>();
-        let conversation_identity = conversation_key_from_request(&request.body);
-        let plan = match resolve_guardian_route_plan(review, &routes) {
-            Ok(plan) => plan,
-            Err(error) => {
-                // Pre-dispatch accounting: no reviewer was ever resolved,
-                // let alone contacted -- an Always/Failover
-                // misconfiguration produced no real route. Claim this
-                // dispatch's terminal outcome here, with no fabricated
-                // route/provider/model and `upstream_attempted: false`,
-                // so the outer `execute()` generic error handler (which
-                // resolves a route from the *client-facing* `catalog_id`
-                // -- often literally the hidden Official
-                // `codex-auto-review` catalog entry) can never attribute
-                // this resolution failure to that Official route as if
-                // it had actually been contacted. The same
-                // first-writer-wins terminal claim every other guardian
-                // path uses makes that generic handler a guaranteed
-                // no-op afterward.
-                self.finish_terminal_once_with_record(
-                    execution_id,
-                    "review_resolution_failed",
-                    UsageRecord {
-                        status: 500,
-                        error: Some(error.clone()),
-                        duration_ms: 0,
-                        review_reason: Some(bounded_text(
-                            &error,
-                            GUARDIAN_FAILURE_REASON_MAX_CHARS,
-                        )),
-                        request_id: Some(request.metadata.request_id.clone()),
-                        connection_id: request.metadata.connection_id.clone(),
-                        conversation_identity: conversation_identity.clone(),
-                        outcome: Some("review_resolution_failed".into()),
-                        error_category: Some(
-                            RuntimeError::Review(error.clone()).category().to_string(),
-                        ),
-                        upstream_attempted: Some(false),
-                        ..Default::default()
-                    },
-                );
-                return Err(RuntimeError::Review(error));
-            }
-        };
-        // One id for the whole dispatch: primary and fallback are two
-        // legs of the same logical review run, distinguished by
-        // `review_role`, not two unrelated runs.
-        let review_run_id = format!("review-{}", ulid::Ulid::new());
-        let dispatch_snapshot = snapshot.clone();
-        let primary_route = dispatch_snapshot.resolve_route_snapshot(&plan.primary_catalog_id);
-        let planned_fallback_route = plan
-            .fallback_catalog_id
-            .as_deref()
-            .and_then(|catalog_id| dispatch_snapshot.resolve_route_snapshot(catalog_id));
-        let primary_route_id = primary_route
-            .map(|snap| snap.route.route_id.clone())
-            .unwrap_or_default();
-        let primary_provider = primary_route
-            .map(|snap| provider_name(snap.route.provider_kind))
-            .unwrap_or_default();
-        let primary_model = primary_route
-            .map(|snap| snap.route.upstream_model.clone())
-            .unwrap_or_else(|| plan.primary_catalog_id.clone());
-        let primary_name = primary_route
-            .map(|snap| snap.route.name.clone())
-            .unwrap_or_else(|| plan.primary_catalog_id.clone());
-        let mut primary_body = request.body.clone();
-        prepare_guardian_request(
-            &mut primary_body,
-            &plan.primary_catalog_id,
-            primary_route.and_then(|snap| snap.route.context_window),
-        );
-        // `review_run_id`/`review_role` are deliberately *not* set here (they
-        // are not part of `request.metadata.clone()`'s defaults either — see
-        // below). `collect_guardian_attempt` dispatches this request under a
-        // synthetic execution id specifically so the inner dispatch's own
-        // success-path self-claim cannot race `execution_id`'s real terminal
-        // slot; if that inner claim's `UsageRecord` also carried the *real*
-        // `review_run_id`, it would still land in the usage table looking
-        // like a second, spurious "success" row for the same review run
-        // (its own claim key — the synthetic id — never collides with
-        // anything, so nothing rejects the write). Leaving these fields
-        // unset makes that discarded inner row inert instead of confusing.
-        // Every real accounting row for this leg is instead written
-        // explicitly by this function's own callers, below.
-        let primary_request = RuntimeRequest {
-            body: primary_body,
-            endpoint: request.endpoint,
-            incoming_auth: request.incoming_auth.clone(),
-            execution_environment: request.execution_environment.clone(),
-            metadata: RequestMetadata {
-                review_run_id: None,
-                review_role: None,
-                guardian_dispatch: true,
-                // Auto Review's own billing identity. Set on both legs so a
-                // failover onto a second Official reviewer bills the same
-                // account as the primary; unset on every non-guardian
-                // request, so a normal turn can never be redirected here.
-                review_official_account_id: review.official_account_id.clone(),
-                ..request.metadata.clone()
-            },
-        };
-        let review_deadline_start = std::time::Instant::now();
-        let primary_started = std::time::Instant::now();
-        let primary_outcome = self
-            .collect_guardian_attempt(
-                &dispatch_snapshot,
-                &primary_request,
-                execution_id,
-                "primary",
-                guardian_primary_attempt_timeout(
-                    primary_route.map(|snapshot| &snapshot.route),
-                    planned_fallback_route.map(|snapshot| &snapshot.route),
-                ),
-            )
-            .await;
-        let first_error = match primary_outcome {
-            GuardianAttemptOutcome::Cancelled => {
-                // Client is gone before primary ever produced anything: no
-                // fallback (nobody is left to answer), and no fabricated
-                // route/error — mirrors the resolution-failure branch above.
-                return Err(RuntimeError::ProviderUnavailable(
-                    "client cancelled before the guardian primary attempt completed".into(),
-                ));
-            }
-            GuardianAttemptOutcome::Success {
-                response,
-                usage_body,
-            } => {
-                return Ok(self.record_guardian_leg_success(
-                    execution_id,
-                    &review_run_id,
-                    "primary",
-                    &primary_route_id,
-                    &primary_provider,
-                    &primary_model,
-                    primary_started,
-                    &primary_request,
-                    &conversation_identity,
-                    response,
-                    usage_body,
-                ));
-            }
-            GuardianAttemptOutcome::Failed(error) => error,
-        };
-        let attempt_fallback =
-            plan.fallback_catalog_id.is_some() && review_failure_allows_fallback(&first_error);
-        if !attempt_fallback {
-            // Either no fallback is configured, or this failure is not
-            // one fallback may paper over (auth/credential/config/
-            // protocol/internal errors keep their real classification
-            // rather than being retried against a different Provider —
-            // see `review_failure_allows_fallback`). Primary's failure
-            // *is* this dispatch's one terminal outcome, so it must go
-            // through `finish_terminal_once_with_record` — never a bare
-            // `self.usage.record()` — the same claim every other
-            // dispatch path uses to stay exactly-once under a racing
-            // cancel/disconnect, and the same claim that makes the
-            // generic error handler in `execute()` (which resolves a
-            // route from the *client-facing* model — meaningless for a
-            // guardian dispatch, often literally `codex-auto-review`) a
-            // guaranteed no-op afterward instead of a second, wrongly
-            // attributed row.
-            let outcome = outcome_for_error(&first_error);
-            let status = match outcome {
-                "client_cancel" | "client_disconnect" => 499,
-                _ => first_error.http_status().as_u16(),
-            };
-            self.finish_terminal_once_with_record(
-                execution_id,
-                outcome,
-                UsageRecord {
-                    route_id: primary_route_id,
-                    provider: primary_provider,
-                    model: primary_model,
-                    status,
-                    error: Some(first_error.to_string()),
-                    duration_ms: primary_started.elapsed().as_millis() as u64,
-                    review_run_id: Some(review_run_id),
-                    review_role: Some("primary".to_string()),
-                    request_id: Some(request.metadata.request_id.clone()),
-                    connection_id: request.metadata.connection_id.clone(),
-                    conversation_identity: conversation_identity.clone(),
-                    outcome: Some(outcome.to_string()),
-                    error_category: Some(first_error.category().to_string()),
-                    ..Default::default()
-                },
-            );
-            return Err(first_error);
-        }
-        // A fallback will be attempted, so primary's failure is *not*
-        // the terminal outcome — the fallback's is. Record primary as a
-        // plain diagnostic row (deliberately bypassing the terminal
-        // claim) so review stats can still see "primary contacted and
-        // failed" distinct from "primary never attempted", without
-        // consuming the one terminal slot the fallback attempt below
-        // still needs to claim.
-        let reason = bounded_guardian_failure_reason(&primary_name, &first_error);
-        let _ = self.usage.record(&UsageRecord {
-            route_id: primary_route_id,
-            provider: primary_provider,
-            model: primary_model,
-            status: first_error.http_status().as_u16(),
-            error: Some(first_error.to_string()),
-            duration_ms: primary_started.elapsed().as_millis() as u64,
-            review_run_id: Some(review_run_id.clone()),
-            review_role: Some("primary".to_string()),
-            request_id: Some(request.metadata.request_id.clone()),
-            connection_id: request.metadata.connection_id.clone(),
-            conversation_identity: conversation_identity.clone(),
-            outcome: Some(outcome_for_error(&first_error).to_string()),
-            error_category: Some(first_error.category().to_string()),
-            ..Default::default()
-        });
-        let fallback = plan
-            .fallback_catalog_id
-            .as_deref()
-            .expect("attempt_fallback implies fallback_catalog_id is Some");
-        let fallback_route = snapshot.resolve_route_snapshot(fallback);
-        let fallback_route_id = fallback_route
-            .map(|snap| snap.route.route_id.clone())
-            .unwrap_or_default();
-        let fallback_provider = fallback_route
-            .map(|snap| provider_name(snap.route.provider_kind))
-            .unwrap_or_default();
-        let fallback_model = fallback_route
-            .map(|snap| snap.route.upstream_model.clone())
-            .unwrap_or_else(|| fallback.to_string());
-        let mut fallback_body = request.body.clone();
-        prepare_guardian_request(
-            &mut fallback_body,
-            fallback,
-            fallback_route.and_then(|snap| snap.route.context_window),
-        );
-        // See the matching comment on `primary_request`: `review_run_id`/
-        // `review_role` are deliberately left unset so the inner dispatch's
-        // own (synthetic-id, discarded) self-claim cannot masquerade as a
-        // second real accounting row. `primary_failure_reason` is kept —
-        // that one *is* read back by `record_guardian_leg_success`.
-        let fallback_request = RuntimeRequest {
-            body: fallback_body,
-            endpoint: request.endpoint,
-            incoming_auth: request.incoming_auth.clone(),
-            execution_environment: request.execution_environment.clone(),
-            metadata: RequestMetadata {
-                review_run_id: None,
-                review_role: None,
-                guardian_dispatch: true,
-                primary_failure_reason: Some(reason),
-                // Auto Review's own billing identity. Set on both legs so a
-                // failover onto a second Official reviewer bills the same
-                // account as the primary; unset on every non-guardian
-                // request, so a normal turn can never be redirected here.
-                review_official_account_id: review.official_account_id.clone(),
-                ..request.metadata.clone()
-            },
-        };
-        let fallback_started = std::time::Instant::now();
-        // Each fallback receives its route-qualified ceiling, bounded by the
-        // remaining total budget. A configured Qwen fallback reserves 50s by
-        // limiting a non-Qwen primary to 20s above; other pairs retain their
-        // existing 30s-per-leg behavior. Never give a pathologically-late
-        // fallback an instant, guaranteed timeout.
-        let fallback_deadline = guardian_attempt_timeout(fallback_route.map(|snap| &snap.route))
-            .min(
-                GUARDIAN_REVIEW_TOTAL_BUDGET
-                    .saturating_sub(review_deadline_start.elapsed())
-                    .max(std::time::Duration::from_secs(1)),
-            );
-        let fallback_outcome = self
-            .collect_guardian_attempt(
-                snapshot,
-                &fallback_request,
-                execution_id,
-                "fallback",
-                fallback_deadline,
-            )
-            .await;
-        match fallback_outcome {
-            GuardianAttemptOutcome::Cancelled => Err(RuntimeError::ProviderUnavailable(
-                "client cancelled before the guardian fallback attempt completed".into(),
-            )),
-            GuardianAttemptOutcome::Success {
-                response,
-                usage_body,
-            } => Ok(self.record_guardian_leg_success(
-                execution_id,
-                &review_run_id,
-                "fallback",
-                &fallback_route_id,
-                &fallback_provider,
-                &fallback_model,
-                fallback_started,
-                &fallback_request,
-                &conversation_identity,
-                response,
-                usage_body,
-            )),
-            GuardianAttemptOutcome::Failed(fallback_error) => {
-                // The fallback's own failure is this dispatch's terminal
-                // outcome: claim it here, with the fallback's real
-                // route/error, for the same reason as the no-fallback
-                // branch above.
-                let outcome = outcome_for_error(&fallback_error);
-                let status = match outcome {
-                    "client_cancel" | "client_disconnect" => 499,
-                    _ => fallback_error.http_status().as_u16(),
-                };
-                self.finish_terminal_once_with_record(
-                    execution_id,
-                    outcome,
-                    UsageRecord {
-                        route_id: fallback_route_id,
-                        provider: fallback_provider,
-                        model: fallback_model,
-                        status,
-                        error: Some(fallback_error.to_string()),
-                        duration_ms: fallback_started.elapsed().as_millis() as u64,
-                        review_run_id: Some(review_run_id),
-                        review_role: Some("fallback".to_string()),
-                        request_id: Some(request.metadata.request_id.clone()),
-                        connection_id: request.metadata.connection_id.clone(),
-                        conversation_identity: conversation_identity.clone(),
-                        outcome: Some(outcome.to_string()),
-                        error_category: Some(fallback_error.category().to_string()),
-                        ..Default::default()
-                    },
-                );
-                Err(fallback_error)
-            }
-        }
-    }
-
-    /// Claims `execution_id`'s terminal outcome for a Guardian leg that
-    /// buffered and validated successfully, and returns the
-    /// `RuntimeResponse` to actually hand back to the caller. Mirrors the
-    /// accounting shape `execute_against_snapshot_inner`'s own
-    /// buffered-success path writes (`usage_details_from_response`,
-    /// `outcome: "success"`) — exactly what this leg's own inner dispatch
-    /// would have claimed itself, had it not run under a synthetic, isolated
-    /// execution id (see `collect_guardian_attempt`).
-    ///
-    /// `Json`/`Raw` claim immediately: nothing downstream consumes them
-    /// further, so `execute()`'s `cancel_guard` teardown races nothing.
-    /// `Sse` cannot claim immediately — `execute()` wraps a returned `Sse`
-    /// stream in `take_until_cancel`, racing it against `execution_id`'s own
-    /// cancel socket, and claiming terminal here would have already dropped
-    /// that socket's sender (see `claim_terminal_once_raw`). A dropped
-    /// `watch::Sender` closes the channel, and `cancel.changed()` resolves
-    /// the instant a channel closes — so the wrapped stream would end empty
-    /// before the client ever read a single buffered chunk. The claim is
-    /// deferred instead, via `defer_guardian_terminal_claim`, so it fires
-    /// only once every buffered chunk has actually been yielded — the same
-    /// "claim on the stream's own natural completion" contract the original
-    /// (non-guardian) streaming generators already rely on.
-    #[allow(clippy::too_many_arguments)]
-    fn record_guardian_leg_success(
-        &self,
-        execution_id: &str,
-        review_run_id: &str,
-        role: &str,
-        route_id: &str,
-        provider: &str,
-        model: &str,
-        started: std::time::Instant,
-        leg_request: &RuntimeRequest,
-        conversation_identity: &Option<String>,
-        response: RuntimeResponse,
-        usage_body: Option<Value>,
-    ) -> RuntimeResponse {
-        let details = usage_body
-            .as_ref()
-            .map(usage_details_from_response)
-            .unwrap_or_default();
-        let review_tokens = details.input_tokens + details.output_tokens;
-        let record = UsageRecord {
-            route_id: route_id.to_string(),
-            provider: provider.to_string(),
-            model: model.to_string(),
-            input_tokens: details.input_tokens,
-            output_tokens: details.output_tokens,
-            cached_input_tokens: details.cached_input_tokens,
-            reasoning_tokens: details.reasoning_tokens,
-            tool_calls: details.tool_calls,
-            compaction_tokens: details.compaction_tokens,
-            review_tokens,
-            status: 200,
-            error: None,
-            duration_ms: started.elapsed().as_millis() as u64,
-            review_run_id: Some(review_run_id.to_string()),
-            review_role: Some(role.to_string()),
-            review_reason: leg_request.metadata.primary_failure_reason.clone(),
-            request_id: Some(leg_request.metadata.request_id.clone()),
-            connection_id: leg_request.metadata.connection_id.clone(),
-            conversation_identity: conversation_identity.clone(),
-            outcome: Some("success".into()),
-            ..Default::default()
-        };
-        match response {
-            RuntimeResponse::Sse(stream) => RuntimeResponse::Sse(
-                self.defer_guardian_terminal_claim(stream, execution_id.to_string(), record),
-            ),
-            other => {
-                self.finish_terminal_once_with_record(execution_id, "success", record);
-                other
-            }
-        }
-    }
-
-    /// Wraps a Guardian leg's buffered replay stream so the terminal claim
-    /// for `execution_id` fires only once — on *however* the stream actually
-    /// ends, not only its happy path. Full consumption (every chunk yielded,
-    /// the generator's own loop runs to completion) claims `success`; the
-    /// client dropping the stream early — zero chunks read, or partway
-    /// through — claims `client_disconnect` (499) instead, via
-    /// `DeferredGuardianClaimGuard`'s `Drop` impl, which fires exactly once
-    /// regardless of which of those two ways the generator's state actually
-    /// stops existing. Uses `Arc`-cloned registry/diagnostics/usage fields
-    /// (the same pattern the ordinary streaming generators use for their own
-    /// on-completion claim) rather than `&self`, since the returned stream
-    /// must be `'static`.
-    fn defer_guardian_terminal_claim(
-        &self,
-        inner: BoxStream<'static, Result<Bytes, RuntimeError>>,
-        execution_id: String,
-        success_record: UsageRecord,
-    ) -> BoxStream<'static, Result<Bytes, RuntimeError>> {
-        let mut disconnect_record = success_record.clone();
-        disconnect_record.status = 499;
-        disconnect_record.outcome = Some("client_disconnect".into());
-        disconnect_record.error =
-            Some("client disconnected before the guardian reply was fully delivered".into());
-        let guard = DeferredGuardianClaimGuard {
-            parent_cancel: Arc::clone(&self.parent_cancel),
-            diagnostics: Arc::clone(&self.diagnostics),
-            usage: Arc::clone(&self.usage),
-            execution_id,
-            success_record,
-            disconnect_record,
-            succeeded: false,
-        };
-        async_stream::stream! {
-            let mut inner = inner;
-            let mut guard = guard;
-            while let Some(item) = inner.next().await {
-                yield item;
-            }
-            // Reached only if the loop above ran to completion -- i.e. the
-            // caller actually read every buffered chunk. Any earlier drop of
-            // this generator (client disconnect mid-replay) skips this line
-            // entirely, so `guard`'s own `Drop` impl claims the
-            // `client_disconnect` outcome instead.
-            guard.succeeded = true;
-        }
-        .boxed()
-    }
-
-    /// One full Guardian attempt: dispatch under a synthetic, attempt-scoped
-    /// execution id, then buffer and validate whatever comes back, all
-    /// within `deadline`.
-    ///
-    /// The synthetic id matters: `execute_against_snapshot_inner`'s own
-    /// success paths (the buffered-JSON write, and each streaming
-    /// generator's own on-completion write) already self-claim *their*
-    /// execution id's terminal usage slot the moment the upstream exchange
-    /// itself succeeds — before this function ever gets to ask "but is the
-    /// content actually a valid Guardian assessment?". Dispatching under an
-    /// isolated per-attempt id (`{execution_id}::guardian-{attempt_label}`,
-    /// never looked up by anything else) lets that self-claim land
-    /// harmlessly in a slot nobody else reads, so `execution_id`'s own
-    /// terminal slot stays unclaimed until `execute_guardian_dispatch`
-    /// decides the real outcome — which leg actually wins, or whether both
-    /// failed.
-    async fn collect_guardian_attempt(
-        &self,
-        snapshot: &RuntimeSnapshot,
-        request: &RuntimeRequest,
-        real_execution_id: &str,
-        attempt_label: &str,
-        deadline: std::time::Duration,
-    ) -> GuardianAttemptOutcome {
-        if self.is_request_cancelled(real_execution_id) {
-            return GuardianAttemptOutcome::Cancelled;
-        }
-        let attempt_execution_id = format!("{real_execution_id}::guardian-{attempt_label}");
-        // Pre-claim the synthetic id's own terminal slot *before* dispatching
-        // under it. `execute_against_snapshot_inner`'s success paths (the
-        // buffered-JSON write, and each streaming generator's own
-        // on-completion write) try to self-claim that same synthetic id via
-        // the identical first-writer-wins `claim_terminal_once` gate — with
-        // the slot already taken, that claim loses and `usage.record` is
-        // never called, so the inner dispatch writes nothing at all instead
-        // of an orphaned, unattributed row. This dispatch's only real
-        // accounting comes from `record_guardian_leg_success` and the
-        // explicit failure-path writes in `execute_guardian_dispatch`, both
-        // keyed to `real_execution_id`, never the synthetic one.
-        self.claim_terminal_once(
-            &attempt_execution_id,
-            "guardian_attempt_buffered_internally",
-        );
-        let work = async {
-            let response = match self
-                .execute_against_snapshot_inner(snapshot, request, &attempt_execution_id)
-                .await
-            {
-                Ok(response) => response,
-                Err(error) => return GuardianAttemptOutcome::Failed(error),
-            };
-            if self.is_request_cancelled(real_execution_id) {
-                return GuardianAttemptOutcome::Cancelled;
-            }
-            match response {
-                RuntimeResponse::Json(body) => {
-                    if guardian_body_has_assessment(&body) {
-                        GuardianAttemptOutcome::Success {
-                            usage_body: Some(body.clone()),
-                            response: RuntimeResponse::Json(body),
-                        }
-                    } else {
-                        GuardianAttemptOutcome::Failed(RuntimeError::ProviderProtocol(
-                            "reviewer completed without a valid outcome payload".into(),
-                        ))
-                    }
-                }
-                RuntimeResponse::Raw {
-                    status,
-                    content_type,
-                    body,
-                } => match serde_json::from_slice::<Value>(&body) {
-                    Ok(value) if guardian_body_has_assessment(&value) => {
-                        GuardianAttemptOutcome::Success {
-                            usage_body: Some(value),
-                            response: RuntimeResponse::Raw {
-                                status,
-                                content_type,
-                                body,
-                            },
-                        }
-                    }
-                    Ok(_) => GuardianAttemptOutcome::Failed(RuntimeError::ProviderProtocol(
-                        "reviewer completed without a valid outcome payload".into(),
-                    )),
-                    Err(error) => GuardianAttemptOutcome::Failed(RuntimeError::ProviderProtocol(
-                        format!("reviewer response was not valid JSON: {error}"),
-                    )),
-                },
-                RuntimeResponse::Sse(stream) => {
-                    self.drain_and_validate_guardian_sse(stream, real_execution_id)
-                        .await
-                }
-            }
-        };
-        match tokio::time::timeout(deadline, work).await {
-            Ok(outcome) => outcome,
-            Err(_) => GuardianAttemptOutcome::Failed(RuntimeError::ReviewAttemptTimeout(format!(
-                "guardian {attempt_label} attempt did not complete a valid assessment within {}s",
-                deadline.as_secs()
-            ))),
-        }
-    }
-
-    /// Drains a Guardian leg's SSE stream — headers, keepalives, and every
-    /// delta are buffered, never forwarded — validating as it goes, and
-    /// stops the instant a terminal event lands rather than waiting for the
-    /// underlying stream to actually close. Some upstreams keep a connection
-    /// open a while after their own `response.completed`/`response.failed`
-    /// (idle keep-alive, slow connection teardown); waiting for `None` from
-    /// `.next()` would let that lingering openness eat into
-    /// `GUARDIAN_ATTEMPT_TIMEOUT` for no reason once the actual answer is
-    /// already fully in hand.
-    ///
-    /// `RuntimeResponse::Sse` is always already Responses-shaped by the time
-    /// it reaches here regardless of the reviewer route's own upstream wire:
-    /// `execute_against_snapshot_inner`'s Chat-wire generator (`chat_stream`)
-    /// already normalizes Chat deltas through its own `ChatSseAdapter` into
-    /// Responses-shaped events before yielding them (see its
-    /// `yield ok(Bytes::from(normalized))` sites) — a second, redundant
-    /// adapter pass here would double-convert already-Responses bytes and
-    /// never find a valid event. One `SseCompletionTracker`, fed directly, is
-    /// the single source of truth for "did this attempt reach a valid
-    /// terminal assessment", for every wire. The *original* bytes — already
-    /// client-facing-shaped — are what gets buffered for replay; success
-    /// replays them in order, byte-for-byte, with no re-chunking or
-    /// re-serialization.
-    async fn drain_and_validate_guardian_sse(
-        &self,
-        mut stream: BoxStream<'static, Result<Bytes, RuntimeError>>,
-        real_execution_id: &str,
-    ) -> GuardianAttemptOutcome {
-        let mut chunks: Vec<Bytes> = Vec::new();
-        let mut buffered_bytes: usize = 0;
-        let mut tracker = SseCompletionTracker::default();
-
-        loop {
-            if self.is_request_cancelled(real_execution_id) {
-                return GuardianAttemptOutcome::Cancelled;
-            }
-            let bytes = match stream.next().await {
-                Some(Ok(bytes)) => bytes,
-                Some(Err(error)) => return GuardianAttemptOutcome::Failed(error),
-                None => break,
-            };
-            buffered_bytes = buffered_bytes.saturating_add(bytes.len());
-            if buffered_bytes > THIRD_PARTY_NON_STREAM_MAX_BYTES {
-                return GuardianAttemptOutcome::Failed(RuntimeError::ProviderProtocol(format!(
-                    "guardian reviewer stream exceeded {THIRD_PARTY_NON_STREAM_MAX_BYTES} bytes"
-                )));
-            }
-            chunks.push(bytes.clone());
-            let just_completed = tracker.push_chunk(&bytes);
-            // Checked every chunk, not just at stream end: a `response.failed`
-            // is exactly as terminal as `response.completed` the instant it
-            // lands, and must not wait for the connection to also close.
-            if let Some(error) = tracker.terminal_error() {
-                return GuardianAttemptOutcome::Failed(RuntimeError::ProviderProtocol(error));
-            }
-            if let Some(response) = just_completed {
-                if !guardian_body_has_assessment(&response) {
-                    return GuardianAttemptOutcome::Failed(RuntimeError::ProviderProtocol(
-                        "reviewer completed without a valid outcome payload".into(),
-                    ));
-                }
-                let replay =
-                    futures_util::stream::iter(chunks.into_iter().map(Ok::<_, RuntimeError>))
-                        .boxed();
-                return GuardianAttemptOutcome::Success {
-                    response: RuntimeResponse::Sse(replay),
-                    usage_body: Some(response),
-                };
-            }
-        }
-        // The stream closed on its own (`None`) without ever reaching a
-        // terminal event -- a premature EOF, distinct from both the
-        // above cases but just as much a real, structural failure: retrying
-        // the exact same request would not fix a reviewer that hangs up
-        // early, so this stays `ProviderProtocol`, not fallback-eligible on
-        // its own account (the *timeout* wrapping this whole attempt is what
-        // makes an EOF that never even gets this far fallback-eligible).
-        GuardianAttemptOutcome::Failed(RuntimeError::ProviderProtocol(
-            "guardian reviewer stream ended before a terminal response".into(),
-        ))
     }
 
     fn begin_lifecycle(&self) -> Result<RequestGuard, RuntimeError> {
@@ -3896,7 +3096,7 @@ impl ProxyRuntime {
         }
     }
 
-    async fn execute_against_snapshot_inner(
+    async fn execute_against_snapshot(
         &self,
         snapshot: &RuntimeSnapshot,
         request: &RuntimeRequest,
@@ -4967,12 +4167,6 @@ impl ProxyRuntime {
         let (control_account_hash, execution_account_hash) =
             official_usage_identity(&auth, request);
         let selection_revision = official_selection_revision(&auth);
-        let review_tokens = request
-            .metadata
-            .review_run_id
-            .as_ref()
-            .map(|_| details.input_tokens + details.output_tokens)
-            .unwrap_or(0);
         self.finish_terminal_once_with_record(
             execution_id,
             "success",
@@ -4986,14 +4180,10 @@ impl ProxyRuntime {
                 reasoning_tokens: details.reasoning_tokens,
                 tool_calls: details.tool_calls,
                 compaction_tokens: details.compaction_tokens,
-                review_tokens,
                 status: 200,
                 error: None,
                 duration_ms: started.elapsed().as_millis() as u64,
                 first_byte_ms: None,
-                review_run_id: request.metadata.review_run_id.clone(),
-                review_role: request.metadata.review_role.clone(),
-                review_reason: request.metadata.primary_failure_reason.clone(),
                 request_id: Some(request.metadata.request_id.clone()),
                 connection_id: request.metadata.connection_id.clone(),
                 conversation_identity: Some(conversation_key.clone()),
@@ -5383,13 +4573,10 @@ impl ProxyRuntime {
             reasoning_tokens: details.reasoning_tokens,
             tool_calls: details.tool_calls,
             compaction_tokens: details.input_tokens + details.output_tokens,
-            review_tokens: 0,
             status: response.status,
             error: None,
             duration_ms: started.elapsed().as_millis() as u64,
             first_byte_ms: None,
-            review_run_id: request.metadata.review_run_id.clone(),
-            review_role: None,
             review_reason: Some("compaction".into()),
             ..Default::default()
         });
@@ -6343,18 +5530,6 @@ impl ProxyRuntime {
         // built from the latter drops every earlier turn).
         let request_body = history_request_body;
         let parent_request_id = request.metadata.request_id.clone();
-        // Auto Review provenance (M9 real fix): the buffered path already
-        // threads `request.metadata.review_run_id`/`review_role` into its
-        // `UsageRecord`; the streaming generators below must carry the same
-        // three fields so a guardian dispatch that happens to stream never
-        // loses attribution (previously always `None` here, which is why
-        // review stats could show a stale/legacy route as "active" once a
-        // streaming reviewer model was in use).
-        let guardian = GuardianProvenance {
-            run_id: request.metadata.review_run_id.clone(),
-            role: request.metadata.review_role.clone(),
-            reason: request.metadata.primary_failure_reason.clone(),
-        };
         let stream_slot = if route.provider_kind == RuntimeProviderKind::Official {
             None
         } else {
@@ -6381,7 +5556,6 @@ impl ProxyRuntime {
                     upstream,
                     stream_slot,
                     baseline,
-                    guardian,
                     agent_attribution,
                 ))))
             }
@@ -6401,7 +5575,6 @@ impl ProxyRuntime {
                             selection_revision,
                             continuation_realm,
                             baseline,
-                            guardian,
                             agent_attribution,
                         ),
                     )))
@@ -6420,7 +5593,6 @@ impl ProxyRuntime {
                             upstream,
                             stream_slot,
                             baseline,
-                            guardian,
                             agent_attribution,
                         ),
                     )))
@@ -6449,7 +5621,6 @@ impl ProxyRuntime {
         upstream: UpstreamStream,
         stream_slot: Option<ResourceGuard>,
         baseline: std::time::Instant,
-        guardian: GuardianProvenance,
         agent_attribution: Option<crate::usage::AgentUsageAttribution>,
     ) -> impl futures_util::Stream<Item = Result<Bytes, RuntimeError>> + 'static {
         let history = self.history.clone();
@@ -6645,7 +5816,6 @@ impl ProxyRuntime {
                                             reasoning_tokens: details.reasoning_tokens,
                                             tool_calls: details.tool_calls,
                                             compaction_tokens: details.compaction_tokens,
-                                            review_tokens: 0,
                                             status,
                                             error: stream_error.clone(),
                                             duration_ms: started.elapsed().as_millis() as u64,
@@ -6660,9 +5830,6 @@ impl ProxyRuntime {
                                             output_delta_count: delta_observer.output_delta_count,
                                             reasoning_delta_count: delta_observer
                                                 .reasoning_delta_count,
-                                            review_run_id: guardian.run_id.clone(),
-                                            review_role: guardian.role.clone(),
-                                            review_reason: guardian.reason.clone(),
                                             request_id: Some(parent_request_id.clone()),
                                             connection_id: connection_id.clone(),
                                             conversation_identity: Some(conversation_key.clone()),
@@ -6842,7 +6009,6 @@ impl ProxyRuntime {
                         reasoning_tokens: details.reasoning_tokens,
                         tool_calls: details.tool_calls,
                         compaction_tokens: details.compaction_tokens,
-                        review_tokens: 0,
                         status,
                         error: stream_error.clone(),
                         duration_ms: started.elapsed().as_millis() as u64,
@@ -6852,9 +6018,6 @@ impl ProxyRuntime {
                         first_reasoning_delta_ms: delta_observer.first_reasoning_delta_ms,
                         output_delta_count: delta_observer.output_delta_count,
                         reasoning_delta_count: delta_observer.reasoning_delta_count,
-                        review_run_id: guardian.run_id.clone(),
-                        review_role: guardian.role.clone(),
-                        review_reason: guardian.reason.clone(),
                         request_id: Some(parent_request_id.clone()),
                         connection_id: connection_id.clone(),
                         conversation_identity: Some(conversation_key.clone()),
@@ -6896,9 +6059,6 @@ impl ProxyRuntime {
                     duration_ms: started.elapsed().as_millis() as u64,
                     first_byte_ms,
                     first_event_ms: first_byte_ms,
-                    review_run_id: guardian.run_id.clone(),
-                    review_role: guardian.role.clone(),
-                    review_reason: guardian.reason.clone(),
                     request_id: Some(parent_request_id.clone()),
                     connection_id: connection_id.clone(),
                     conversation_identity: Some(conversation_key.clone()),
@@ -6934,7 +6094,6 @@ impl ProxyRuntime {
         upstream: UpstreamStream,
         stream_slot: Option<ResourceGuard>,
         baseline: std::time::Instant,
-        guardian: GuardianProvenance,
         agent_attribution: Option<crate::usage::AgentUsageAttribution>,
     ) -> impl futures_util::Stream<Item = Result<Bytes, RuntimeError>> + 'static {
         let history = self.history.clone();
@@ -7428,7 +6587,6 @@ impl ProxyRuntime {
                     reasoning_tokens: details.reasoning_tokens,
                     tool_calls: details.tool_calls,
                     compaction_tokens: details.compaction_tokens,
-                    review_tokens: 0,
                     status,
                     error: stream_error.clone(),
                     duration_ms: started.elapsed().as_millis() as u64,
@@ -7439,9 +6597,6 @@ impl ProxyRuntime {
                     output_delta_count: delta_observer.output_delta_count,
                     reasoning_delta_count: delta_observer.reasoning_delta_count,
                     first_event_ms: first_byte_ms,
-                    review_run_id: guardian.run_id.clone(),
-                    review_role: guardian.role.clone(),
-                    review_reason: guardian.reason.clone(),
                     request_id: Some(parent_request_id.clone()),
                     connection_id: connection_id.clone(),
                     conversation_identity: Some(conversation_key.clone()),
@@ -7484,9 +6639,6 @@ impl ProxyRuntime {
                     duration_ms: started.elapsed().as_millis() as u64,
                     first_byte_ms,
                     first_event_ms: first_byte_ms,
-                    review_run_id: guardian.run_id.clone(),
-                    review_role: guardian.role.clone(),
-                    review_reason: guardian.reason.clone(),
                     request_id: Some(parent_request_id.clone()),
                     connection_id: connection_id.clone(),
                     conversation_identity: Some(conversation_key.clone()),
@@ -7521,7 +6673,6 @@ impl ProxyRuntime {
         selection_revision: Option<u64>,
         continuation_realm: Option<String>,
         baseline: std::time::Instant,
-        guardian: GuardianProvenance,
         agent_attribution: Option<crate::usage::AgentUsageAttribution>,
     ) -> impl futures_util::Stream<Item = Result<Bytes, RuntimeError>> + 'static {
         let history = self.history.clone();
@@ -7621,7 +6772,6 @@ impl ProxyRuntime {
                     conversation_identity: Some(conversation_key.clone()),
                     control_account_hash: control_account_hash.clone(), execution_account_hash: execution_account_hash.clone(),
                     selection_revision, upstream_attempted: Some(true),
-                    review_run_id: guardian.run_id.clone(), review_role: guardian.role.clone(), review_reason: guardian.reason.clone(),
                     agent_attribution: agent_attribution.clone(), ..Default::default()
                 });
             }
@@ -7656,7 +6806,6 @@ impl ProxyRuntime {
                         reasoning_tokens: details.reasoning_tokens,
                         tool_calls: details.tool_calls,
                         compaction_tokens: details.compaction_tokens,
-                        review_tokens: 0,
                         status,
                         error: stream_error.clone(),
                         duration_ms: started.elapsed().as_millis() as u64,
@@ -7668,9 +6817,6 @@ impl ProxyRuntime {
                         control_account_hash: control_account_hash.clone(),
                         execution_account_hash: execution_account_hash.clone(),
                         selection_revision,
-                        review_run_id: guardian.run_id.clone(),
-                        review_role: guardian.role.clone(),
-                        review_reason: guardian.reason.clone(),
                         agent_attribution: agent_attribution.clone(),
                         ..Default::default()
                     },
@@ -8202,129 +7348,6 @@ fn request_model(request: &RuntimeRequest) -> Result<&str, RuntimeError> {
         .ok_or_else(|| {
             RuntimeError::InvalidRequest("request body is missing the `model` field".into())
         })
-}
-
-/// Bound in characters, not bytes: `route_name` and `error.category()` are
-/// always short internal identifiers, so this is generous while still
-/// keeping a pathological route name from growing a usage record without
-/// limit.
-const GUARDIAN_FAILURE_REASON_MAX_CHARS: usize = 200;
-
-/// A short, human-legible reason the Guardian primary reviewer was
-/// unavailable, for the fallback leg's `UsageRecord::review_reason`.
-/// Deliberately never includes the raw upstream error body (which can carry
-/// arbitrary provider text) — only the route name, error category and HTTP
-/// status, mirroring Desktop's `{route} unavailable (...)` legacy phrasing
-/// (`src-tauri/src/proxy_legacy.rs`).
-fn bounded_guardian_failure_reason(route_name: &str, error: &RuntimeError) -> String {
-    let reason = format!(
-        "{route_name} unavailable ({}, HTTP {})",
-        error.category(),
-        error.http_status().as_u16()
-    );
-    if reason.chars().count() > GUARDIAN_FAILURE_REASON_MAX_CHARS {
-        let truncated: String = reason
-            .chars()
-            .take(GUARDIAN_FAILURE_REASON_MAX_CHARS)
-            .collect();
-        format!("{truncated}…")
-    } else {
-        reason
-    }
-}
-
-/// Backs `defer_guardian_terminal_claim`'s Sse replay: an exactly-once claim
-/// that fires on `Drop`, whichever way the replay generator's own state
-/// stops existing. `succeeded` starts `false` and is flipped to `true` only
-/// immediately after the generator's own loop yields its very last buffered
-/// chunk; a client that drops the stream at any point before that — zero
-/// chunks read, or partway through — never reaches that line, so `Drop`
-/// fires with `succeeded` still `false` and claims `client_disconnect`
-/// instead. Either way this is a single first-writer-wins claim (the same
-/// registry `claim_terminal_once_raw` already guards), so it composes safely
-/// with every other place that might independently claim the same
-/// `execution_id` first.
-struct DeferredGuardianClaimGuard {
-    parent_cancel: Arc<Mutex<ParentCancelRegistry>>,
-    diagnostics: Arc<dyn DiagnosticsSink>,
-    usage: Arc<dyn UsageStore>,
-    execution_id: String,
-    success_record: UsageRecord,
-    disconnect_record: UsageRecord,
-    succeeded: bool,
-}
-
-impl Drop for DeferredGuardianClaimGuard {
-    fn drop(&mut self) {
-        let (outcome, record) = if self.succeeded {
-            ("success", self.success_record.clone())
-        } else {
-            ("client_disconnect", self.disconnect_record.clone())
-        };
-        let _ = finish_terminal_once_with_record_raw(
-            &self.parent_cancel,
-            &self.diagnostics,
-            &self.usage,
-            &self.execution_id,
-            outcome,
-            record,
-        );
-    }
-}
-
-/// Outcome of buffering and validating one Guardian attempt (primary or
-/// fallback leg). Distinct from a plain `Result` because a client
-/// cancellation observed mid-attempt must short-circuit the whole Failover
-/// dispatch — no fallback, no fabricated accounting — rather than being
-/// treated as a Provider failure eligible for retry.
-enum GuardianAttemptOutcome {
-    /// A complete, valid assessment was buffered within the deadline.
-    /// `usage_body` is the JSON representation used to compute token/usage
-    /// accounting for the terminal claim — the merged Responses-shaped body
-    /// for a drained SSE stream, or the raw decoded body for `Json`/`Raw` —
-    /// independent of what `response` itself replays to the client.
-    Success {
-        response: RuntimeResponse,
-        usage_body: Option<Value>,
-    },
-    Failed(RuntimeError),
-    Cancelled,
-}
-
-/// A Guardian response is valid regardless of which wire its reviewer route
-/// speaks: try the Responses-shaped decision (nested in `output[]`, or the
-/// bare decision object itself), then the Chat-shaped one (a single decision
-/// embedded in `choices[0].message`).
-fn guardian_body_has_assessment(body: &Value) -> bool {
-    crate::review::has_guardian_assessment(body)
-        || crate::review::guardian_assessment_from_chat_body(body).is_some()
-}
-
-/// Whether a Guardian primary failure may be retried against the configured
-/// fallback, or must be surfaced with the primary's own real classification.
-///
-/// Deliberately narrow: only failures that are plausibly about *this one
-/// Provider being temporarily unavailable* — quota exhaustion, the provider
-/// being unreachable, the upstream never opening response headers in time, or
-/// a Guardian attempt not producing a valid assessment within its bounded
-/// deadline (`ReviewAttemptTimeout` — headers/keepalive/a partial delta with
-/// no terminal assessment is exactly as fallback-eligible as never
-/// connecting at all: the primary simply did not deliver in time) — qualify.
-/// Authentication, missing credentials, malformed requests, unsupported
-/// routes, protocol/internal errors (including a *completed* attempt whose
-/// content is not a valid assessment) and every other category must never be
-/// masked by a fallback attempt: they are not "try a different Provider"
-/// problems, and hiding them behind a fallback would make a real
-/// misconfiguration (bad credential, wrong route) look like healthy
-/// failover in review stats.
-fn review_failure_allows_fallback(error: &RuntimeError) -> bool {
-    matches!(
-        error,
-        RuntimeError::ProviderQuota { .. }
-            | RuntimeError::ProviderUnavailable(_)
-            | RuntimeError::StreamOpenTimeout(_)
-            | RuntimeError::ReviewAttemptTimeout(_)
-    )
 }
 
 /// Whether the request asks for a streaming (`text/event-stream`) response.
@@ -10078,9 +9101,6 @@ mod tests {
             metadata: RequestMetadata {
                 request_id: "req-test".into(),
                 received_at_ms: 0,
-                review_run_id: None,
-                review_role: None,
-                primary_failure_reason: None,
                 connection_id: None,
                 ..Default::default()
             },
@@ -10135,10 +9155,6 @@ mod tests {
                 .cloned()
                 .map(|route| ResolvedRoute { route })
         }
-
-        fn resolve_review_model(&self, catalog_id: &str) -> Option<ResolvedRoute> {
-            self.resolve_model(catalog_id)
-        }
     }
 
     fn runtime_with(route: RuntimeModelRoute) -> ProxyRuntime {
@@ -10171,6 +9187,56 @@ mod tests {
             }))
             .unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn an_approval_review_takes_the_route_of_the_model_it_names() {
+        let route_named = |catalog_id: &str, upstream_model: &str| {
+            let mut route = sample_route(None);
+            route.route_id = format!("route-{upstream_model}");
+            route.catalog_id = catalog_id.into();
+            route.auth_kind = RuntimeAuthKind::None;
+            route.upstream_model = upstream_model.into();
+            route
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![completed_test_response(
+            "resp_review",
+        )]));
+        let runtime = ProxyRuntime::new(
+            Arc::new(FixedCatalog {
+                routes: vec![
+                    route_named("vlm-other", "other"),
+                    route_named(crate::review::AUTO_REVIEW_MODEL, "native-reviewer"),
+                    route_named("vlm-thread", "thread-model"),
+                ],
+            }),
+            Arc::new(MemoryCredentialProvider::new()),
+            Arc::new(UnconfiguredOfficialAuthProvider),
+            Arc::new(CountingRequestLifecycle::new()),
+            transport.clone(),
+        );
+
+        let by_model = request(json!({"model": crate::review::AUTO_REVIEW_MODEL, "input": "hi"}));
+        runtime.execute(by_model, "review_model").await.unwrap();
+        // Codex may also keep the thread's model on an approval review.
+        let instructions = "You are judging one planned coding-agent action.\n\
+             # User Authorization Scoring\n# Outcome Policy";
+        let by_markers =
+            request(json!({"model": "vlm-thread", "instructions": instructions, "input": "hi"}));
+        assert!(crate::review::is_guardian_request(&by_markers.body));
+        runtime.execute(by_markers, "review_markers").await.unwrap();
+
+        let sent: Vec<String> = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|sent| {
+                let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+                body["model"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(sent, ["native-reviewer", "thread-model"]);
     }
 
     #[tokio::test]
@@ -11167,9 +10233,6 @@ mod tests {
                 panic!("live catalog was consulted after snapshot capture")
             }
 
-            fn resolve_review_model(&self, _catalog_id: &str) -> Option<ResolvedRoute> {
-                panic!("live catalog was consulted after snapshot capture")
-            }
         }
 
         let mut route = sample_route(None);
@@ -11723,10 +10786,6 @@ mod tests {
                 .find(|route| route.catalog_id == catalog_id)
                 .cloned()
                 .map(|route| ResolvedRoute { route })
-        }
-
-        fn resolve_review_model(&self, catalog_id: &str) -> Option<ResolvedRoute> {
-            self.resolve_model(catalog_id)
         }
 
         fn catalog_entry(&self, catalog_id: &str) -> Option<serde_json::Value> {
@@ -15509,1554 +14568,6 @@ mod tests {
         assert_eq!(decisions[0].generation, Some(1));
     }
 
-    #[tokio::test]
-    async fn guardian_bills_every_leg_to_the_account_auto_review_names() {
-        /// Records which account each leg asked to be billed to.
-        struct RecordingOfficial(Arc<std::sync::Mutex<Vec<Option<String>>>>);
-
-        #[async_trait::async_trait]
-        impl crate::official_auth::OfficialAuthProvider for RecordingOfficial {
-            async fn authorize(
-                &self,
-                route_id: &str,
-            ) -> Result<crate::official_auth::OfficialAuthDecision, String> {
-                self.authorize_as(route_id, None).await
-            }
-
-            async fn authorize_as(
-                &self,
-                _route_id: &str,
-                account_id: Option<&str>,
-            ) -> Result<crate::official_auth::OfficialAuthDecision, String> {
-                self.0.lock().unwrap().push(account_id.map(str::to_owned));
-                Ok(crate::official_auth::OfficialAuthDecision::Managed(
-                    crate::official_auth::OfficialAuthorization {
-                        access_token: "review-token".into(),
-                        // Answers as the account it was asked for, so the
-                        // identity check in `ResolvedAuth::resolve` passes
-                        // and this test measures the threading, not the
-                        // refusal (that is covered in `auth.rs`).
-                        account_id: account_id.map(str::to_owned),
-                        selection_revision: Some(0),
-                        selection_verified: true,
-                    },
-                ))
-            }
-
-            async fn refresh_after_rejection(
-                &self,
-                _route_id: &str,
-                _rejected: &crate::official_auth::OfficialAuthorization,
-            ) -> Result<crate::official_auth::OfficialAuthorization, String> {
-                Err("unused".into())
-            }
-        }
-
-        let transport = Arc::new(RecordingTransport::new(vec![
-            UpstreamResponse {
-                status: 500,
-                headers: Vec::new(),
-                body: br#"{"error":{"message":"primary unavailable"}}"#.to_vec(),
-            },
-            UpstreamResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: serde_json::to_vec(&json!({
-                    "id": "resp_backup",
-                    "object": "response",
-                    "model": "backup-reviewer",
-                    "status": "completed",
-                    "output": [{
-                        "type": "message",
-                        "id": "msg_backup",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": "{\"outcome\":\"allow\"}", "annotations": []}]
-                    }],
-                    "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
-                }))
-                .unwrap(),
-            },
-        ]));
-        let mut primary = sample_route(None);
-        primary.route_id = "primary".into();
-        primary.catalog_id = "primary-catalog".into();
-        primary.upstream_model = "primary-reviewer".into();
-        primary.auth_kind = RuntimeAuthKind::ChatGpt;
-        let mut backup = primary.clone();
-        backup.route_id = "backup".into();
-        backup.catalog_id = "backup-catalog".into();
-        backup.upstream_model = "backup-reviewer".into();
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let runtime = ProxyRuntime::new(
-            Arc::new(FixedCatalog {
-                routes: vec![primary, backup],
-            }),
-            Arc::new(MemoryCredentialProvider::new()),
-            Arc::new(RecordingOfficial(asked.clone())),
-            Arc::new(CountingRequestLifecycle::new()),
-            transport.clone(),
-        )
-        .with_review_config(crate::review::ReviewSettings {
-            before_send: true,
-            route_id: "primary".into(),
-            model: "primary-reviewer".into(),
-            policy: Some(crate::review::ReviewPolicy::Failover),
-            fallback_catalog_id: Some("backup-catalog".into()),
-            official_account_id: Some("acct-review".into()),
-            ..Default::default()
-        });
-        runtime
-            .execute(
-                request(json!({
-                    "model": crate::review::AUTO_REVIEW_MODEL,
-                    "input": [{"role": "user", "content": "Review this action"}]
-                })),
-                "test_exec",
-            )
-            .await
-            .unwrap();
-        // Both legs, not just the primary: a failover onto a second reviewer
-        // must not quietly land on the default account.
-        let asked = asked.lock().unwrap().clone();
-        assert_eq!(
-            asked,
-            vec![
-                Some("acct-review".to_string()),
-                Some("acct-review".to_string())
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn guardian_failover_executes_backup_after_primary_failure() {
-        let transport = Arc::new(RecordingTransport::new(vec![
-            UpstreamResponse {
-                status: 500,
-                headers: Vec::new(),
-                body: br#"{"error":{"message":"primary unavailable"}}"#.to_vec(),
-            },
-            UpstreamResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: serde_json::to_vec(&json!({
-                    "id": "resp_backup",
-                    "object": "response",
-                    "model": "backup-reviewer",
-                    "status": "completed",
-                    "output": [{
-                        "type": "message",
-                        "id": "msg_backup",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": "{\"outcome\":\"allow\"}", "annotations": []}]
-                    }],
-                    "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
-                }))
-                .unwrap(),
-            },
-        ]));
-        let mut primary = sample_route(None);
-        primary.route_id = "primary".into();
-        primary.catalog_id = "primary-catalog".into();
-        primary.upstream_model = "primary-reviewer".into();
-        primary.auth_kind = RuntimeAuthKind::None;
-        let mut backup = primary.clone();
-        backup.route_id = "backup".into();
-        backup.catalog_id = "backup-catalog".into();
-        backup.upstream_model = "backup-reviewer".into();
-        let runtime = ProxyRuntime::new(
-            Arc::new(FixedCatalog {
-                routes: vec![primary, backup],
-            }),
-            Arc::new(MemoryCredentialProvider::new()),
-            Arc::new(UnconfiguredOfficialAuthProvider),
-            Arc::new(CountingRequestLifecycle::new()),
-            transport.clone(),
-        )
-        .with_review_config(crate::review::ReviewSettings {
-            before_send: true,
-            route_id: "primary".into(),
-            model: "primary-reviewer".into(),
-            policy: Some(crate::review::ReviewPolicy::Failover),
-            fallback_catalog_id: Some("backup-catalog".into()),
-            ..Default::default()
-        });
-        let response = runtime
-            .execute(
-                request(json!({
-                    "model": crate::review::AUTO_REVIEW_MODEL,
-                    "input": [{"role": "user", "content": "Review this action"}]
-                })),
-                "test_exec",
-            )
-            .await
-            .unwrap();
-        let RuntimeResponse::Json(body) = response else {
-            panic!("guardian fallback must return JSON");
-        };
-        assert_eq!(body["model"], "backup-reviewer");
-        let requests = transport.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        let primary_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        let backup_body: Value = serde_json::from_slice(&requests[1].body).unwrap();
-        assert_eq!(primary_body["model"], "primary-reviewer");
-        assert_eq!(backup_body["model"], "backup-reviewer");
-    }
-
-    #[tokio::test]
-    async fn guardian_usage_is_attributed_to_the_review_run() {
-        // M9 review usage: a guardian execution must record a UsageRecord
-        // carrying the review run id so the usage UI can attribute the turn.
-        let reviewer_transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
-            status: 200,
-            headers: Vec::new(),
-            body: serde_json::to_vec(&json!({
-                "id": "resp_review_1",
-                "object": "response",
-                "status": "completed",
-                "output": [{
-                    "type": "message",
-                    "id": "msg_review_1",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": "{\"outcome\":\"allow\"}", "annotations": []}]
-                }],
-                "usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6}
-            }))
-            .unwrap(),
-        }]));
-        let mut reviewer_route = sample_route(None);
-        reviewer_route.route_id = "reviewer".into();
-        reviewer_route.catalog_id = "reviewer-model".into();
-        reviewer_route.upstream_model = "primary-reviewer".into();
-        reviewer_route.auth_kind = RuntimeAuthKind::None;
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = ProxyRuntime::new(
-            Arc::new(FixedCatalog {
-                routes: vec![reviewer_route],
-            }),
-            Arc::new(MemoryCredentialProvider::new()),
-            Arc::new(UnconfiguredOfficialAuthProvider),
-            Arc::new(CountingRequestLifecycle::new()),
-            reviewer_transport,
-        )
-        .with_usage_store(Arc::clone(&usage) as Arc<dyn UsageStore>)
-        .with_review_config(crate::review::ReviewSettings {
-            before_send: true,
-            route_id: "reviewer".into(),
-            model: "primary-reviewer".into(),
-            policy: Some(crate::review::ReviewPolicy::Always),
-            ..Default::default()
-        });
-        runtime
-            .execute(
-                request(json!({
-                    "model": crate::review::AUTO_REVIEW_MODEL,
-                    "input": [{"role": "user", "content": "Review this action"}]
-                })),
-                "test_exec",
-            )
-            .await
-            .unwrap();
-        let records = usage.records();
-        assert!(
-            records.iter().any(|record| record
-                .review_run_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("review-")))
-                && records
-                    .iter()
-                    .any(|record| record.model == "primary-reviewer"),
-            "guardian usage must be attributed to the review run on the reviewer \
-             route: {records:?}"
-        );
-        assert_eq!(records[0].review_tokens, 6);
-    }
-
-    /// A settings source whose value can be flipped mid-test, standing in
-    /// for Desktop's `AppState`-backed source.
-    struct MutableReviewSettingsSource(std::sync::Mutex<crate::review::ReviewSettings>);
-
-    impl crate::review::ReviewSettingsSource for MutableReviewSettingsSource {
-        fn current(&self) -> crate::review::ReviewSettings {
-            self.0.lock().unwrap().clone()
-        }
-    }
-
-    #[tokio::test]
-    async fn a_review_settings_source_is_re_read_on_every_new_request() {
-        // The root-cause bug this guards: a shared `ProxyRuntime` that copies
-        // `ReviewSettings` once at construction never sees a later policy
-        // edit until the proxy restarts. With a live source instead, the
-        // very next `execute()` call must observe a change flipped in
-        // between two requests -- with no new `ProxyRuntime` built.
-        let transport = Arc::new(RecordingTransport::new(vec![
-            UpstreamResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: serde_json::to_vec(&json!({
-                    "id": "resp_before",
-                    "object": "response",
-                    "status": "completed",
-                    "output": [{
-                        "type": "message", "id": "msg_before", "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": "{\"outcome\":\"allow\"}", "annotations": []}]
-                    }],
-                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
-                }))
-                .unwrap(),
-            },
-            UpstreamResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: serde_json::to_vec(&json!({
-                    "id": "resp_after",
-                    "object": "response",
-                    "status": "completed",
-                    "output": [{
-                        "type": "message", "id": "msg_after", "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": "{\"outcome\":\"allow\"}", "annotations": []}]
-                    }],
-                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
-                }))
-                .unwrap(),
-            },
-        ]));
-        let mut first = sample_route(None);
-        first.route_id = "first".into();
-        first.catalog_id = "first-catalog".into();
-        first.upstream_model = "first-reviewer".into();
-        first.auth_kind = RuntimeAuthKind::None;
-        let mut second = first.clone();
-        second.route_id = "second".into();
-        second.catalog_id = "second-catalog".into();
-        second.upstream_model = "second-reviewer".into();
-        let source = Arc::new(MutableReviewSettingsSource(std::sync::Mutex::new(
-            crate::review::ReviewSettings {
-                before_send: true,
-                route_id: "first".into(),
-                model: "first-reviewer".into(),
-                policy: Some(crate::review::ReviewPolicy::Always),
-                ..Default::default()
-            },
-        )));
-        let runtime =
-            ProxyRuntime::new(
-                Arc::new(FixedCatalog {
-                    routes: vec![first, second],
-                }),
-                Arc::new(MemoryCredentialProvider::new()),
-                Arc::new(UnconfiguredOfficialAuthProvider),
-                Arc::new(CountingRequestLifecycle::new()),
-                transport.clone(),
-            )
-            .with_review_settings_source(
-                source.clone() as Arc<dyn crate::review::ReviewSettingsSource>
-            );
-
-        let guardian_request = || {
-            request(json!({
-                "model": crate::review::AUTO_REVIEW_MODEL,
-                "input": [{"role": "user", "content": "Review this action"}]
-            }))
-        };
-        runtime
-            .execute(guardian_request(), "req-before")
-            .await
-            .expect("first request dispatches under the original policy");
-
-        // Flip the policy between requests -- no new `ProxyRuntime`.
-        {
-            let mut guard = source.0.lock().unwrap();
-            guard.route_id = "second".into();
-            guard.model = "second-reviewer".into();
-        }
-
-        runtime
-            .execute(guardian_request(), "req-after")
-            .await
-            .expect("second request dispatches under the updated policy");
-
-        let requests = transport.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        let before_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        let after_body: Value = serde_json::from_slice(&requests[1].body).unwrap();
-        assert_eq!(
-            before_body["model"], "first-reviewer",
-            "the first request must still use the policy in effect when it ran"
-        );
-        assert_eq!(
-            after_body["model"], "second-reviewer",
-            "the second request must pick up the policy change with no proxy restart"
-        );
-    }
-
-    #[tokio::test]
-    async fn guardian_primary_failure_and_fallback_success_share_one_review_run_id() {
-        // Primary and fallback are two legs of the same logical review run:
-        // both records must carry the identical `review_run_id`, and the
-        // fallback's `review_reason` must name the primary route without
-        // leaking the raw upstream error body.
-        let transport = Arc::new(RecordingTransport::new(vec![
-            UpstreamResponse {
-                status: 503,
-                headers: Vec::new(),
-                body: br#"{"error":{"message":"a very long and possibly sensitive upstream diagnostic body that must never leak into review_reason"}}"#.to_vec(),
-            },
-            UpstreamResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: serde_json::to_vec(&json!({
-                    "id": "resp_backup",
-                    "object": "response",
-                    "status": "completed",
-                    "output": [{
-                        "type": "message", "id": "msg_backup", "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": "{\"outcome\":\"allow\"}", "annotations": []}]
-                    }],
-                    "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3}
-                }))
-                .unwrap(),
-            },
-        ]));
-        let mut primary = sample_route(None);
-        primary.route_id = "primary".into();
-        primary.catalog_id = "primary-catalog".into();
-        primary.name = "Primary Reviewer".into();
-        primary.upstream_model = "primary-reviewer".into();
-        primary.auth_kind = RuntimeAuthKind::None;
-        let mut backup = primary.clone();
-        backup.route_id = "backup".into();
-        backup.catalog_id = "backup-catalog".into();
-        backup.upstream_model = "backup-reviewer".into();
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = ProxyRuntime::new(
-            Arc::new(FixedCatalog {
-                routes: vec![primary, backup],
-            }),
-            Arc::new(MemoryCredentialProvider::new()),
-            Arc::new(UnconfiguredOfficialAuthProvider),
-            Arc::new(CountingRequestLifecycle::new()),
-            transport.clone(),
-        )
-        .with_usage_store(Arc::clone(&usage) as Arc<dyn UsageStore>)
-        .with_review_config(crate::review::ReviewSettings {
-            before_send: true,
-            route_id: "primary".into(),
-            model: "primary-reviewer".into(),
-            policy: Some(crate::review::ReviewPolicy::Failover),
-            fallback_catalog_id: Some("backup-catalog".into()),
-            ..Default::default()
-        });
-        runtime
-            .execute(
-                request(json!({
-                    "model": crate::review::AUTO_REVIEW_MODEL,
-                    "input": [{"role": "user", "content": "Review this action"}]
-                })),
-                "test_exec",
-            )
-            .await
-            .unwrap();
-        let records = usage.records();
-        let primary_record = records
-            .iter()
-            .find(|record| record.review_role.as_deref() == Some("primary"))
-            .expect("the failed primary attempt must be recorded, not silently dropped");
-        let fallback_record = records
-            .iter()
-            .find(|record| record.review_role.as_deref() == Some("fallback"))
-            .expect("the successful fallback attempt must be recorded");
-        assert_eq!(primary_record.status, 503);
-        assert_eq!(fallback_record.status, 200);
-        assert_eq!(
-            primary_record.review_run_id, fallback_record.review_run_id,
-            "primary and fallback are one logical review run"
-        );
-        assert!(primary_record.review_run_id.is_some());
-        let reason = fallback_record
-            .review_reason
-            .as_deref()
-            .expect("fallback must record why the primary was unavailable");
-        assert!(
-            reason.contains("Primary Reviewer"),
-            "reason should name the failed route: {reason}"
-        );
-        assert!(
-            !reason.contains("possibly sensitive upstream diagnostic"),
-            "the bounded reason must never leak the raw upstream error body: {reason}"
-        );
-        assert!(
-            reason.chars().count() <= GUARDIAN_FAILURE_REASON_MAX_CHARS + 1,
-            "reason must stay bounded: {reason}"
-        );
-    }
-
-    #[tokio::test]
-    async fn guardian_primary_failure_without_fallback_claims_terminal_exactly_once() {
-        // No fallback configured: primary's failure IS the dispatch's one
-        // terminal outcome. Before the round-2 fix this wrote a plain
-        // diagnostic row for primary and then relied on `execute()`'s
-        // generic error handler to also write a terminal row keyed to the
-        // *client-facing* model (`codex-auto-review`, unresolvable) --
-        // producing either zero or a wrongly-attributed extra row.
-        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
-            status: 503,
-            headers: Vec::new(),
-            body: br#"{"error":{"message":"primary down"}}"#.to_vec(),
-        }]));
-        let mut primary = sample_route(None);
-        primary.route_id = "primary".into();
-        primary.catalog_id = "primary-catalog".into();
-        primary.upstream_model = "primary-reviewer".into();
-        primary.auth_kind = RuntimeAuthKind::None;
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = ProxyRuntime::new(
-            Arc::new(FixedCatalog {
-                routes: vec![primary],
-            }),
-            Arc::new(MemoryCredentialProvider::new()),
-            Arc::new(UnconfiguredOfficialAuthProvider),
-            Arc::new(CountingRequestLifecycle::new()),
-            transport.clone(),
-        )
-        .with_usage_store(Arc::clone(&usage) as Arc<dyn UsageStore>)
-        .with_review_config(crate::review::ReviewSettings {
-            before_send: true,
-            route_id: "primary".into(),
-            model: "primary-reviewer".into(),
-            policy: Some(crate::review::ReviewPolicy::Always),
-            fallback_catalog_id: None,
-            ..Default::default()
-        });
-        let error = runtime
-            .execute(
-                request(json!({
-                    "model": crate::review::AUTO_REVIEW_MODEL,
-                    "input": [{"role": "user", "content": "Review this action"}]
-                })),
-                "test_exec_no_fallback",
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(error, RuntimeError::ProviderUnavailable(_)));
-        let records = usage.records();
-        assert_eq!(
-            records.len(),
-            1,
-            "no fallback means exactly one terminal row, not a diagnostic \
-             row plus a second wrongly-attributed row: {records:?}"
-        );
-        assert_eq!(records[0].route_id, "primary");
-        assert_eq!(records[0].model, "primary-reviewer");
-        assert_eq!(records[0].review_role.as_deref(), Some("primary"));
-        assert_eq!(records[0].status, 503);
-        assert_eq!(records[0].outcome.as_deref(), Some("provider_failure"));
-    }
-
-    #[tokio::test]
-    async fn guardian_fallback_failure_claims_terminal_with_the_fallback_route() {
-        // Primary and fallback both fail: the terminal row must be the
-        // fallback's own route/error, not the primary's, and there must be
-        // exactly two rows total (primary diagnostic + fallback terminal) --
-        // `execute()`'s generic error handler must find the terminal slot
-        // already claimed and write nothing.
-        let transport = Arc::new(RecordingTransport::new(vec![
-            UpstreamResponse {
-                status: 503,
-                headers: Vec::new(),
-                body: br#"{"error":{"message":"primary down"}}"#.to_vec(),
-            },
-            UpstreamResponse {
-                status: 503,
-                headers: Vec::new(),
-                body: br#"{"error":{"message":"backup also down"}}"#.to_vec(),
-            },
-        ]));
-        let mut primary = sample_route(None);
-        primary.route_id = "primary".into();
-        primary.catalog_id = "primary-catalog".into();
-        primary.upstream_model = "primary-reviewer".into();
-        primary.auth_kind = RuntimeAuthKind::None;
-        let mut backup = primary.clone();
-        backup.route_id = "backup".into();
-        backup.catalog_id = "backup-catalog".into();
-        backup.upstream_model = "backup-reviewer".into();
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = ProxyRuntime::new(
-            Arc::new(FixedCatalog {
-                routes: vec![primary, backup],
-            }),
-            Arc::new(MemoryCredentialProvider::new()),
-            Arc::new(UnconfiguredOfficialAuthProvider),
-            Arc::new(CountingRequestLifecycle::new()),
-            transport.clone(),
-        )
-        .with_usage_store(Arc::clone(&usage) as Arc<dyn UsageStore>)
-        .with_review_config(crate::review::ReviewSettings {
-            before_send: true,
-            route_id: "primary".into(),
-            model: "primary-reviewer".into(),
-            policy: Some(crate::review::ReviewPolicy::Failover),
-            fallback_catalog_id: Some("backup-catalog".into()),
-            ..Default::default()
-        });
-        let error = runtime
-            .execute(
-                request(json!({
-                    "model": crate::review::AUTO_REVIEW_MODEL,
-                    "input": [{"role": "user", "content": "Review this action"}]
-                })),
-                "test_exec_fallback_also_fails",
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(error, RuntimeError::ProviderUnavailable(_)));
-        let records = usage.records();
-        assert_eq!(
-            records.len(),
-            2,
-            "primary diagnostic + fallback terminal, no third row from the \
-             generic error handler: {records:?}"
-        );
-        let same_run_id = records[0].review_run_id.clone();
-        assert!(same_run_id.is_some());
-        assert!(records
-            .iter()
-            .all(|record| record.review_run_id == same_run_id));
-        let terminal = records
-            .iter()
-            .find(|record| record.review_role.as_deref() == Some("fallback"))
-            .expect("fallback attempt must be recorded");
-        assert_eq!(terminal.route_id, "backup");
-        assert_eq!(terminal.model, "backup-reviewer");
-        assert_eq!(terminal.status, 503);
-        let primary_row = records
-            .iter()
-            .find(|record| record.review_role.as_deref() == Some("primary"))
-            .expect("primary attempt must still be recorded as a diagnostic row");
-        assert_eq!(primary_row.route_id, "primary");
-    }
-
-    /// Test-only transport: hangs forever on both `execute` and
-    /// `execute_streaming`, exactly like `HangingHeadersTransport`, but
-    /// wrapped so a `SequencedTransport` can compose it with a second,
-    /// differently-behaved transport for the next call.
-    struct PendingForeverTransport;
-
-    #[async_trait::async_trait]
-    impl UpstreamTransport for PendingForeverTransport {
-        async fn execute(
-            &self,
-            _request: &UpstreamRequest,
-        ) -> Result<UpstreamResponse, TransportError> {
-            std::future::pending().await
-        }
-
-        async fn execute_streaming(
-            &self,
-            _request: &UpstreamRequest,
-        ) -> Result<UpstreamStream, TransportError> {
-            std::future::pending().await
-        }
-    }
-
-    /// Opens headers immediately, yields the given chunks (a keepalive
-    /// comment, a `response.created`, a partial delta — whatever the test
-    /// wants), then never yields again and never ends the stream. Models a
-    /// primary that is not dead, just stuck mid-attempt with no terminal
-    /// assessment in sight.
-    struct PartialThenStallTransport {
-        chunks: Vec<Vec<u8>>,
-    }
-
-    #[async_trait::async_trait]
-    impl UpstreamTransport for PartialThenStallTransport {
-        async fn execute(
-            &self,
-            _request: &UpstreamRequest,
-        ) -> Result<UpstreamResponse, TransportError> {
-            std::future::pending().await
-        }
-
-        async fn execute_streaming(
-            &self,
-            _request: &UpstreamRequest,
-        ) -> Result<UpstreamStream, TransportError> {
-            let chunks = self.chunks.clone();
-            Ok(UpstreamStream {
-                status: 200,
-                headers: vec![("content-type".into(), "text/event-stream".into())],
-                body: async_stream::stream! {
-                    for chunk in chunks {
-                        yield Ok(Bytes::from(chunk));
-                    }
-                    std::future::pending::<()>().await;
-                    #[allow(unreachable_code)]
-                    {
-                        yield Ok(Bytes::new());
-                    }
-                }
-                .boxed(),
-            })
-        }
-    }
-
-    /// Dispatches the Nth call (0-indexed) to `first` if `n == 0`, else to
-    /// `rest`. Lets a Failover test give the primary attempt one behavior
-    /// (hang, stall, invalid content) and the fallback attempt another
-    /// (succeed) without needing a bespoke transport per test.
-    struct SequencedTransport {
-        calls: std::sync::atomic::AtomicUsize,
-        first: Arc<dyn UpstreamTransport>,
-        rest: Arc<dyn UpstreamTransport>,
-    }
-
-    impl SequencedTransport {
-        fn new(first: Arc<dyn UpstreamTransport>, rest: Arc<dyn UpstreamTransport>) -> Self {
-            Self {
-                calls: std::sync::atomic::AtomicUsize::new(0),
-                first,
-                rest,
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl UpstreamTransport for SequencedTransport {
-        async fn execute(
-            &self,
-            request: &UpstreamRequest,
-        ) -> Result<UpstreamResponse, TransportError> {
-            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if n == 0 {
-                self.first.execute(request).await
-            } else {
-                self.rest.execute(request).await
-            }
-        }
-
-        async fn execute_streaming(
-            &self,
-            request: &UpstreamRequest,
-        ) -> Result<UpstreamStream, TransportError> {
-            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if n == 0 {
-                self.first.execute_streaming(request).await
-            } else {
-                self.rest.execute_streaming(request).await
-            }
-        }
-    }
-
-    /// One completed Responses-shaped SSE stream carrying a valid guardian
-    /// assessment, ready to hand to `DelayedBodyTransport`/inline fixtures.
-    /// Shape mirrors `inbound_sse_comment_is_ready_before_the_upstream_body`
-    /// (a `response.created` event before `response.completed` — the
-    /// third-party SSE normalizer's own working precedent for a minimal
-    /// round trip), with the guardian decision placed directly in the
-    /// completed event's own `output` array rather than a separate
-    /// `response.output_item.done` event.
-    fn guardian_assessment_sse(model: &str) -> Vec<u8> {
-        let created = concat!(
-            "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",",
-            "\"object\":\"response\",\"status\":\"in_progress\"}}\n\n",
-        );
-        let completed = concat!(
-            "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",",
-            "\"object\":\"response\",\"status\":\"completed\",\"model\":\"__MODEL__\",",
-            "\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",",
-            "\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",",
-            "\"text\":\"{\\\"outcome\\\":\\\"allow\\\"}\",\"annotations\":[]}]}],",
-            "\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n",
-        )
-        .replace("__MODEL__", model);
-        format!("{created}{completed}").into_bytes()
-    }
-
-    fn guardian_failover_routes() -> (RuntimeModelRoute, RuntimeModelRoute) {
-        let mut primary = sample_route(None);
-        primary.route_id = "primary".into();
-        primary.catalog_id = "primary-catalog".into();
-        primary.upstream_model = "primary-reviewer".into();
-        primary.auth_kind = RuntimeAuthKind::None;
-        let mut backup = primary.clone();
-        backup.route_id = "backup".into();
-        backup.catalog_id = "backup-catalog".into();
-        backup.upstream_model = "backup-reviewer".into();
-        (primary, backup)
-    }
-
-    #[test]
-    fn qwen_guardian_timeout_reserves_a_fifty_second_fallback_window() {
-        let (primary, mut qwen) = guardian_failover_routes();
-        qwen.upstream_model = "qwen".into();
-        assert_eq!(
-            guardian_primary_attempt_timeout(Some(&primary), Some(&qwen)),
-            GUARDIAN_PRIMARY_BEFORE_QWEN_FALLBACK_TIMEOUT
-        );
-        assert_eq!(
-            guardian_attempt_timeout(Some(&qwen)),
-            GUARDIAN_QWEN_ATTEMPT_TIMEOUT
-        );
-        assert_eq!(
-            GUARDIAN_PRIMARY_BEFORE_QWEN_FALLBACK_TIMEOUT + GUARDIAN_QWEN_ATTEMPT_TIMEOUT,
-            GUARDIAN_REVIEW_TOTAL_BUDGET
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn qwen_fallback_can_complete_after_the_old_thirty_second_cutoff() {
-        let (primary, mut qwen) = guardian_failover_routes();
-        qwen.upstream_model = "qwen".into();
-        let transport = Arc::new(SequencedTransport::new(
-            Arc::new(PendingForeverTransport),
-            Arc::new(DelayedBodyTransport {
-                delay: std::time::Duration::from_secs(40),
-                body: guardian_assessment_sse("qwen"),
-            }),
-        ));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = guardian_failover_runtime(primary, qwen, transport, Arc::clone(&usage));
-        let response = runtime
-            .execute(guardian_request(), "test_slow_qwen_fallback")
-            .await
-            .expect("Qwen fallback should keep running past the old 30s cutoff");
-        let RuntimeResponse::Sse(mut stream) = response else {
-            panic!("Qwen fallback must replay the buffered SSE stream");
-        };
-        while stream.next().await.is_some() {}
-
-        let records = usage.records();
-        assert_eq!(records.len(), 2, "{records:?}");
-        assert_eq!(
-            records[0].error_category.as_deref(),
-            Some("review_attempt_timeout")
-        );
-        assert_eq!(records[1].route_id, "backup");
-        assert_eq!(records[1].outcome.as_deref(), Some("success"));
-    }
-
-    fn guardian_failover_runtime(
-        primary: RuntimeModelRoute,
-        backup: RuntimeModelRoute,
-        transport: Arc<dyn UpstreamTransport>,
-        usage: Arc<MemoryUsageStore>,
-    ) -> ProxyRuntime {
-        ProxyRuntime::new(
-            Arc::new(FixedCatalog {
-                routes: vec![primary, backup],
-            }),
-            Arc::new(MemoryCredentialProvider::new()),
-            Arc::new(UnconfiguredOfficialAuthProvider),
-            Arc::new(CountingRequestLifecycle::new()),
-            transport,
-        )
-        .with_usage_store(Arc::clone(&usage) as Arc<dyn UsageStore>)
-        .with_review_config(crate::review::ReviewSettings {
-            before_send: true,
-            route_id: "primary".into(),
-            model: "primary-reviewer".into(),
-            policy: Some(crate::review::ReviewPolicy::Failover),
-            fallback_catalog_id: Some("backup-catalog".into()),
-            ..Default::default()
-        })
-    }
-
-    fn guardian_request() -> RuntimeRequest {
-        let mut req = request(json!({
-            "model": crate::review::AUTO_REVIEW_MODEL,
-            "stream": true,
-            "input": [{"role": "user", "content": "Review this action"}]
-        }));
-        req.body["stream"] = json!(true);
-        req
-    }
-
-    /// Primary never opens response headers at all (`PendingForeverTransport`
-    /// via `execute_streaming`'s default `std::future::pending`). The whole
-    /// attempt — not just the header phase — must be judged against
-    /// `GUARDIAN_ATTEMPT_TIMEOUT`, and the fallback must run and win.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_primary_never_opens_headers_falls_over_after_attempt_timeout() {
-        let (primary, backup) = guardian_failover_routes();
-        let transport = Arc::new(SequencedTransport::new(
-            Arc::new(PendingForeverTransport),
-            Arc::new(DelayedBodyTransport {
-                delay: std::time::Duration::from_millis(10),
-                body: guardian_assessment_sse("backup-reviewer"),
-            }),
-        ));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = guardian_failover_runtime(primary, backup, transport, Arc::clone(&usage));
-        let response = runtime
-            .execute(guardian_request(), "test_headers_never_open")
-            .await
-            .unwrap();
-        let RuntimeResponse::Sse(mut stream) = response else {
-            panic!("guardian fallback must replay the buffered SSE stream");
-        };
-        let mut collected = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            collected.extend_from_slice(&chunk.unwrap());
-        }
-        assert!(
-            String::from_utf8_lossy(&collected).contains("backup-reviewer"),
-            "client must see the fallback's own content, byte-for-byte"
-        );
-        let records = usage.records();
-        assert_eq!(
-            records.len(),
-            2,
-            "primary diagnostic + fallback terminal: {records:?}"
-        );
-        let primary_row = records
-            .iter()
-            .find(|record| record.review_role.as_deref() == Some("primary"))
-            .expect("primary attempt must be recorded as a diagnostic row");
-        assert_eq!(
-            primary_row.error_category.as_deref(),
-            Some("review_attempt_timeout")
-        );
-        assert_eq!(primary_row.status, 504);
-        let fallback_row = records
-            .iter()
-            .find(|record| record.review_role.as_deref() == Some("fallback"))
-            .expect("fallback attempt must claim the terminal row");
-        assert_eq!(fallback_row.outcome.as_deref(), Some("success"));
-        assert_eq!(fallback_row.route_id, "backup");
-        assert_eq!(primary_row.review_run_id, fallback_row.review_run_id);
-    }
-
-    /// Reproduces the reported MiMO -> Qwen sequence as one production
-    /// dispatch: the primary reaches its 30s deadline, then the 88K fallback
-    /// receives a fresh route-bounded request with a semantic user turn and
-    /// returns a valid assessment.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_timeout_failover_reprojects_large_context_for_fallback_window() {
-        let (mut primary, mut backup) = guardian_failover_routes();
-        primary.context_window = Some(200_000);
-        backup.context_window = Some(88_064);
-        let backup_transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/event-stream".into())],
-            body: guardian_assessment_sse("backup-reviewer"),
-        }]));
-        let transport = Arc::new(SequencedTransport::new(
-            Arc::new(PendingForeverTransport),
-            backup_transport.clone(),
-        ));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = guardian_failover_runtime(primary, backup, transport, Arc::clone(&usage));
-        let mut request = guardian_request();
-        request.body["instructions"] = Value::String(format!(
-            "You are judging one planned coding-agent action.\n# User Authorization Scoring\n{}\n# Outcome Policy\nPLANNED_ACTION_AT_THE_END",
-            "large inherited context ".repeat(40_000)
-        ));
-
-        let response = runtime
-            .execute(request, "test_timeout_large_fallback")
-            .await
-            .unwrap();
-        let RuntimeResponse::Sse(mut stream) = response else {
-            panic!("guardian fallback must replay the buffered SSE stream");
-        };
-        while stream.next().await.is_some() {}
-
-        let sent = backup_transport.requests.lock().unwrap();
-        assert_eq!(sent.len(), 1);
-        let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
-        assert!(
-            crate::compaction::estimate_json_tokens(&body) <= 88_064 * 4 / 5,
-            "fallback request exceeded its conservative route budget"
-        );
-        assert!(body.to_string().contains("exactly one JSON object"));
-        let records = usage.records();
-        assert_eq!(records.len(), 2);
-        assert_eq!(
-            records[0].error_category.as_deref(),
-            Some("review_attempt_timeout")
-        );
-        assert_eq!(records[1].outcome.as_deref(), Some("success"));
-    }
-
-    /// Primary opens headers and streams a `response.created` plus one
-    /// reasoning delta, then stalls forever with no terminal event. Proves
-    /// the deadline covers the whole attempt, not just the header-open phase
-    /// `STREAM_OPEN_HEADER_TIMEOUT` already bounds.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_primary_stalls_mid_stream_after_partial_content_falls_over() {
-        let (primary, backup) = guardian_failover_routes();
-        let partial = concat!(
-            "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\"}}\n\n",
-            "event: response.output_text.delta\n",
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"thinking...\"}\n\n",
-        )
-        .as_bytes()
-        .to_vec();
-        let transport = Arc::new(SequencedTransport::new(
-            Arc::new(PartialThenStallTransport {
-                chunks: vec![partial],
-            }),
-            Arc::new(DelayedBodyTransport {
-                delay: std::time::Duration::from_millis(10),
-                body: guardian_assessment_sse("backup-reviewer"),
-            }),
-        ));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = guardian_failover_runtime(primary, backup, transport, Arc::clone(&usage));
-        let response = runtime
-            .execute(guardian_request(), "test_partial_then_stall")
-            .await
-            .unwrap();
-        assert!(matches!(response, RuntimeResponse::Sse(_)));
-        let records = usage.records();
-        let primary_row = records
-            .iter()
-            .find(|record| record.review_role.as_deref() == Some("primary"))
-            .expect("primary attempt must be recorded");
-        assert_eq!(
-            primary_row.error_category.as_deref(),
-            Some("review_attempt_timeout"),
-            "a partial, non-terminal stream is exactly as fallback-eligible as no headers at all"
-        );
-    }
-
-    /// Primary completes cleanly and fast, well inside the 30s attempt
-    /// deadline, with a valid assessment. The fallback route must never be
-    /// contacted at all.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_primary_completing_within_deadline_never_calls_fallback() {
-        let (primary, backup) = guardian_failover_routes();
-        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/event-stream".into())],
-            body: guardian_assessment_sse("primary-reviewer"),
-        }]));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime =
-            guardian_failover_runtime(primary, backup, transport.clone(), Arc::clone(&usage));
-        let response = runtime
-            .execute(guardian_request(), "test_primary_fast_success")
-            .await
-            .unwrap();
-        let RuntimeResponse::Sse(mut stream) = response else {
-            panic!("primary success must replay the buffered SSE stream");
-        };
-        let mut collected = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            collected.extend_from_slice(&chunk.unwrap());
-        }
-        assert!(String::from_utf8_lossy(&collected).contains("primary-reviewer"));
-        assert_eq!(
-            transport.requests.lock().unwrap().len(),
-            1,
-            "fallback must never be contacted when primary succeeds in time"
-        );
-        let records = usage.records();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].review_role.as_deref(), Some("primary"));
-        assert_eq!(records[0].outcome.as_deref(), Some("success"));
-    }
-
-    /// Primary completes cleanly and on time, but its content is not a valid
-    /// Guardian assessment. Per `review_failure_allows_fallback`, a completed
-    /// attempt with bad content keeps its real `provider_protocol`
-    /// classification and must never be masked by a fallback attempt — only
-    /// a *timed-out* attempt is fallback-eligible.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_primary_completes_with_invalid_assessment_keeps_protocol_error_no_fallback() {
-        let (primary, backup) = guardian_failover_routes();
-        let junk = concat!(
-            "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"not a decision at all\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n",
-        )
-        .as_bytes()
-        .to_vec();
-        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/event-stream".into())],
-            body: junk,
-        }]));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime =
-            guardian_failover_runtime(primary, backup, transport.clone(), Arc::clone(&usage));
-        let error = runtime
-            .execute(guardian_request(), "test_invalid_assessment")
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, RuntimeError::ProviderProtocol(_)),
-            "expected ProviderProtocol, got {error:?}"
-        );
-        assert_eq!(
-            transport.requests.lock().unwrap().len(),
-            1,
-            "an invalid-but-complete attempt must never trigger a fallback retry"
-        );
-        let records = usage.records();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].review_role.as_deref(), Some("primary"));
-        assert_eq!(
-            records[0].error_category.as_deref(),
-            Some("provider_protocol")
-        );
-    }
-
-    /// Chat-wire reviewer: the primary's Chat SSE deltas must be routed
-    /// through `ChatSseAdapter` into Responses-shaped events for validation,
-    /// while the bytes actually replayed to the client stay the original
-    /// Chat-wire bytes untouched.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_chat_wire_primary_validates_the_already_normalized_responses_shaped_stream() {
-        // `execute_streaming` dispatches a Chat-wire route through
-        // `chat_stream`, which already normalizes raw Chat deltas into
-        // Responses-shaped SSE (via its own internal `ChatSseAdapter`)
-        // *before* `RuntimeResponse::Sse` is ever returned — so what this
-        // dispatch buffers and replays is that already-normalized,
-        // client-facing stream, for every wire, not the reviewer's raw Chat
-        // bytes. See `drain_and_validate_guardian_sse`.
-        let (mut primary, backup) = guardian_failover_routes();
-        primary.wire = RuntimeWireFormat::Chat;
-        let chat_sse = concat!(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"outcome\\\":\\\"allow\\\"}\"}}]}\n\n",
-            "data: [DONE]\n\n",
-        )
-        .as_bytes()
-        .to_vec();
-        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/event-stream".into())],
-            body: chat_sse,
-        }]));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime =
-            guardian_failover_runtime(primary, backup, transport.clone(), Arc::clone(&usage));
-        let response = runtime
-            .execute(guardian_request(), "test_chat_wire_primary")
-            .await
-            .unwrap();
-        let RuntimeResponse::Sse(mut stream) = response else {
-            panic!("primary success must replay the buffered SSE stream");
-        };
-        let mut collected = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            collected.extend_from_slice(&chunk.unwrap());
-        }
-        let text = String::from_utf8_lossy(&collected);
-        assert!(
-            text.contains("response.completed"),
-            "the replayed stream must be Responses-shaped: {text}"
-        );
-        assert!(
-            text.contains(r#"\"outcome\":\"allow\""#) || text.contains(r#""outcome":"allow""#),
-            "the guardian's decision must survive the Chat-to-Responses normalization: {text}"
-        );
-        assert_eq!(
-            transport.requests.lock().unwrap().len(),
-            1,
-            "fallback must never be contacted when the Chat-wire primary validates"
-        );
-        let records = usage.records();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].outcome.as_deref(), Some("success"));
-    }
-
-    /// A client cancellation observed before the primary attempt starts must
-    /// stop the whole dispatch — no fallback attempt, no accounting row
-    /// fabricated for an attempt that never ran.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_client_cancel_before_primary_starts_never_attempts_fallback() {
-        let (primary, backup) = guardian_failover_routes();
-        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/event-stream".into())],
-            body: guardian_assessment_sse("primary-reviewer"),
-        }]));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime =
-            guardian_failover_runtime(primary, backup, transport.clone(), Arc::clone(&usage));
-        runtime.cancel_request("test_client_cancel_early");
-        let error = runtime
-            .execute(guardian_request(), "test_client_cancel_early")
-            .await
-            .unwrap_err();
-        assert!(matches!(error, RuntimeError::ProviderUnavailable(_)));
-        assert_eq!(
-            transport.requests.lock().unwrap().len(),
-            0,
-            "a cancel observed before dispatch even starts must never reach the upstream"
-        );
-        assert_eq!(
-            usage.records().len(),
-            0,
-            "no attempt ran, so there is nothing to attribute a usage row to"
-        );
-    }
-
-    fn guardian_failed_sse(model: &str) -> Vec<u8> {
-        let created = concat!(
-            "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",",
-            "\"object\":\"response\",\"status\":\"in_progress\"}}\n\n",
-        );
-        let failed = concat!(
-            "event: response.failed\n",
-            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",",
-            "\"object\":\"response\",\"status\":\"failed\",\"model\":\"__MODEL__\",",
-            "\"error\":{\"message\":\"reviewer refused the request\"}}}\n\n",
-        )
-        .replace("__MODEL__", model);
-        format!("{created}{failed}").into_bytes()
-    }
-
-    /// A primary that reaches `response.completed` and then keeps the
-    /// connection open indefinitely (no more real events, connection never
-    /// closes) must succeed immediately on the completed event, not hang
-    /// until `GUARDIAN_ATTEMPT_TIMEOUT` waiting for a close that will never
-    /// come. Proven the same way `guardian_primary_completing_within_deadline_never_calls_fallback`
-    /// proves fast-success: fallback must never be contacted, which would
-    /// only happen if draining incorrectly waited for stream EOF and hit the
-    /// attempt deadline instead of the terminal event.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_primary_succeeds_immediately_on_completed_even_when_the_connection_stalls_after(
-    ) {
-        let (primary, backup) = guardian_failover_routes();
-        let transport = Arc::new(PartialThenStallTransport {
-            chunks: vec![guardian_assessment_sse("primary-reviewer")],
-        });
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = guardian_failover_runtime(primary, backup, transport, Arc::clone(&usage));
-        let response = runtime
-            .execute(guardian_request(), "test_completed_then_stall")
-            .await
-            .unwrap();
-        let RuntimeResponse::Sse(mut stream) = response else {
-            panic!("primary success must replay the buffered SSE stream");
-        };
-        let mut collected = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            collected.extend_from_slice(&chunk.unwrap());
-        }
-        assert!(String::from_utf8_lossy(&collected).contains("primary-reviewer"));
-        let records = usage.records();
-        assert_eq!(
-            records.len(),
-            1,
-            "the primary's own success must be the only row -- fallback was never reachable \
-             (the mock transport only serves one call), so any fallback attempt at all would \
-             have hung forever: {records:?}"
-        );
-        assert_eq!(records[0].review_role.as_deref(), Some("primary"));
-        assert_eq!(records[0].outcome.as_deref(), Some("success"));
-    }
-
-    /// A primary that reaches `response.failed` and then stalls must fail
-    /// immediately with `ProviderProtocol` (a real, structural reviewer
-    /// error -- not fallback-eligible), not sit until the attempt deadline
-    /// and get *misclassified* as `ReviewAttemptTimeout` (which *is*
-    /// fallback-eligible) just because draining incorrectly waited for the
-    /// connection to close instead of stopping on the terminal event.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_primary_fails_immediately_on_response_failed_even_when_the_connection_stalls_after(
-    ) {
-        let (primary, backup) = guardian_failover_routes();
-        let transport = Arc::new(PartialThenStallTransport {
-            chunks: vec![guardian_failed_sse("primary-reviewer")],
-        });
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = guardian_failover_runtime(primary, backup, transport, Arc::clone(&usage));
-        let error = runtime
-            .execute(guardian_request(), "test_failed_then_stall")
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, RuntimeError::ProviderProtocol(_)),
-            "expected ProviderProtocol (not misclassified as a fallback-eligible timeout), got {error:?}"
-        );
-        let records = usage.records();
-        assert_eq!(
-            records.len(),
-            1,
-            "a real response.failed must never trigger a fallback attempt (which would have \
-             hung forever against this single-call mock transport): {records:?}"
-        );
-        assert_eq!(records[0].review_role.as_deref(), Some("primary"));
-        assert_eq!(
-            records[0].error_category.as_deref(),
-            Some("provider_protocol")
-        );
-    }
-
-    /// The fallback leg gets its own fresh `GUARDIAN_ATTEMPT_TIMEOUT`, not
-    /// leftover confusion from primary's own deadline: primary fails fast,
-    /// fallback opens headers and starts responding, then stalls before ever
-    /// reaching a terminal event -- fallback's own attempt must time out on
-    /// its own account and correctly claim the terminal `ReviewAttemptTimeout`
-    /// row (no third leg exists to retry against).
-    #[tokio::test(start_paused = true)]
-    async fn guardian_fallback_quick_start_but_stuck_times_out_on_its_own_deadline() {
-        let (primary, backup) = guardian_failover_routes();
-        let transport = Arc::new(SequencedTransport::new(
-            Arc::new(PendingForeverTransport),
-            Arc::new(PartialThenStallTransport {
-                chunks: vec![concat!(
-                    "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",",
-                    "\"object\":\"response\",\"status\":\"in_progress\"}}\n\n",
-                )
-                .as_bytes()
-                .to_vec()],
-            }),
-        ));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = guardian_failover_runtime(primary, backup, transport, Arc::clone(&usage));
-        let error = runtime
-            .execute(guardian_request(), "test_fallback_quick_start_stuck")
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, RuntimeError::ReviewAttemptTimeout(_)),
-            "expected ReviewAttemptTimeout, got {error:?}"
-        );
-        let records = usage.records();
-        let fallback_row = records
-            .iter()
-            .find(|record| record.review_role.as_deref() == Some("fallback"))
-            .expect("fallback attempt must claim the terminal row");
-        assert_eq!(
-            fallback_row.error_category.as_deref(),
-            Some("review_attempt_timeout")
-        );
-        assert_eq!(fallback_row.route_id, "backup");
-    }
-
-    /// A client that drops the replay stream before reading a single chunk
-    /// must still produce exactly one terminal row -- `client_disconnect`
-    /// (499) -- via `DeferredGuardianClaimGuard`'s `Drop` impl, not silently
-    /// vanish with no accounting at all.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_client_dropping_the_replay_before_any_chunk_records_client_disconnect() {
-        let (primary, backup) = guardian_failover_routes();
-        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/event-stream".into())],
-            body: guardian_assessment_sse("primary-reviewer"),
-        }]));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = guardian_failover_runtime(primary, backup, transport, Arc::clone(&usage));
-        let response = runtime
-            .execute(guardian_request(), "test_zero_chunk_drop")
-            .await
-            .unwrap();
-        let RuntimeResponse::Sse(stream) = response else {
-            panic!("primary success must return the buffered SSE stream");
-        };
-        drop(stream);
-        let records = usage.records();
-        assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0].outcome.as_deref(), Some("client_disconnect"));
-        assert_eq!(records[0].status, 499);
-    }
-
-    /// A client that reads some but not all of the replayed chunks before
-    /// dropping the stream must record `client_disconnect`, not `success` --
-    /// full delivery is the only thing that disarms the guard.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_client_dropping_the_replay_partway_records_client_disconnect() {
-        let (primary, backup) = guardian_failover_routes();
-        // Two distinct SSE blocks so there is a real "partway" to stop at.
-        let mut body = concat!(
-            "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",",
-            "\"object\":\"response\",\"status\":\"in_progress\"}}\n\n",
-        )
-        .as_bytes()
-        .to_vec();
-        body.extend_from_slice(&guardian_assessment_sse("primary-reviewer"));
-        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/event-stream".into())],
-            body,
-        }]));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = guardian_failover_runtime(primary, backup, transport, Arc::clone(&usage));
-        let response = runtime
-            .execute(guardian_request(), "test_partial_replay_drop")
-            .await
-            .unwrap();
-        let RuntimeResponse::Sse(mut stream) = response else {
-            panic!("primary success must return the buffered SSE stream");
-        };
-        // The default `RecordingTransport::execute_streaming` (via the trait
-        // default) yields the whole body as a single chunk, so reading just
-        // the first item already exercises "some but not all of the
-        // conceptual replay was observed" from the guard's point of view:
-        // the loop inside `defer_guardian_terminal_claim` never reaches its
-        // own end because the caller stops polling here.
-        assert!(stream.next().await.is_some());
-        drop(stream);
-        let records = usage.records();
-        assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0].outcome.as_deref(), Some("client_disconnect"));
-    }
-
-    /// The mirror image of the two drop tests above: reading the replay to
-    /// completion must claim `success`, never `client_disconnect`, even
-    /// though the guard's `Drop` still runs at the end either way.
-    #[tokio::test(start_paused = true)]
-    async fn guardian_client_reading_the_full_replay_records_success_not_disconnect() {
-        let (primary, backup) = guardian_failover_routes();
-        let transport = Arc::new(RecordingTransport::new(vec![UpstreamResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/event-stream".into())],
-            body: guardian_assessment_sse("primary-reviewer"),
-        }]));
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = guardian_failover_runtime(primary, backup, transport, Arc::clone(&usage));
-        let response = runtime
-            .execute(guardian_request(), "test_full_replay")
-            .await
-            .unwrap();
-        let RuntimeResponse::Sse(mut stream) = response else {
-            panic!("primary success must return the buffered SSE stream");
-        };
-        while stream.next().await.is_some() {}
-        drop(stream);
-        let records = usage.records();
-        assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0].outcome.as_deref(), Some("success"));
-    }
-
-    #[test]
-    fn review_failure_allows_fallback_only_for_provider_availability_categories() {
-        let allowed = [
-            RuntimeError::provider_quota("quota exceeded", Some(30), true),
-            RuntimeError::ProviderUnavailable("upstream down".into()),
-            RuntimeError::StreamOpenTimeout("30s".into()),
-            RuntimeError::ReviewAttemptTimeout("30s".into()),
-        ];
-        for error in &allowed {
-            assert!(
-                review_failure_allows_fallback(error),
-                "{error:?} must be allowed to fail over"
-            );
-        }
-        let disallowed = [
-            RuntimeError::InvalidRequest("bad body".into()),
-            RuntimeError::CredentialMissing("no key".into()),
-            RuntimeError::AuthenticationFailed("bad token".into()),
-            RuntimeError::ProviderUnauthorized("401".into()),
-            RuntimeError::ProviderProtocol("malformed".into()),
-            RuntimeError::RouteNotFound("missing".into()),
-            RuntimeError::RouteInactive("disabled".into()),
-            RuntimeError::Internal("bug".into()),
-            RuntimeError::UnsupportedMode("unsupported".into()),
-        ];
-        for error in &disallowed {
-            assert!(
-                !review_failure_allows_fallback(error),
-                "{error:?} must keep its real classification, never be masked by a fallback"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn guardian_auth_failure_never_triggers_fallback() {
-        // A 401 (`ProviderUnauthorized`) is a credential problem, not a
-        // "this Provider is temporarily unavailable" problem --
-        // `review_failure_allows_fallback` must keep it from being masked by
-        // a fallback attempt. The fallback transport must never even be
-        // called, and the surfaced error must be primary's real
-        // classification.
-        let transport = Arc::new(RecordingTransport::new(vec![
-            UpstreamResponse {
-                status: 401,
-                headers: Vec::new(),
-                body: br#"{"error":{"message":"invalid api key"}}"#.to_vec(),
-            },
-            UpstreamResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: serde_json::to_vec(&json!({
-                    "id": "resp_backup",
-                    "object": "response",
-                    "status": "completed",
-                    "output": [{
-                        "type": "message", "id": "msg_backup", "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": "{\"outcome\":\"allow\"}", "annotations": []}]
-                    }],
-                    "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3}
-                }))
-                .unwrap(),
-            },
-        ]));
-        let mut primary = sample_route(None);
-        primary.route_id = "primary".into();
-        primary.catalog_id = "primary-catalog".into();
-        primary.upstream_model = "primary-reviewer".into();
-        primary.auth_kind = RuntimeAuthKind::None;
-        let mut backup = primary.clone();
-        backup.route_id = "backup".into();
-        backup.catalog_id = "backup-catalog".into();
-        backup.upstream_model = "backup-reviewer".into();
-        let usage = Arc::new(MemoryUsageStore::new());
-        let runtime = ProxyRuntime::new(
-            Arc::new(FixedCatalog {
-                routes: vec![primary, backup],
-            }),
-            Arc::new(MemoryCredentialProvider::new()),
-            Arc::new(UnconfiguredOfficialAuthProvider),
-            Arc::new(CountingRequestLifecycle::new()),
-            transport.clone(),
-        )
-        .with_usage_store(Arc::clone(&usage) as Arc<dyn UsageStore>)
-        .with_review_config(crate::review::ReviewSettings {
-            before_send: true,
-            route_id: "primary".into(),
-            model: "primary-reviewer".into(),
-            policy: Some(crate::review::ReviewPolicy::Failover),
-            fallback_catalog_id: Some("backup-catalog".into()),
-            ..Default::default()
-        });
-        let error = runtime
-            .execute(
-                request(json!({
-                    "model": crate::review::AUTO_REVIEW_MODEL,
-                    "input": [{"role": "user", "content": "Review this action"}]
-                })),
-                "test_exec_auth_no_fallback_attempt",
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, RuntimeError::ProviderUnauthorized(_)),
-            "an auth failure must keep its real classification: {error:?}"
-        );
-        assert_eq!(
-            transport.requests.lock().unwrap().len(),
-            1,
-            "the fallback route must never be contacted for a disallowed failure category"
-        );
-        let records = usage.records();
-        assert_eq!(records.len(), 1, "exactly one terminal row: {records:?}");
-        assert_eq!(records[0].route_id, "primary");
-        assert_eq!(records[0].review_role.as_deref(), Some("primary"));
-        assert_eq!(records[0].status, 401);
-        assert_eq!(
-            records[0].error_category.as_deref(),
-            Some("provider_unauthorized")
-        );
-    }
-
     #[test]
     fn journal_materialization_converts_item_and_identity_together() {
         let history = Arc::new(MemoryHistoryStore::new());
@@ -18650,12 +16161,6 @@ mod tests {
         guardian.body["model"] = Value::String(crate::review::AUTO_REVIEW_MODEL.into());
         assert!(runtime
             .ensure_subagent_route_inherited(&guardian, "official-route")
-            .is_ok());
-
-        let mut projected_guardian = child.clone();
-        projected_guardian.metadata.guardian_dispatch = true;
-        assert!(runtime
-            .ensure_subagent_route_inherited(&projected_guardian, "official-route")
             .is_ok());
 
         child.metadata.codex_identity.as_mut().unwrap().trust =

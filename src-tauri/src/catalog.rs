@@ -484,20 +484,19 @@ fn official_reasoning_efforts(
     (levels, default)
 }
 
-/// Auto Review is configured independently from the models exposed in the
-/// Codex picker. A reviewer may therefore use any discovered model belonging
-/// to an enabled provider without adding that model to the main picker.
-pub fn review_model_routes_with_official_catalog(
+/// Like [`model_routes_with_official_catalog`], but with every discovered model
+/// of an enabled provider, not only the ones selected for the Codex picker.
+pub fn model_routes_including_deselected(
     routes: &[Route],
     official_catalog: Option<&Value>,
 ) -> Vec<ModelRoute> {
-    let mut review_routes = routes.to_vec();
-    for route in &mut review_routes {
+    let mut all_models = routes.to_vec();
+    for route in &mut all_models {
         if route.provider_kind != ProviderKind::Official {
             route.selected_models = None;
         }
     }
-    model_routes_with_official_catalog(&review_routes, official_catalog)
+    model_routes_with_official_catalog(&all_models, official_catalog)
 }
 
 fn official_context_window(catalog: Option<&Value>, slug: &str) -> Option<u64> {
@@ -1184,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_review_can_use_a_model_hidden_from_the_codex_picker() {
+    fn a_deselected_model_is_hidden_from_the_picker_but_still_routable() {
         let mut provider = route(ProviderKind::OpenAiCompatible, "weikuwu", "GLM-5.2");
         provider.models = vec!["GLM-5.2".into(), "nemotron-3-ultra".into()];
         provider.selected_models = Some(vec!["GLM-5.2".into()]);
@@ -1193,9 +1192,9 @@ mod tests {
         assert_eq!(picker.len(), 1);
         assert_eq!(picker[0].upstream_model, "GLM-5.2");
 
-        let reviewers = review_model_routes_with_official_catalog(&[provider], None);
-        assert_eq!(reviewers.len(), 2);
-        assert!(reviewers
+        let routable = model_routes_including_deselected(&[provider], None);
+        assert_eq!(routable.len(), 2);
+        assert!(routable
             .iter()
             .any(|model| model.upstream_model == "nemotron-3-ultra"));
     }

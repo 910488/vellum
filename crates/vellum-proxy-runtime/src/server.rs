@@ -418,20 +418,11 @@ pub(crate) fn build_request_metadata(
         },
         request_id,
         received_at_ms: now_ms(),
-        review_run_id: None,
-        review_role: None,
-        guardian_dispatch: false,
-        primary_failure_reason: None,
         connection_id,
         official_socket_affinity: None,
         codex_identity,
         codex_capabilities,
         force_portable_official_handoff: false,
-        // Always `None` at the HTTP boundary. Only the guardian dispatch may
-        // name a billing account, from the operator's own saved Auto Review
-        // policy -- a client must never be able to pick which of this host's
-        // ChatGPT accounts pays for its request by sending a header.
-        review_official_account_id: None,
     }
 }
 
