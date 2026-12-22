@@ -1,7 +1,7 @@
 # Harness Lab
 
 This lab evaluates pinned upstream harness modules without rebuilding Vellum
-or Enhanced Codex. It is evidence tooling, not a product execution path.
+or Codex. It is evidence tooling, not a product execution path.
 
 ## Prepare once
 
@@ -63,21 +63,3 @@ Offline replay establishes detector compatibility only. S1 can establish
 loss bounding, not task improvement. S2 needs paired Windows Sandbox runs and
 the existing hidden Docker grader. Product promotion still requires a Rust
 port, parity replay, one release build, and installed Desktop validation.
-
-## Enhanced runtime debug smoke
-
-`campaign.enhanced-debug-log.json` pins the Enhanced commit and binary digest,
-runs one Omen and one Qwen read-only turn through the real Vellum gateway, and
-writes the bounded production debug sink under
-`target/enhanced-debug-smoke`. Run it with:
-
-```powershell
-pnpm campaign -- --manifest campaign.enhanced-debug-log.json
-```
-
-The commands inherit the current Codex home so the local gateway boundary
-header remains outside the manifest and reports.
-
-The smoke qualifies wiring and observability. It expects runtime identity plus
-E1 tool admission/completion, E2 pressure decisions, and E3 stop decisions in
-the JSONL files; it does not establish task-quality improvement.
