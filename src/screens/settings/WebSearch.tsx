@@ -127,7 +127,7 @@ export function WebSearch({
           }
         />
       </div>
-      <p className="prose" style={{ marginTop: 4 }}>
+      <p className="prose" style={{ marginTop: 10 }}>
         {t("settings.page.webSearch.description")}
       </p>
 

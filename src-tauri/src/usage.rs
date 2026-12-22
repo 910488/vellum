@@ -21,14 +21,17 @@ const ROLL_STEP_ROWS: i64 = 1_000;
 
 /// Every request ever counted: rows still in the log, plus what rolled out of it.
 /// A row is in exactly one of the two, so summing across them cannot double count.
+/// `cache_tokens` is the part of the input read from or written to a prompt
+/// cache. It is NULL where that was not recorded, never zero.
 const USAGE_TOTALS_CTE: &str = "WITH usage_totals AS (
     SELECT date(created_at, 'unixepoch', 'localtime') AS day, route_id, provider,
            1 AS requests, (status >= 400) AS failed_requests,
-           input_tokens, output_tokens, duration_ms AS longest_ms
+           input_tokens, output_tokens, duration_ms AS longest_ms,
+           cached_input_tokens + cache_write_tokens AS cache_tokens
     FROM request_usage
     UNION ALL
     SELECT day, route_id, provider, requests, failed_requests,
-           input_tokens, output_tokens, longest_ms
+           input_tokens, output_tokens, longest_ms, cache_tokens
     FROM request_usage_daily
 )";
 
@@ -65,6 +68,9 @@ pub struct UsageRecord {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
+    /// Input written to the prompt cache, also part of `input_tokens`. Only
+    /// Anthropic reports it; elsewhere it stays 0.
+    pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
     pub tool_calls: u64,
     pub compaction_tokens: u64,
@@ -140,6 +146,10 @@ pub struct LocalUsageDay {
     pub route_id: String,
     pub provider: String,
     pub tokens: u64,
+    pub output_tokens: u64,
+    /// Cached part of the input; `None` when any request of that day was
+    /// counted before Vellum recorded it.
+    pub cache_tokens: Option<u64>,
     pub requests: u64,
 }
 
@@ -540,6 +550,7 @@ impl UsageStore {
             "ALTER TABLE request_usage ADD COLUMN upstream_attempted INTEGER",
             "ALTER TABLE request_usage ADD COLUMN retry_after INTEGER",
             "ALTER TABLE request_usage ADD COLUMN agent_attribution_json TEXT",
+            "ALTER TABLE request_usage ADD COLUMN cache_write_tokens INTEGER",
         ] {
             // Duplicate-column means the migration was already applied.
             let _ = connection.execute(migration, []);
@@ -579,6 +590,12 @@ impl UsageStore {
                  DROP TABLE IF EXISTS review_usage_archive;",
             )
             .map_err(|error| AppError::Message(format!("create usage rollups: {error}")))?;
+        // Days rolled up before this column keep NULL: their cached share is
+        // gone. Duplicate-column means the migration was already applied.
+        let _ = connection.execute(
+            "ALTER TABLE request_usage_daily ADD COLUMN cache_tokens INTEGER",
+            [],
+        );
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -646,10 +663,12 @@ impl UsageStore {
             .execute(
                 "INSERT INTO request_usage_daily
                    (day, route_id, provider, requests, failed_requests,
-                    input_tokens, output_tokens, longest_ms)
+                    input_tokens, output_tokens, longest_ms, cache_tokens)
                  SELECT date(created_at, 'unixepoch', 'localtime'), route_id, provider,
                         COUNT(*), SUM(status >= 400),
-                        SUM(input_tokens), SUM(output_tokens), MAX(duration_ms)
+                        SUM(input_tokens), SUM(output_tokens), MAX(duration_ms),
+                        CASE WHEN COUNT(*) = COUNT(cached_input_tokens + cache_write_tokens)
+                             THEN SUM(cached_input_tokens + cache_write_tokens) END
                  FROM request_usage
                  WHERE id <= ?1
                  GROUP BY 1, 2, 3
@@ -658,7 +677,8 @@ impl UsageStore {
                     failed_requests = failed_requests + excluded.failed_requests,
                     input_tokens = input_tokens + excluded.input_tokens,
                     output_tokens = output_tokens + excluded.output_tokens,
-                    longest_ms = MAX(longest_ms, excluded.longest_ms)",
+                    longest_ms = MAX(longest_ms, excluded.longest_ms),
+                    cache_tokens = cache_tokens + excluded.cache_tokens",
                 [cut],
             )
             .map_err(fail)?;
@@ -745,11 +765,11 @@ impl UsageStore {
                     reasoning_delta_count, control_account_hash,
                     execution_account_hash, selection_revision, auth_mode,
                     provider_profile, upstream_attempted, retry_after,
-                    agent_attribution_json)
+                    agent_attribution_json, cache_write_tokens)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                          ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                          ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                         ?33, ?34, ?35)",
+                         ?33, ?34, ?35, ?36)",
                 params![
                     value.route_id,
                     value.provider,
@@ -785,7 +805,8 @@ impl UsageStore {
                     value.provider_profile,
                     value.upstream_attempted.map(i64::from),
                     value.retry_after.map(|value| value as i64),
-                    agent_attribution_json
+                    agent_attribution_json,
+                    value.cache_write_tokens
                 ],
             )
             .map_err(|error| AppError::Message(format!("寫入使用統計失敗：{error}")))?;
@@ -2345,7 +2366,9 @@ impl UsageStore {
             .prepare(&format!(
                 "{USAGE_TOTALS_CTE}
                  SELECT day, route_id, MIN(provider),
-                        COALESCE(SUM(input_tokens + output_tokens), 0), SUM(requests)
+                        COALESCE(SUM(input_tokens + output_tokens), 0), SUM(requests),
+                        COALESCE(SUM(output_tokens), 0),
+                        CASE WHEN COUNT(*) = COUNT(cache_tokens) THEN SUM(cache_tokens) END
                  FROM usage_totals
                  GROUP BY day, route_id
                  ORDER BY 1 ASC"
@@ -2359,6 +2382,8 @@ impl UsageStore {
                     provider: row.get(2)?,
                     tokens: row.get(3)?,
                     requests: row.get(4)?,
+                    output_tokens: row.get(5)?,
+                    cache_tokens: row.get(6)?,
                 })
             })
             .map_err(|error| AppError::Message(format!("read usage activity: {error}")))?
@@ -3908,6 +3933,41 @@ mod tests {
         // 同一天的兩筆也不能因為名稱不同就拆成兩列。
         assert_eq!(activity.days.len(), 1);
         assert_eq!(activity.days[0].tokens, 1_500);
+    }
+
+    #[test]
+    fn the_cached_share_survives_the_rollover_and_is_unknown_not_zero_before_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::open(temp.path().join("usage.sqlite3")).unwrap();
+        let row = |route: &str| UsageRecord {
+            cached_input_tokens: 700,
+            cache_write_tokens: 50,
+            ..usage_row(route, 200, 800, 20)
+        };
+        // `mixed` also holds a request from before the column existed.
+        store.record(&row("split")).unwrap();
+        store.record(&row("mixed")).unwrap();
+        insert_rows(&store, 1, "mixed", "glm", "unixepoch()");
+        for _ in 0..REQUEST_LOG_RETAINED_ROWS {
+            store.record(&row("split")).unwrap();
+        }
+        store.record(&row("mixed")).unwrap();
+
+        let activity = store.activity(&[]).unwrap();
+        let day = |route: &str| {
+            activity
+                .days
+                .iter()
+                .find(|day| day.route_id == route)
+                .unwrap()
+        };
+        let requests = REQUEST_LOG_RETAINED_ROWS as u64 + 1;
+        assert_eq!(day("split").requests, requests);
+        assert_eq!(day("split").tokens, requests * 802);
+        assert_eq!(day("split").output_tokens, requests * 2);
+        assert_eq!(day("split").cache_tokens, Some(requests * 750));
+        assert_eq!(day("mixed").output_tokens, 6);
+        assert_eq!(day("mixed").cache_tokens, None);
     }
 
     #[test]

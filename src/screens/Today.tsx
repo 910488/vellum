@@ -206,7 +206,7 @@ export function Today({
     );
   }
 
-  const { route, lastSuccessfulRoute, quota, usage, health } = overview;
+  const { route, lastSuccessfulRoute, quota, usage } = overview;
   const ctxPercent = percent(usage.usedTokens, usage.windowTokens);
 
   async function refreshProviderQuota(routeId: string) {
@@ -577,20 +577,6 @@ export function Today({
         ) : (
           <Empty>{t(providersLoaded ? "today.providers.empty" : "common.loading")}</Empty>
         )}
-      </Card>
-
-      <Card quiet>
-        <Cap>{t("today.health.title")}</Cap>
-        <Rows>
-          <Row label={t("today.health.connectionReuse")}>
-            {health.pooled ? t("today.health.reusing", { count: health.connections }) : t("today.health.notReusing")}
-          </Row>
-          <Row label={t("today.health.firstByte")}>
-            {health.firstByteMs === null ? NONE : `${health.firstByteMs} ms`}
-          </Row>
-          <Row label={t("today.health.reasoning")}>{health.reasoningVisible ? t("common.visible") : t("common.hidden")}</Row>
-          <Row label={t("today.health.history")}>{t("today.health.historyValue", { days: health.historyRetentionDays, count: health.historyRetentionDays })}</Row>
-        </Rows>
       </Card>
     </>
   );

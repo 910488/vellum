@@ -1061,7 +1061,16 @@ pub struct RequestLog {
 #[serde(rename_all = "camelCase")]
 pub struct UsageActivityDay {
     pub date: String,
+    /// Everything counted that day: input including cached input, plus output.
     pub tokens: u64,
+    /// Output of the requests Vellum recorded itself.
+    pub output_tokens: u64,
+    /// Cached part of the input Vellum recorded itself; `None` when not every
+    /// request that day has it.
+    pub cache_tokens: Option<u64>,
+    /// Part of `tokens` read from the Codex profile, which reports one number
+    /// per day and no split.
+    pub profile_tokens: u64,
     pub requests: u64,
 }
 

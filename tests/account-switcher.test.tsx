@@ -51,11 +51,20 @@ beforeEach(async () => {
   });
   vi.spyOn(claudeCodeApi, "status").mockImplementation(async () => structuredClone(claude));
   vi.spyOn(claudeCodeApi, "usage").mockImplementation(async () => structuredClone(claude));
+  vi.spyOn(claudeCodeApi, "setGate").mockImplementation(async (id, gate) => {
+    claude.accounts.accounts.find((account) => account.id === id)!.gate = gate;
+    return structuredClone(claude);
+  });
   vi.spyOn(claudeCodeApi, "select").mockImplementation(async (id) => { claude.accounts.selected = id; return structuredClone(claude); });
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 const row = (name: string) => screen.findByRole("radio", { name: new RegExp(name) });
+const gate = (label: string) => screen.findByRole("slider", { name: label }) as Promise<HTMLInputElement>;
+const drag = (slider: HTMLInputElement, floor: number) => {
+  fireEvent.change(slider, { target: { value: String(floor) } });
+  fireEvent.pointerUp(slider);
+};
 const show = (props: Partial<Parameters<typeof AccountSwitcher>[0]> = {}) =>
   render(<AccountSwitcher active proxyRunning onManage={() => {}} {...props} />);
 
@@ -117,10 +126,57 @@ describe("account switcher", () => {
   it("switches Claude back to the original account and locks one that must sign in again", async () => {
     show();
     // Its window reset long ago, so the old 97% used is no longer true.
-    within(await row("Claude A")).getByText("100%");
+    within((await row("Claude A")).closest("li")!).getByText("100%");
     expect(((await row("Claude B")) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(await row(i18n.t("claudeCode.original").slice(0, 3)));
     await waitFor(() => expect(claudeCodeApi.select).toHaveBeenCalledWith(null));
+  });
+
+  it("sets a ChatGPT gate on the weekly bar without switching accounts", async () => {
+    show();
+    const slider = await gate(i18n.t("models.ui.pool.gateLabel", { account: "acct-b@example.com" }));
+    expect(slider.value).toBe("30");
+    // Changed on the Models page since this card last read it.
+    pool = { ...pool, members: pool.members.map((member) => member.accountId === "acct-c" ? { ...member, weeklyFloor: 55 } : member) };
+    const before = pool.members;
+    drag(slider, 45);
+    expect(slider.value).toBe("45");
+    await waitFor(() => expect(api.setCodexQuotaPool).toHaveBeenCalledOnce());
+    expect(pool.members).toEqual(before.map((member) => member.accountId === "acct-b" ? { ...member, weeklyFloor: 45 } : member));
+    expect(calls).toEqual(["pool:false"]);
+    await screen.findByText(i18n.t("accounts.gateNeedsPool"));
+    expect(slider.value).toBe("45");
+  });
+
+  it("offers a gate only where the pool would follow it", async () => {
+    pool = { ...pool, enabled: true, activeAccountId: "acct-a" };
+    show();
+    await gate(i18n.t("models.ui.pool.gateLabel", { account: "acct-a@example.com" }));
+    expect(screen.queryByRole("slider", { name: i18n.t("models.ui.pool.gateLabel", { account: "acct-c@example.com" }) })).toBeNull();
+    expect(screen.queryByText(i18n.t("accounts.gateNeedsPool"))).toBeNull();
+  });
+
+  it("changes one Claude gate and leaves the other window alone", async () => {
+    claude.accounts.accounts[0]!.gate = { fiveHour: 15, sevenDay: 5 };
+    show();
+    const label = (window: "fiveHour" | "sevenDay") =>
+      i18n.t("claudeCode.gateLabel", { account: "Claude A", window: i18n.t(`claudeCode.${window}Name`) });
+    drag(await gate(label("sevenDay")), 25);
+    drag(await gate(label("fiveHour")), 40);
+    await waitFor(() => expect(vi.mocked(claudeCodeApi.setGate).mock.calls).toEqual([
+      ["claude-a", { fiveHour: 15, sevenDay: 25 }],
+      ["claude-a", { fiveHour: 40, sevenDay: 25 }],
+    ]));
+    expect(claudeCodeApi.select).not.toHaveBeenCalled();
+  });
+
+  it("puts a gate back and says why when it could not be saved", async () => {
+    vi.mocked(api.setCodexQuotaPool).mockRejectedValue("disk full");
+    show();
+    const slider = await gate(i18n.t("models.ui.pool.gateLabel", { account: "acct-b@example.com" }));
+    drag(slider, 45);
+    await screen.findByText(i18n.t("accounts.gateFailed", { detail: "disk full" }));
+    await waitFor(() => expect(slider.value).toBe("30"));
   });
 
   it("reads Claude usage only when the page is refreshed", async () => {

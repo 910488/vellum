@@ -635,6 +635,7 @@ impl RuntimeUsageStore for DesktopUsage {
                     input_tokens: value.input_tokens,
                     output_tokens: value.output_tokens,
                     cached_input_tokens: value.cached_input_tokens,
+                    cache_write_tokens: 0,
                     reasoning_tokens: value.reasoning_tokens,
                     tool_calls: value.tool_calls,
                     compaction_tokens: value.compaction_tokens,

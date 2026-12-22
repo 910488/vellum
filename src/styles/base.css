@@ -401,6 +401,8 @@ code {
    主從差異交給暈染、留白與數字大小，不靠圓角。 */
 .grid--even > .card {
   border-radius: var(--r-lg);
+  /* 內距也一樣：hero 是 32、tile 是 18/20，三張並排時標題就不在同一條線上。 */
+  padding: 24px;
 }
 /* 光暈數字在 flex 欄裡不能被拉滿寬。
    .metric 是 inline-block，它的光暈 ::before 用負的 inset（左右各 -26%）
@@ -426,6 +428,10 @@ code {
 @media (max-width: 1080px) {
   .grid3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  /* 三張排成兩欄時，落單的那張佔滿整行，不留半行空白。 */
+  .grid3 > :last-child:nth-child(odd) {
+    grid-column: 1 / -1;
   }
 }
 @media (max-width: 820px) {

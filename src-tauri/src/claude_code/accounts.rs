@@ -30,12 +30,24 @@ struct StoredAccounts {
     /// gates Fable by its own sign-in, which may not include it.
     #[serde(default)]
     fable_for_opus: bool,
+    /// Settings of signed-out accounts, restored when the same account signs
+    /// in again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    signed_out: Vec<SignedOutAccount>,
     /// The account a gate moved the selection away from, until a manual pick.
     #[serde(skip)]
     switched_from: Option<String>,
     /// Logs "every account gated" once per episode, not once per request.
     #[serde(skip)]
     all_gated_logged: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct SignedOutAccount {
+    id: String,
+    #[serde(default)]
+    gate: AccountGate,
+    #[serde(default)]
+    maintain_five_hour: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct StoredAccount {
@@ -323,8 +335,16 @@ impl CodeAccounts {
         }
         if let Some(index) = data.accounts.iter().position(|a| a.id == id) {
             let account = data.accounts.remove(index);
+            let previous = data.signed_out.clone();
+            data.signed_out.retain(|a| a.id != id);
+            data.signed_out.push(SignedOutAccount {
+                id: account.id.clone(),
+                gate: account.gate,
+                maintain_five_hour: account.maintain_five_hour,
+            });
             if let Err(error) = self.save(data) {
                 data.accounts.insert(index, account);
+                data.signed_out = previous;
                 return Err(error);
             }
         }
@@ -482,6 +502,18 @@ impl CodeAccounts {
             .iter()
             .position(|a| a.id == id)
             .map(|index| data.accounts.remove(index));
+        let signed_out = data.signed_out.clone();
+        // Authorizing again keeps the gates and 5-hour choice for this account,
+        // also after it was removed.
+        let (gate, maintain_five_hour) = match &old {
+            Some(old) => (old.gate, old.maintain_five_hour),
+            None => signed_out
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| (a.gate, a.maintain_five_hour))
+                .unwrap_or_default(),
+        };
+        data.signed_out.retain(|a| a.id != id);
         data.accounts.push(StoredAccount {
             id: id.clone(),
             label,
@@ -489,9 +521,8 @@ impl CodeAccounts {
             refresh_token,
             expires_at: expiry(&response),
             refresh_blocked: false,
-            // Authorizing again keeps the gates and 5-hour choice for this account.
-            gate: old.as_ref().map(|a| a.gate).unwrap_or_default(),
-            maintain_five_hour: old.as_ref().is_some_and(|a| a.maintain_five_hour),
+            gate,
+            maintain_five_hour,
             usage: None,
             usage_checked_at: 0,
             five_hour_error: None,
@@ -501,8 +532,10 @@ impl CodeAccounts {
             if let Some(old) = old {
                 data.accounts.push(old);
             }
+            data.signed_out = signed_out;
             return Err(error);
         }
+        self.cadence_notify.notify_one();
         Ok(())
     }
     pub async fn cancel_login(&self) {
@@ -878,8 +911,9 @@ fn hash_or_none(id: Option<&str>) -> String {
 }
 pub(super) const USAGE_ROUTE_ID: &str = "claude-code";
 pub(super) const USAGE_PROVIDER: &str = "anthropic";
-/// Same shape as the Codex rows: `input_tokens` includes cached input and
-/// `cached_input_tokens` is the cache-read part of it.
+/// Same shape as the Codex rows: `input_tokens` includes cached input,
+/// `cached_input_tokens` is the cache-read part of it and `cache_write_tokens`
+/// the part written to the cache.
 fn usage_row(record: &CodeUsageRecord) -> crate::usage::UsageRecord {
     let usage = record.usage;
     let counted = record.operation == "messages";
@@ -896,6 +930,11 @@ fn usage_row(record: &CodeUsageRecord) -> crate::usage::UsageRecord {
         output_tokens: if counted { usage.output_tokens } else { 0 },
         cached_input_tokens: if counted {
             usage.cache_read_input_tokens
+        } else {
+            0
+        },
+        cache_write_tokens: if counted {
+            usage.cache_creation_input_tokens
         } else {
             0
         },
@@ -1115,6 +1154,26 @@ mod tests {
             .unwrap()
             .contains("fake-access"));
     }
+    #[tokio::test]
+    async fn removing_and_authorizing_an_account_again_keeps_its_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(AuthorizationTokens(Mutex::new(None)));
+        let manager = CodeAccounts::with_tokens(temp.path().into(), transport.clone());
+        seed(&manager, false);
+        manager.set_gate("B", FIVE_HOUR_20).await.unwrap();
+        manager.set_maintain_five_hour("B", true).await.unwrap();
+        manager.select(None).await.unwrap();
+        manager.remove("B").await.unwrap();
+        assert!(manager.cadence_members().await.unwrap().is_empty());
+
+        let manager = CodeAccounts::with_tokens(temp.path().into(), transport);
+        let login = json!({"grant_type": "authorization_code"});
+        manager.exchange_and_store(login).await.unwrap();
+        let view = manager.view().await.unwrap();
+        assert_eq!(view.accounts[0].id, "B");
+        assert_eq!(view.accounts[0].gate, FIVE_HOUR_20);
+        assert!(view.accounts[0].maintain_five_hour);
+    }
     struct Tokens {
         calls: AtomicUsize,
         fail: bool,
@@ -1158,6 +1217,7 @@ mod tests {
                     five_hour_error: None,
                 }],
                 fable_for_opus: false,
+                signed_out: Vec::new(),
                 switched_from: None,
                 all_gated_logged: false,
             })
@@ -1310,6 +1370,7 @@ mod tests {
             selected: Some(accounts[0].id.clone()),
             accounts,
             fable_for_opus: false,
+            signed_out: Vec::new(),
             switched_from: None,
             all_gated_logged: false,
         };
@@ -1639,6 +1700,9 @@ mod tests {
         let counted = rows.iter().find(|e| e.input_tokens == 0).unwrap();
         assert_eq!(counted.output_tokens, 0);
         assert_eq!(counted.execution_account_hash, None);
+        let day = &store.activity(&[]).unwrap().days[0];
+        assert_eq!((day.tokens, day.output_tokens), (986, 44));
+        assert_eq!(day.cache_tokens, Some(930));
     }
     #[test]
     fn usage_endpoint_fable_row_and_credit_switch_are_read() {

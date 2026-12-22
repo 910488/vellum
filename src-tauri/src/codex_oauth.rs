@@ -180,6 +180,11 @@ struct AccountStore {
     selection_verified: bool,
     #[serde(default)]
     quota_pool: QuotaPoolSettings,
+    /// Settings of signed-out accounts, restored when the same account signs
+    /// in again. Without this, signing out and back in after an expired login
+    /// silently turned the 5-hour reset and the weekly gate off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    signed_out_members: Vec<QuotaPoolMember>,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +238,7 @@ pub struct CodexOAuthManager {
     selected_at: RwLock<Option<i64>>,
     selection_verified: RwLock<bool>,
     quota_pool: RwLock<QuotaPoolSettings>,
+    signed_out_members: RwLock<Vec<QuotaPoolMember>>,
     active_pool_account_id: RwLock<Option<String>>,
     smart_router: parking_lot::Mutex<crate::quota_pool_router::SmartRouter>,
     exhausted_pool_accounts: parking_lot::Mutex<HashMap<String, u64>>,
@@ -312,6 +318,7 @@ impl CodexOAuthManager {
                 selected_at: Some(chrono::Utc::now().timestamp_millis()),
                 selection_verified: true,
                 quota_pool: QuotaPoolSettings::default(),
+                signed_out_members: Vec::new(),
             },
         );
         manager
@@ -342,6 +349,7 @@ impl CodexOAuthManager {
             selected_at: RwLock::new(store.selected_at),
             selection_verified: RwLock::new(store.selection_verified),
             quota_pool: RwLock::new(store.quota_pool),
+            signed_out_members: RwLock::new(store.signed_out_members),
             active_pool_account_id: RwLock::new(None),
             smart_router: parking_lot::Mutex::new(crate::quota_pool_router::SmartRouter::default()),
             exhausted_pool_accounts: parking_lot::Mutex::new(HashMap::new()),
@@ -506,6 +514,7 @@ impl CodexOAuthManager {
                 *self.selection_verified.write().await = true;
             }
         }
+        self.restore_member_settings(&account_id).await;
 
         let authenticated_at = chrono::Utc::now().timestamp();
         self.accounts.write().await.insert(
@@ -534,6 +543,7 @@ impl CodexOAuthManager {
         );
         self.pending.write().await.remove(device_code);
         self.persist().await?;
+        self.cadence_notify.notify_one();
         let default = self.resolve_default().await;
         Ok(Some(CodexOAuthAccount {
             account_id: account_id.clone(),
@@ -666,17 +676,36 @@ impl CodexOAuthManager {
         Ok(())
     }
 
+    async fn retire_member_settings(&self, account_id: &str) {
+        let mut pool = self.quota_pool.write().await;
+        let Some(index) = pool.members.iter().position(|m| m.account_id == account_id) else {
+            return;
+        };
+        let member = pool.members.remove(index);
+        let mut signed_out = self.signed_out_members.write().await;
+        signed_out.retain(|m| m.account_id != account_id);
+        signed_out.push(member);
+    }
+
+    async fn restore_member_settings(&self, account_id: &str) {
+        let mut pool = self.quota_pool.write().await;
+        let mut signed_out = self.signed_out_members.write().await;
+        let Some(index) = signed_out.iter().position(|m| m.account_id == account_id) else {
+            return;
+        };
+        let member = signed_out.remove(index);
+        if !pool.members.iter().any(|m| m.account_id == account_id) {
+            pool.members.push(member);
+        }
+    }
+
     pub async fn remove_account(&self, account_id: &str) -> Result<(), OAuthError> {
         if self.accounts.write().await.remove(account_id).is_none() {
             return Err(OAuthError::AccountNotFound(account_id.into()));
         }
         self.access_tokens.write().await.remove(account_id);
         self.refresh_locks.write().await.remove(account_id);
-        self.quota_pool
-            .write()
-            .await
-            .members
-            .retain(|member| member.account_id != account_id);
+        self.retire_member_settings(account_id).await;
         if self.active_pool_account_id.read().await.as_deref() == Some(account_id) {
             *self.active_pool_account_id.write().await = None;
         }
@@ -695,6 +724,7 @@ impl CodexOAuthManager {
         for account_id in ids {
             crate::credentials::remove(&self.root, &credential_key(&account_id))
                 .map_err(|error| OAuthError::Storage(error.to_string()))?;
+            self.retire_member_settings(&account_id).await;
         }
         self.accounts.write().await.clear();
         self.access_tokens.write().await.clear();
@@ -1983,6 +2013,7 @@ impl CodexOAuthManager {
             selected_at: *self.selected_at.read().await,
             selection_verified: *self.selection_verified.read().await,
             quota_pool: self.quota_pool.read().await.clone(),
+            signed_out_members: self.signed_out_members.read().await.clone(),
         };
         write_store(&self.root, &store)
     }
@@ -2729,6 +2760,73 @@ mod tests {
         assert_eq!(settings.members.len(), 1);
         assert!(settings.members[0].in_pool);
         assert_eq!(settings.members[0].weekly_floor, 42);
+    }
+
+    #[tokio::test]
+    async fn signing_out_and_back_in_keeps_the_accounts_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        for id in ["seat-a", "seat-b"] {
+            manager.accounts.write().await.insert(
+                id.into(),
+                AccountMetadata {
+                    account_id: id.into(),
+                    chatgpt_account_id: None,
+                    workspace_name: None,
+                    plan_type: None,
+                    email: None,
+                    authenticated_at: 1,
+                },
+            );
+        }
+        let kept = QuotaPoolMember {
+            account_id: "seat-a".into(),
+            in_pool: true,
+            paused: false,
+            weekly_floor: 35,
+            maintain_five_hour_window: true,
+        };
+        manager
+            .set_quota_pool(QuotaPoolSettings {
+                enabled: true,
+                strategy: QuotaPoolStrategy::Rank,
+                members: vec![kept.clone()],
+            })
+            .await
+            .unwrap();
+
+        manager.remove_account("seat-a").await.unwrap();
+        // Signed out: nothing routes to it or keeps its window running.
+        assert!(manager
+            .quota_pool_status()
+            .await
+            .settings
+            .members
+            .is_empty());
+
+        // The settings survive a restart and unrelated pool changes.
+        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        manager
+            .set_quota_pool(QuotaPoolSettings::default())
+            .await
+            .unwrap();
+        manager.restore_member_settings("seat-b").await;
+        assert!(manager
+            .quota_pool_status()
+            .await
+            .settings
+            .members
+            .is_empty());
+        manager.restore_member_settings("seat-a").await;
+        assert_eq!(
+            manager.quota_pool_status().await.settings.members,
+            vec![kept]
+        );
+        manager.persist().await.unwrap();
+        assert!(load_store(temp.path())
+            .unwrap()
+            .signed_out_members
+            .is_empty());
     }
 
     #[tokio::test]

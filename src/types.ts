@@ -697,7 +697,14 @@ export interface BootTelemetry {
 
 export interface UsageActivityDay {
   date: string;
+  /** 當天全部：輸入（含快取）加輸出。 */
   tokens: number;
+  /** 以下兩項只涵蓋 Vellum 自己記錄的請求。 */
+  outputTokens: number;
+  /** 輸入裡讀寫快取的部分；當天有請求沒記到這一項時是 null，不是 0。 */
+  cacheTokens: number | null;
+  /** tokens 裡來自 Codex 個人檔案的部分，上游只給一個總數。 */
+  profileTokens: number;
   requests: number;
 }
 
@@ -729,6 +736,10 @@ export interface UsageDay {
   outputTokens: number;
   requests: number;
   failedRequests: number;
+  /** inputTokens 裡讀寫快取的部分；null 是沒有記到。 */
+  cacheTokens?: number | null;
+  /** inputTokens 裡只有總數、分不出輸入輸出的部分。 */
+  profileTokens?: number;
 }
 
 /**

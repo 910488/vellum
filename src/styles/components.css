@@ -320,6 +320,15 @@ html[data-performance="low"] .card {
   letter-spacing: 0.07em;
   color: var(--ink-faint);
 }
+/* 卡片標題跟別的東西同一列時，標題自己的下距會把它往上推，跟旁邊的
+   字或開關對不齊。下距交給整列；旁邊是一句小字時，兩者坐同一條基線。 */
+.rowline > .card__cap:not(:only-child) {
+  margin-bottom: 0;
+}
+.rowline:has(> .card__cap + .rows__hint) {
+  align-items: baseline;
+  margin-bottom: 13px;
+}
 .card__sub {
   margin: 11px 0 0;
   font-size: 12px;
@@ -1712,24 +1721,27 @@ html[data-performance="low"] .card {
    畫一條 bar —— 閘門要回答的是「離現在的餘量還差多遠」，那個對照只有畫在
    同一條上才成立。
 
-   範圍輸入疊在上面、整條透明：抓得到（28px 的手把），但看不見（量條還是
-   7px），所以開池的列高跟關池時一模一樣。 */
-.acct__gate { position: relative; min-width: 0; cursor: ew-resize; }
+   看得見的是刻度，抓得到的是疊在它上面、整顆透明的把手（14×28px）。只有
+   把手收指標：按到量條的其他地方不會讓閘門跳過去。輸入框左右各多出半顆
+   把手的寬度，把手中心才會剛好落在刻度上 —— 改其中一個就要一起改。 */
+.acct__gate { display: block; position: relative; min-width: 0; }
 .acct__gate .meter { overflow: visible; }
-.acct__gate .meter__mark { top: -5px; bottom: -5px; width: 3px; margin-left: -1.5px; border-radius: 2px; opacity: 0.62; transition: opacity 0.18s ease; }
-.acct__gate:hover .meter__mark { opacity: 1; }
+.acct__gate .meter__mark { top: 50%; bottom: auto; width: 5px; height: 17px; margin-left: -2.5px; transform: translateY(-50%); border-radius: 3px; background: var(--ink); box-shadow: 0 0 0 1.5px var(--surface-solid); opacity: 0.72; transition: opacity 0.18s ease; }
+.acct__gate:hover .meter__mark, .acct__gate:focus-within .meter__mark { opacity: 1; }
+.acct__gate--locked .meter__mark { opacity: 0.3; }
 /* 閘門已經高過這週的餘量：這個帳號自動輪替取不到東西了。換成 --crit ——
    這套色票裡只有這個顏色代表「擋住了」。 */
-.acct__gate--over .meter__mark { background: var(--crit); opacity: 1; }
+.acct__gate--over:not(.acct__gate--locked) .meter__mark { background: var(--crit); opacity: 1; }
 /* 閘門以下那段是留給你自己的。平塗一層墨，不打斜紋：7px 高的條子上斜紋
    只是雜訊。 */
 .acct__gate-keep { position: absolute; inset-block: 0; left: 0; border-radius: var(--r-pill); background: color-mix(in srgb, var(--ink) 20%, transparent); pointer-events: none; }
-.acct__gate-input { position: absolute; inset-inline: 0; top: 50%; transform: translateY(-50%); width: 100%; height: 28px; margin: 0; padding: 0; background: transparent; appearance: none; cursor: ew-resize; }
-.acct__gate-input:disabled { cursor: default; }
+.acct__gate-input { position: absolute; inset-inline: -7px; top: 50%; transform: translateY(-50%); width: calc(100% + 14px); height: 28px; margin: 0; padding: 0; background: transparent; appearance: none; pointer-events: none; }
 .acct__gate-input::-webkit-slider-runnable-track { height: 28px; background: transparent; }
-.acct__gate-input::-webkit-slider-thumb { appearance: none; width: 14px; height: 28px; border: 0; background: transparent; }
+.acct__gate-input::-webkit-slider-thumb { appearance: none; width: 14px; height: 28px; border: 0; background: transparent; pointer-events: auto; cursor: ew-resize; }
 .acct__gate-input::-moz-range-track { height: 28px; background: transparent; }
-.acct__gate-input::-moz-range-thumb { width: 14px; height: 28px; border: 0; background: transparent; }
+.acct__gate-input::-moz-range-thumb { width: 14px; height: 28px; border: 0; background: transparent; pointer-events: auto; cursor: ew-resize; }
+.acct__gate-input:disabled::-webkit-slider-thumb { cursor: default; }
+.acct__gate-input:disabled::-moz-range-thumb { cursor: default; }
 .acct__gate-input:focus-visible { outline: none; }
 .acct__gate-focus { position: absolute; inset: -5px -2px; border-radius: var(--r-pill); pointer-events: none; }
 .acct__gate-input:focus-visible ~ .acct__gate-focus { box-shadow: 0 0 0 2px var(--lavender-deep); }
@@ -1880,6 +1892,9 @@ html[data-performance="low"] .card {
   gap: 4px 9px;
   align-items: center;
 }
+/* 沒有額度可畫時只有一句話：橫跨整格，不擠在百分比那 3.2em 裡。 */
+.watch__quota > .rows__hint,
+.watch__quota > .watch__err { grid-column: 1 / -1; }
 .watch__pct {
   grid-area: pct;
   font-family: var(--font-mono);
@@ -2417,6 +2432,30 @@ html[data-performance="low"] .card {
   font-size: 13px;
 }
 
+/* 圖下面那一行：這一段的總數由什麼組成。欄位固定順序，指到別天時只換數字。 */
+.heat__read {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 22px;
+  margin: 12px 0 0;
+  font-size: 12.5px;
+}
+.heat__read > div {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  white-space: nowrap;
+}
+.heat__read dt {
+  color: var(--ink-faint);
+}
+.heat__read dd {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
 @media (max-width: 760px) {
   .heat {
     --heat-gap: 2px;
@@ -2452,6 +2491,7 @@ html[data-performance="low"] .card {
 }
 .stats__label {
   margin-top: 2px;
+  text-wrap: balance;
   font-size: 11.5px;
   color: var(--ink-faint);
 }
@@ -2459,6 +2499,16 @@ html[data-performance="low"] .card {
 .usage-card {
   padding-top: 20px;
   padding-bottom: 20px;
+}
+/* 五格擠在窄視窗時，「1 小時 22 分」會把最後一個字掉到下一行。 */
+@media (max-width: 1080px) {
+  .stats__cell {
+    padding-inline: 8px;
+  }
+  .stats__num {
+    font-size: 18px;
+    white-space: nowrap;
+  }
 }
 @media (max-width: 900px) {
   .stats {
@@ -3011,6 +3061,11 @@ html[data-performance="low"] .card {
 .official-account-list .rows__val, .official-account-list .acct, .official-account-list .acct__actions { display: contents; }
 .official-account-list .rows__key { min-width: 0; overflow-wrap: anywhere; text-align: left; }
 .official-account-list .acct__quota { min-width: 0; align-self: start; text-align: left; }
+/* 名稱、狀態、百分比同一條基線。按鈕 30px 高、百分比已經跟它置中，
+   所以是字比較小的那兩格往下讓。 */
+.official-account-list .rows__item .rows__key { padding-top: 4px; }
+.official-account-list .acct > .state { margin-top: 6px; }
+.official-account-list .acct__quota:not(:has(.acct__quota-window)) { padding-top: 5px; }
 .official-account-list .acct__resets { display: flex; flex-direction: column; align-items: flex-end; justify-content: flex-start; gap: 8px; width: auto; flex: initial; }
 .acct__resets > .btn, .acct__resets > .pill { white-space: nowrap; }
 /* 5 小時窗開關和重置次數是同一欄的兩格：一顆是按鈕、一顆是藥丸，原本各自
@@ -3028,6 +3083,10 @@ html[data-performance="low"] .card {
   font-size: 12px;
   line-height: 1.2;
 }
+/* 一列只有這一格放管理用的按鈕，格數才跟欄數對得上。 */
+.acct__manage { display: inline-flex; gap: 8px; }
+.official-account-list .acct__manage { flex-direction: column; align-items: stretch; }
+.official-account-list .acct__manage > .btn { justify-content: center; min-height: 30px; }
 .official-account-list .resets { grid-column: 1 / -1; }
 .quota-pool__head > label { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
 .quota-pool__head > label > .input { width: auto; }
@@ -3043,7 +3102,8 @@ html[data-performance="low"] .card {
 .toggle:not([aria-checked="true"])::after { background: var(--ink-soft); }
 /* 設定頁的標題就是這一行索引。不給它底板：實心白條在玻璃底上像一張
    貼上去的紙條。黏住時往上吃掉捲動容器的上緣留白，貼齊真正的頂邊；
-   底下只用一層霧把捲上來的內容淡掉，沒有邊線。 */
+   底下只用一層霧把捲上來的內容淡掉，沒有邊線。還沒捲動時底下沒有東西
+   要遮，那層霧只會變成頁首的一條色帶，所以等捲動了才鋪。 */
 .settings-index {
   position: sticky;
   top: calc(-1 * var(--canvas-pad-top));
@@ -3054,13 +3114,15 @@ html[data-performance="low"] .card {
   gap: 2px 26px;
   margin: calc(-1 * var(--canvas-pad-top)) calc(-1 * var(--pad-x)) 0;
   padding: var(--canvas-pad-top) var(--pad-x) 18px;
+}
+.settings-index[data-stuck] {
   background: color-mix(in srgb, var(--ground) 92%, transparent);
   backdrop-filter: blur(14px) saturate(1.05);
   -webkit-backdrop-filter: blur(14px) saturate(1.05);
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent);
   mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent);
 }
-html[data-performance="low"] .settings-index {
+html[data-performance="low"] .settings-index[data-stuck] {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   background: var(--ground);
@@ -3092,6 +3154,14 @@ html[data-performance="low"] .settings-index {
 .req__technical summary { cursor: pointer; color: var(--ink-soft); }
 .req__technical p, .req__technical pre { overflow-wrap: anywhere; white-space: pre-wrap; }
 .log-boot-details { font-size: 12px; color: var(--ink-soft); margin-bottom: 12px; }
+/* 窄視窗：信箱自己佔一整行，狀態、額度、按鈕排第二行。擠在同一行時
+   信箱會從字中間斷開，額度的重設時間也折成三行。 */
+@media (max-width: 1120px) {
+  .official-account-list { grid-template-columns: max-content minmax(0, 1fr) max-content max-content; }
+  .official-account-list > .rows__item { row-gap: 8px; }
+  .official-account-list .rows__key { grid-column: 1 / -1; }
+  .official-account-list .rows__item .rows__key { padding-top: 0; }
+}
 @media (max-width: 640px) {
   .req-table { display: block; }
   .req-table > .req { grid-template-columns: minmax(0, 1fr) max-content; }
@@ -3101,6 +3171,7 @@ html[data-performance="low"] .settings-index {
   .req-table .req__cache, .req-table .req__dur, .req-table .req__status { grid-column: 2; }
   .official-account-list { grid-template-columns: minmax(0, 1fr) max-content; }
   .official-account-list .acct__quota, .official-account-list .acct__resets { grid-column: 1 / -1; }
+  .official-account-list .acct__manage { grid-column: 1 / -1; flex-direction: row; justify-content: flex-end; }
   .official-account-list .acct__resets { flex-direction: row; }
   .official-account-list .acct__resets > .btn, .official-account-list .acct__resets > .pill { flex: 1 1 0; }
   .official-account-list .acct-menu { grid-column: 2; }
@@ -3180,7 +3251,9 @@ html[data-performance="low"] .settings-index {
    不拆成兩張並排的卡 —— 那會讀成兩個功能，其實是同一個問題問兩次。
 
    每一列整列都是按鈕。以前要換帳號得先找到那一列、再找列尾的小字連結；
-   這裡唯一會做的事就是換，所以整列就是那個動作。 */
+   這裡主要做的事就是換，所以整列就是那個動作。例外是量條上的閘門把手：
+   滑桿不能放在按鈕裡，所以按鈕只包名稱，用 ::after 鋪滿整列，把手再疊在
+   它上面。 */
 .switcher {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -3211,22 +3284,31 @@ html[data-performance="low"] .settings-index {
   font-size: 13px;
 }
 .switcher__list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.switcher__item {
+  position: relative;
+  display: grid;
+  gap: 8px;
+  padding: 11px 10px 12px;
+  border-radius: var(--r-sm);
+  transition: background 140ms ease;
+}
+.switcher__item:has(> .switcher__row:hover:not(:disabled)) { background: var(--surface-sunk); }
+.switcher__item:has(> .switcher__row:focus-visible) { box-shadow: 0 0 0 2px var(--lavender-deep); }
 .switcher__row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  gap: 8px 14px;
+  gap: 14px;
   width: 100%;
-  padding: 11px 10px 12px;
+  padding: 0;
   border: 0;
-  border-radius: var(--r-sm);
   background: transparent;
   color: var(--ink);
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background 140ms ease;
 }
-.switcher__row:hover:not(:disabled) { background: var(--surface-sunk); }
+.switcher__row::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.switcher__row:focus-visible { outline: none; }
 .switcher__row[aria-checked="true"] { cursor: default; }
 .switcher__row:disabled { cursor: default; }
 .switcher__who { display: grid; min-width: 0; }
@@ -3253,8 +3335,10 @@ html[data-performance="low"] .settings-index {
 .switcher__row:hover:not(:disabled) .switcher__use,
 .switcher__row:focus-visible .switcher__use { color: var(--ink); }
 .switcher__readings {
+  position: relative;
+  z-index: 1;
   display: grid;
-  grid-column: 1 / -1;
+  pointer-events: none;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px 22px;
 }
@@ -3264,19 +3348,28 @@ html[data-performance="low"] .settings-index {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
+  align-content: start;
   gap: 0 8px;
   font-size: 12.5px;
 }
 .switcher__reading[data-weekly] { grid-column: 2; }
 .switcher__window { color: var(--ink-soft); }
 .switcher__reading strong { font-variant-numeric: tabular-nums; }
-.switcher__reading .meter { grid-column: 1 / -1; height: 5px; margin-top: 4px; }
+.switcher__reading .meter { height: 5px; margin-top: 0; }
+.switcher__reading > .meter,
+.switcher__reading > .acct__gate { grid-column: 1 / -1; margin-top: 4px; }
+/* 重設時間與閘門各佔一端；放不下時整段換行，不從字中間斷。 */
 .switcher__reading small {
   grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 10px;
   margin-top: 4px;
   color: var(--ink-faint);
   font-size: 11.5px;
 }
+.switcher__reading small > span { white-space: nowrap; }
 .switcher__note { grid-column: 1 / -1; color: var(--ink-faint); font-size: 12.5px; }
 .switcher__foot { margin: 8px 10px 0; color: var(--ink-faint); font-size: 12.5px; line-height: 1.6; }
 .switcher__side > .notice { margin: 10px 10px 0; }

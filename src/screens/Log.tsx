@@ -22,6 +22,8 @@ import { noticeText } from "@/lib/notice";
 import {
   HEAT_MODES,
   buildActivityHeatmap,
+  splitUsage,
+  type UsageSplit,
   toColumns,
   type HeatColumn,
   type HeatMode,
@@ -82,6 +84,21 @@ type ShareSlice = {
 };
 
 /** 由大到小，尾巴收成「其他」。回傳的順序就是長條與讀數列共用的順序。 */
+/** 一段日子的組成，順序固定。快取沒記全的時候不猜，只說輸入含快取。 */
+function readingParts(split: UsageSplit): [string, number][] {
+  const parts: [string, number][] = [];
+  if (split.input + split.output > 0) {
+    parts.push(["output", split.output]);
+    if (split.cache === null) {
+      parts.push(["input", split.input]);
+    } else {
+      parts.push(["fresh", Math.max(0, split.input - split.cache)], ["cache", split.cache]);
+    }
+  }
+  if (split.profile > 0) parts.push(["profile", split.profile]);
+  return parts;
+}
+
 function shareSlices(providers: UsageProviderTotal[], othersLabel: string): ShareSlice[] {
   const ranked = [...providers]
     .filter((provider) => provider.tokens > 0)
@@ -345,6 +362,21 @@ export function Log({
     [activity],
   );
   const columns = useMemo(() => toColumns(heat, mode), [heat, mode]);
+  /* 圖上指到哪，下面那行就拆哪一段；沒指的時候是最近的一段，每日模式也就是今天。 */
+  const reading = useMemo(() => {
+    const at = hover ? columns.findIndex((column) => column.key === hover.col.key) : -1;
+    const end = at >= 0 ? at : columns.length - 1;
+    const dated = columns
+      .slice(mode === "cumulative" ? 0 : Math.max(0, end), end + 1)
+      .flatMap((column) => column.cells.flatMap((cell) => (cell.day ? [cell.day] : [])));
+    const today = heat.days.at(-1)?.date;
+    const days =
+      mode === "daily" ? dated.filter((day) => day.date === (hover?.date ?? today)) : dated;
+    const from = days[0]?.date;
+    const to = days.at(-1)?.date;
+    if (!from || !to) return null;
+    return { from, to, isToday: from === today, split: splitUsage(days) };
+  }, [columns, heat, hover, mode]);
   const shares = useMemo(
     () => shareSlices(activity?.providers ?? [], t("log.providers.others")),
     [activity, t],
@@ -458,6 +490,28 @@ export function Log({
             onHover={(col, date) => setHover(col ? { col, date } : null)}
           />
         </div>
+
+        {/* 總數有九成以上是快取，只給一個總數看不出那天做了多少事。 */}
+        {activity && reading ? (
+          <dl className="heat__read">
+            <div>
+              <dt>
+                {reading.isToday
+                  ? t("heatmap.read.today")
+                  : reading.from === reading.to
+                    ? reading.from
+                    : `${reading.from} – ${reading.to}`}
+              </dt>
+              <dd>{tokens(reading.split.total)}</dd>
+            </div>
+            {readingParts(reading.split).map(([part, value]) => (
+              <div key={part}>
+                <dt>{t(`heatmap.read.${part}`)}</dt>
+                <dd>{tokens(value)}</dd>
+              </div>
+            ))}
+          </dl>
+        ) : null}
       </Card>
 
       {shares.length ? (

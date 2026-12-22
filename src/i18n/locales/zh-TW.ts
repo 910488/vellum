@@ -121,6 +121,14 @@ const zhTW: ResourceTree = {
     },
     "monthLabel": "{{month}}月",
     "aria": "使用量熱區圖",
+    "read": {
+      "today": "今天",
+      "output": "輸出",
+      "fresh": "新輸入",
+      "cache": "快取",
+      "input": "輸入（含快取）",
+      "profile": "OpenAI 帳號（無細分）"
+    }
   },
   "runtime": {"notice": {"codexConfigStillPointedAtVellum": "Codex 的設定仍指向 Vellum。啟動 Proxy 後重新啟動 Codex App 即可接續使用。", "codexRunning": "Codex 正在執行；請重新啟動以載入 Proxy 與模型選單", "proxyStoppedCodexRestartRequired": "Proxy 已停止並還原設定；請重新啟動 Codex 以離開舊的 Proxy／Bridge 連線", "codexRestartDetected": "已偵測到 Codex 重新啟動；Proxy 與模型選單已載入", "routesAndCatalogUpdated": "Provider 設定與模型選單已變更；重新啟動 Vellum Proxy 與 Codex 後生效", "catalogRestored": "已還原模型選單；Codex 需要重新啟動", "catalogUpdated": "模型選單已更新", "enhancedBridgeLost": "Codex 與 Vellum 的連線中斷，目前無法送出訊息。重新啟動 Codex 就會恢復。", "enhancedDesktopRuntimeChanged": "Codex 的連線設定已變更；請重新啟動 Codex 以套用", "enhancedLaunchCoreRepaired": "Codex Desktop 已更新核心，Vellum 已自動重新啟動 Proxy 並備妥新的啟動設定；請重新啟動 Codex（先前啟動：{{launchId}}）", "enhancedLaunchCoreRepairFailed": "Codex Desktop 更新後，Vellum 無法自動重新啟動 Proxy：{{reason}}。請手動重新啟動 Proxy，再重新啟動 Codex。", "officialAccountSwitchNativePlane": "Vellum 的帳號切換不會改變 Codex Desktop 本身登入的帳號", "enhancedDesktopBridgeReady": "Codex 已重新啟動，並已連上 Vellum（啟動 {{launchId}}）", "enhancedDesktopBridgeFailed": "Codex 已重新啟動，但沒有連上 Vellum：{{reason}}", "enhancedDesktopRuntimeNotArmed": "Proxy 已啟動，但沒有準備好 Codex 與 Vellum 的連線。原因：{{detail}}", "enhancedDesktopBridgeNotObserved": "Codex 已重新開啟，但還沒有連上 Vellum（啟動 {{launchId}}）", "routeHotSwapped": "路由已即時切換", "slotSwitched": "{{slot}} 已切換至 {{model}}", "restartSucceeded": "Codex 已安全重新啟動；新的執行階段設定已載入", "restartNotDetected": "已送出啟動 Codex 的要求，但 5 秒內沒有偵測到 App；請手動開啟", "restartProcessCloseTimedOut": "Codex 未在 {{seconds}} 秒內完全關閉；已取消重新啟動。選擇「仍要重新啟動」會強制結束 Codex，可能遺失尚未寫入磁碟的內容。", "restartProcessStillRunning": "Codex 尚未完全結束（結束代碼 {{exitCode}}）；已取消重新啟動。選擇「仍要重新啟動」會強制結束 Codex，可能遺失尚未寫入磁碟的內容。", "restartBlockedByActiveRequests_one": "仍有 {{count}} 個請求執行中", "restartBlockedByActiveRequests_other": "仍有 {{count}} 個請求執行中", "restartBlockedByCodexTurn_one": "Codex Desktop 有 {{count}} 個對話正在進行；現在重新啟動會遺失它還沒寫入磁碟的內容", "restartBlockedByCodexTurn_other": "Codex Desktop 有 {{count}} 個對話正在進行；現在重新啟動會遺失它們還沒寫入磁碟的內容", "restartBlockedByLifecycle": "Proxy 正在啟動、停止或變更設定，請稍後再試", "restartTimedOut": "重新啟動在 3 分鐘內沒有完成，已放棄；已恢復接受新請求", "restartExecutableMissing": "找不到可驗證的 Codex App 執行檔", "restartExecutableInvalid": "Codex App 執行檔不存在或不是絕對路徑", "restartUnavailableInPreview": "瀏覽器預覽不會重新啟動 Codex", "usageOAuthNotConfigured": "Vellum 尚未設定 OpenAI OAuth；OpenAI 的用量暫以 Proxy 紀錄推估", "usageProfileUnavailable_one": "{{count}} 個 OpenAI OAuth 帳號的 Codex Token 統計暫時無法讀取", "usageProfileUnavailable_other": "{{count}} 個 OpenAI OAuth 帳號的 Codex Token 統計暫時無法讀取", "webSearchDisabledMissingBraveKey": "由於尚未設定 Brave Search API 金鑰，第三方網頁搜尋已被停用。請在設定中新增金鑰以重新啟用。"},},
   "settings": {
@@ -199,18 +207,6 @@ const zhTW: ResourceTree = {
       "refresh": "重新查詢",
       "empty": "沒有要顯示的 Provider。到「設定」勾選，或到「模型」新增一家。"
     },
-    "health": {
-      "title": "連線品質",
-      "connectionReuse": "連線復用",
-      "reusing_one": "復用中 · {{count}} 條連線",
-      "reusing_other": "復用中 · {{count}} 條連線",
-      "notReusing": "未復用",
-      "firstByte": "首字延遲",
-      "reasoning": "推理內容",
-      "history": "歷史保存",
-      "historyValue_one": "{{days}} 天 · 已加密",
-      "historyValue_other": "{{days}} 天 · 已加密"
-    },
     "headroom": {
       "exceeded": "已超過門檻，下個對話回合將觸發壓縮",
       "noEstimate": "尚無對話回合可供估算",
@@ -235,7 +231,7 @@ const zhTW: ResourceTree = {
         "consumeReset": { "title": "使用一個 Reset", "confirmLabel": "使用 Reset", "factAccount": "帳號", "factEffect": "影響", "effectValue": "這會消耗一筆 Reset 額度，且無法復原。" }
       },
       "chatgpt": { "title": "ChatGPT 帳號", "description": "設定官方模型使用的帳號。已送出的請求使用原帳號；切換成功後建立的新請求使用新帳號。Token 通常會自動更新，不需要重新登入。" },
-      "pool": { "strategyLabel": "分配策略", "strategyRank": "依順位", "strategyBalanced": "智慧平衡", "balancedHint": "以數小時為尺度修正累積用量差距，兼顧週與 5 小時上限；快取熱的對話優先留在原帳號，只有平衡收益大於重送成本，或快取轉冷且值得移動時才換帳號。", "lastSelected": "最近選取：{{account}}。不同對話可能同時使用不同帳號。", "selectedLast": "最近選取", "title": "額度池", "onHint": "池裡的帳號自動接手；每個帳號可以保留一段每週額度。", "offHint": "關閉時維持手動切換，新請求使用你選定的帳號。", "rules": "判定規則", "rulesTitle": "額度池判定規則", "rankHint": "左邊的號碼就是順序，用 ▲▼ 調整。", "availableThisWeek": "這週還可自動取用", "availablePercent": "池內這週還可自動取用 {{value}}%", "stalled": "目前沒有通過自動額度判斷的帳號；送出時仍會嘗試有效帳號。", "empty": "池是空的。從下面的帳號按「加入池」才會開始自動輪替。", "next": "下一個", "standby": "待命", "outside": "未加入池", "pause": "暫停", "resume": "恢復", "add": "加入池", "remove": "移出池", "moveUp": "往前一個順位", "moveDown": "往後一個順位", "burnable": "可燒 {{value}}%", "atGate": "已到閘門", "gateRead": "閘門 {{floor}}%", "gateLabel": "{{account}} 的每週窗閘門", "gateValue": "閘門 {{floor}}%，這週剩 {{left}}%", "saveFailed": "無法儲存額度池：{{detail}}", "reason": { "paused": "已暫停", "weeklyGate": "每週窗到閘門", "fiveHour": "5 小時窗用完", "missingQuota": "額度資料不全" }, "rule": { "smart": {"title": "智慧平衡與快取", "body": "以數小時為尺度修正各帳號累積用量的差距，並持續考慮 5 小時窗的消耗上限。依週額度與重置時間計算公平消耗速率，以實測有效 token 速率分配新對話，並立即預留負載。每次請求都比較平衡收益與快取重送成本；快取熱時優先留在原帳號，轉冷或壓縮後可重新分配，兩次移動至少間隔 30 分鐘。達到週閘門或 5 小時保留量時立即改用其他可用帳號。快取由上游控制；同分時依順位，無法辨識對話時也依順位。"}, "gate": { "title": "閘門是保留下限", "body": "燒到每週剩餘量等於閘門就停手；以下留給你自己，100% 就完全不給自動輪替使用。" }, "fiveHour": { "title": "5 小時窗唯讀", "body": "它是上游節流；歸零時暫時輪不到，重置後自動回來。" }, "order": { "title": "順序由你決定", "body": "號碼就是輪替順序，用 ▲▼ 調整；暫時用不了的帳號會被跳過，其餘帳號的先後不變。" }, "pause": { "title": "暫停與移出", "body": "暫停保留設定但暫不使用；移出後自動輪替不會碰它。" }, "reset": { "title": "不自動花 Reset", "body": "額度池不會自動消耗 Reset；手動重設後閘門維持原值。" }, "empty": { "title": "自動輪替無可用帳號", "body": "池內帳號都受限時，會嘗試手動選取的帳號，並顯示上游回傳的額度錯誤。" } } },
+      "pool": { "strategyLabel": "分配策略", "strategyRank": "依順位", "strategyBalanced": "智慧平衡", "balancedHint": "以數小時為尺度修正累積用量差距，兼顧週與 5 小時上限；快取熱的對話優先留在原帳號，只有平衡收益大於重送成本，或快取轉冷且值得移動時才換帳號。", "lastSelected": "最近選取：{{account}}。不同對話可能同時使用不同帳號。", "selectedLast": "最近選取", "title": "額度池", "onHint": "池裡的帳號自動接手；每個帳號可以保留一段每週額度。", "offHint": "關閉時維持手動切換，新請求使用你選定的帳號。閘門可以先設好，開啟額度池後就照它挑帳號。", "rules": "判定規則", "rulesTitle": "額度池判定規則", "rankHint": "左邊的號碼就是順序，用 ▲▼ 調整。", "availableThisWeek": "這週還可自動取用", "availablePercent": "池內這週還可自動取用 {{value}}%", "stalled": "目前沒有通過自動額度判斷的帳號；送出時仍會嘗試有效帳號。", "empty": "池是空的。從下面的帳號按「加入池」才會開始自動接手。", "next": "下一個", "standby": "待命", "outside": "未加入池", "pause": "暫停", "resume": "恢復", "add": "加入池", "remove": "移出池", "moveUp": "往前一個順位", "moveDown": "往後一個順位", "burnable": "可燒 {{value}}%", "atGate": "已到閘門", "noGate": "無閘門 · 拖曳刻度設定", "gateRead": "閘門 {{floor}}%", "gateLabel": "{{account}} 的每週窗閘門", "gateValue": "閘門 {{floor}}%，這週剩 {{left}}%", "saveFailed": "無法儲存額度池：{{detail}}", "reason": { "paused": "已暫停", "weeklyGate": "每週窗到閘門", "fiveHour": "5 小時窗用完", "missingQuota": "額度資料不全" }, "rule": { "smart": {"title": "智慧平衡與快取", "body": "以數小時為尺度修正各帳號累積用量的差距，並持續考慮 5 小時窗的消耗上限。依週額度與重置時間計算公平消耗速率，以實測有效 token 速率分配新對話，並立即預留負載。每次請求都比較平衡收益與快取重送成本；快取熱時優先留在原帳號，轉冷或壓縮後可重新分配，兩次移動至少間隔 30 分鐘。達到週閘門或 5 小時保留量時立即改用其他可用帳號。快取由上游控制；同分時依順位，無法辨識對話時也依順位。"}, "gate": { "title": "閘門是保留下限", "body": "燒到每週剩餘量等於閘門就停手；以下留給你自己，100% 就完全不給額度池使用。" }, "fiveHour": { "title": "5 小時窗唯讀", "body": "它是上游節流；歸零時暫時輪不到，重置後自動回來。" }, "order": { "title": "順序由你決定", "body": "號碼就是取用順序，用 ▲▼ 調整；暫時用不了的帳號會被跳過，其餘帳號的先後不變。" }, "pause": { "title": "暫停與移出", "body": "暫停保留設定但暫不使用；移出後額度池不會碰它。" }, "reset": { "title": "不自動花 Reset", "body": "額度池不會自動消耗 Reset；手動重設後閘門維持原值。" }, "empty": { "title": "額度池沒有可用帳號", "body": "池內帳號都受限時，會嘗試手動選取的帳號，並顯示上游回傳的額度錯誤。" } } },
       "oauth": { "code": "授權碼", "loginPage": "登入頁面", "browserHint": "瀏覽器已開啟，完成授權後這裡會自動更新。", "copied": "授權碼已複製", "copyFailed": "複製失敗，請手動選取授權碼", "copy": "複製授權碼", "waiting": "等待授權…", "waitingBrowser": "等待瀏覽器授權", "login": "登入 ChatGPT", "refreshToken": "更新 Token", "logoutAll": "全部登出" },
       "account": { "active": "使用中", "authenticated": "已登入", "current": "目前帳號", "useThis": "改用這個" },
       "quota": { "failed": "額度查詢失敗", "loading": "額度查詢中", "retry": "重新查詢" }, "reset": { "show": "展開每張 Reset 的到期時間", "hide": "收起每張 Reset 的到期時間", "ledgerTitle": "用量上限重設", "noneUsable": "這個帳號沒有可用的 Reset。", "untitled": "Reset 額度", "spent": "已用掉", "lapsed": "已過期", "noExpiry": "上游沒有給到期時間", "failed": "Reset 查詢失敗", "loading": "Reset 查詢中", "use": "使用重置" },
@@ -257,7 +253,7 @@ const zhTW: ResourceTree = {
     "boot_other": "已啟動 {{count}} 次 · PID {{pid}} · 上次啟動 {{time}}",
     "bootFirst": "首次啟動 · PID {{pid}}",
     "stats": {
-      "total": "累計 Token 數",
+      "total": "累計 Token 數（含快取）",
       "peak": "Token 峰值",
       "longestRequest": "最長請求時間",
       "currentStreak": "目前連續紀錄",

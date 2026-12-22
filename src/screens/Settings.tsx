@@ -2,7 +2,7 @@
  * 設定 —— 調一次就不再碰的東西。這一頁只負責讀資料與分組，三組內容各自
  * 在 `settings/` 底下。
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "@/lib/api";
 import { operationalErrorKey } from "@/lib/operationalError";
@@ -25,6 +25,8 @@ export function Settings({
 }) {
   const { t } = useTranslation();
   const [settingsGroup, setSettingsGroup] = useState<string>("general");
+  const index = useRef<HTMLElement>(null);
+  const [stuck, setStuck] = useState(false);
   const [routes, setRoutes] = useState<Route[]>([]);
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
   const [versions, setVersions] = useState<CatalogVersion[]>([]);
@@ -40,6 +42,15 @@ export function Settings({
     }, { rootMargin: "-15% 0px -65% 0px" });
     document.querySelectorAll("[data-settings-group]").forEach((section) => observer.observe(section));
     return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const canvas = index.current?.closest(".canvas");
+    if (!canvas) return;
+    const onScroll = () => setStuck(canvas.scrollTop > 4);
+    onScroll();
+    canvas.addEventListener("scroll", onScroll, { passive: true });
+    return () => canvas.removeEventListener("scroll", onScroll);
   }, []);
 
   useEffect(() => {
@@ -79,7 +90,7 @@ export function Settings({
       {/* 索引本身當標題：各分組以標題字級排成一行，所在的那一組是墨，
           其餘是刮過的舊字，捲動時跟著換。 */}
       <h2 className="sr-only">{t("tabPolish.settingsTitle")}</h2>
-      <nav className="settings-index" aria-label={t("tabPolish.settingsIndex")}>
+      <nav ref={index} className="settings-index" data-stuck={stuck || undefined} aria-label={t("tabPolish.settingsIndex")}>
         {GROUPS.map((group) => (
           <a
             key={group}

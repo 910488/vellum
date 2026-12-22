@@ -121,6 +121,14 @@ const ja: ResourceTree = {
     },
     "monthLabel": "{{month}}月",
     "aria": "使用量ヒートマップ",
+    "read": {
+      "today": "今日",
+      "output": "出力",
+      "fresh": "新規入力",
+      "cache": "キャッシュ",
+      "input": "入力（キャッシュ込み）",
+      "profile": "OpenAI アカウント（内訳なし）"
+    }
   },
   "runtime": {"notice": {"codexConfigStillPointedAtVellum": "Codex の設定は前回から Vellum を指したままです。Proxy を起動し、Codex App を再起動すると続けて使えます。", "codexRunning": "Codex が実行中です。Proxy とモデルカタログを読み込むには再起動してください", "proxyStoppedCodexRestartRequired": "Proxy を停止し設定を復元しました。古い Proxy／Bridge 接続から離れるには Codex を再起動してください", "codexRestartDetected": "Codex の再起動を検出しました。Proxy とモデルカタログを読み込みました", "routesAndCatalogUpdated": "Provider 設定とモデルカタログを変更しました。Vellum Proxy と Codex の再起動後に反映されます", "catalogRestored": "モデルカタログを復元しました。Codex の再起動が必要です", "catalogUpdated": "モデルカタログを更新しました", "enhancedBridgeLost": "Codex と Vellum の接続が切れ、メッセージを送信できません。Codex を再起動すると復旧します。", "enhancedDesktopRuntimeChanged": "Codex の接続設定を変更しました。Codex を再起動して適用してください", "enhancedLaunchCoreRepaired": "Codex Desktop がコアを更新したため、Vellum が Proxy を自動再起動して新しい起動設定を準備しました。Codex を再起動してください（以前の起動 {{launchId}}）", "enhancedLaunchCoreRepairFailed": "Codex Desktop の更新後に Vellum が Proxy を自動再起動できませんでした：{{reason}}。Proxy を手動で再起動してから Codex を再起動してください。", "officialAccountSwitchNativePlane": "Vellum でアカウントを切り替えても、Codex Desktop 自体のログインは変わりません", "enhancedDesktopBridgeReady": "Codex を再起動し、Vellum に接続しました（起動 {{launchId}}）", "enhancedDesktopBridgeFailed": "Codex を再起動しましたが、Vellum に接続できませんでした：{{reason}}", "enhancedDesktopRuntimeNotArmed": "Proxy は起動しましたが、Codex と Vellum の接続を準備できませんでした。理由：{{detail}}", "enhancedDesktopBridgeNotObserved": "Codex を開き直しましたが、まだ Vellum に接続していません（起動 {{launchId}}）", "routeHotSwapped": "ルートを即時に切り替えました", "slotSwitched": "{{slot}} を {{model}} に切り替えました", "restartSucceeded": "Codex を安全に再起動しました。新しい runtime 設定を読み込みました", "restartNotDetected": "Codex の起動要求を送信しましたが、5 秒以内に App を検出できませんでした。手動で開いてください", "restartProcessCloseTimedOut": "Codex が {{seconds}} 秒以内に完全に終了しなかったため、再起動を中止しました。「それでも再起動」を選ぶと Codex を強制終了するため、まだディスクに書き込まれていない内容が失われる可能性があります。", "restartProcessStillRunning": "Codex が完全に終了していません（終了コード {{exitCode}}）。再起動を中止しました。「それでも再起動」を選ぶと Codex を強制終了するため、まだディスクに書き込まれていない内容が失われる可能性があります。", "restartBlockedByActiveRequests_one": "{{count}} 件のリクエストが実行中です", "restartBlockedByActiveRequests_other": "{{count}} 件のリクエストが実行中です", "restartBlockedByCodexTurn_one": "Codex Desktop で {{count}} 件の会話が進行中です。今再起動すると、まだディスクに書き込まれていない内容が失われます", "restartBlockedByCodexTurn_other": "Codex Desktop で {{count}} 件の会話が進行中です。今再起動すると、まだディスクに書き込まれていない内容が失われます", "restartBlockedByLifecycle": "Proxy の起動・停止または設定変更が進行中です。少し待ってからもう一度お試しください", "restartTimedOut": "再起動が 3 分以内に完了しなかったため中止しました。新しいリクエストの受け付けを再開しています", "restartExecutableMissing": "検証可能な Codex App の実行ファイルが見つかりません", "restartExecutableInvalid": "Codex App の実行ファイルが存在しないか、絶対パスではありません", "restartUnavailableInPreview": "ブラウザープレビューでは Codex を再起動しません", "usageOAuthNotConfigured": "Vellum に OpenAI OAuth が設定されていません。OpenAI の集計は Proxy の記録から推定します", "usageProfileUnavailable_one": "{{count}} 件の OpenAI OAuth アカウントの Codex Token 統計を一時的に取得できません", "usageProfileUnavailable_other": "{{count}} 件の OpenAI OAuth アカウントの Codex Token 統計を一時的に取得できません", "webSearchDisabledMissingBraveKey": "Brave Search の API キーが未設定のため、サードパーティのウェブ検索は無効化されました。設定でキーを追加すると再度有効にできます。"},},
   "settings": {
@@ -191,18 +199,6 @@ const ja: ResourceTree = {
       "refresh": "更新",
       "empty": "表示する Provider がありません。設定で選択するか、モデル画面で追加してください。"
     },
-    "health": {
-      "title": "接続品質",
-      "connectionReuse": "接続の再利用",
-      "reusing_one": "再利用中 · {{count}} 接続",
-      "reusing_other": "再利用中 · {{count}} 接続",
-      "notReusing": "再利用なし",
-      "firstByte": "最初のトークンまでの時間",
-      "reasoning": "推論",
-      "history": "履歴保存",
-      "historyValue_one": "{{days}} 日 · 暗号化済み",
-      "historyValue_other": "{{days}} 日 · 暗号化済み"
-    },
     "headroom": {
       "exceeded": "しきい値を超えています。次のターンで圧縮します",
       "noEstimate": "推定に必要なターンがありません",
@@ -227,7 +223,7 @@ const ja: ResourceTree = {
         "consumeReset": { "title": "Reset を 1 回使用", "confirmLabel": "Reset を使用", "factAccount": "アカウント", "factEffect": "影響", "effectValue": "Reset クレジットを 1 回消費し、元に戻せません。" }
       },
       "chatgpt": { "title": "ChatGPT アカウント", "description": "公式モデルで使用するアカウントを選択します。送信済みのリクエストは元のアカウントを使い、切り替え成功後の新しいリクエストは新しいアカウントを使います。Token は通常自動更新され、再ログインは不要です。" },
-      "pool": { "strategyLabel": "割り当て方式", "strategyRank": "優先順", "strategyBalanced": "スマート均等配分", "balancedHint": "数時間を目安に累積使用量の差を補正し、週次と5時間枠の上限を考慮します。温かいキャッシュは元のアカウントを優先し、均等化の利益が再送コストを上回るか、冷えた状態で移動する価値がある場合に切り替えます。", "lastSelected": "最後に選択：{{account}}。別の会話は別のアカウントを同時に使う場合があります。", "selectedLast": "最後に選択", "title": "クォータプール", "onHint": "プール内のアカウントが自動で引き受けます。各アカウントの週次枠の一部を予約として残せます。", "offHint": "オフの間は手動選択が続き、新しいリクエストは選択中のアカウントを使います。", "rules": "判定ルール", "rulesTitle": "クォータプールの判定ルール", "rankHint": "数字が順番です。▲▼ で入れ替えられます。", "availableThisWeek": "今週プールに提供できる残量", "availablePercent": "今週は {{value}}% まで利用可能", "stalled": "自動のクォータ判定を通過したアカウントはありません。送信時は有効なアカウントを試します。", "empty": "プールは空です。下のアカウントで「プールに追加」を押すとローテーションが始まります。", "next": "次", "standby": "待機", "outside": "プール外", "pause": "一時停止", "resume": "再開", "add": "プールに追加", "remove": "プールから削除", "moveUp": "順番を上げる", "moveDown": "順番を下げる", "burnable": "{{value}}% まで使用可", "atGate": "ゲートに到達", "gateRead": "ゲート {{floor}}%", "gateLabel": "{{account}} の週次ゲート", "gateValue": "ゲート {{floor}}%、今週の残り {{left}}%", "saveFailed": "クォータプールを保存できませんでした：{{detail}}", "reason": { "paused": "一時停止中", "weeklyGate": "週次ゲート到達", "fiveHour": "5 時間枠切れ", "missingQuota": "クォータ不明" }, "rule": { "smart": {"title": "スマート配分とキャッシュ", "body": "数時間を目安に各アカウントの累積使用量の差を補正し、5時間枠の消費上限を常に考慮します。週次の残量とリセット時刻から公平な消費速度を計算し、実測の有効 token 速度で新しい会話を配分して負荷を直ちに予約します。各リクエストで均衡の利益とキャッシュの再送コストを比較します。キャッシュが温かい間は同じアカウントを優先し、冷却または圧縮後に再評価します。移動間隔は最低 30 分です。週次ゲートや 5 時間枠の予約残量に達すると、利用可能な別アカウントへ直ちに切り替えます。キャッシュは上流が制御し、同点や会話を識別できない場合は優先順を使います。"}, "gate": { "title": "ゲートは下限", "body": "週次ゲートに達した時点で自動利用を止め、ゲートより下の分は予約として残します。100% にするとそのアカウントには一切回しません。" }, "fiveHour": { "title": "5 時間枠は読み取り専用", "body": "これは上流側の制限です。使い切るとそのアカウントは待機し、リセット後に戻ります。" }, "order": { "title": "順番は自分で決める", "body": "数字がローテーションの順番です。▲▼ で調整します。今使えないアカウントは飛ばされ、ほかの順番は変わりません。" }, "pause": { "title": "一時停止と削除", "body": "一時停止は設定を残したまま一時的に外し、削除するとローテーションで使われなくなります。" }, "reset": { "title": "Reset は手動のみ", "body": "プールが Reset を自動で消費することはありません。手動でリセットしてもゲートの値はそのままです。" }, "empty": { "title": "自動切り替え先なし", "body": "プール内の全アカウントが制限された場合、手動で選択したアカウントを試し、上流の利用制限エラーを表示します。" } } },
+      "pool": { "strategyLabel": "割り当て方式", "strategyRank": "優先順", "strategyBalanced": "スマート均等配分", "balancedHint": "数時間を目安に累積使用量の差を補正し、週次と5時間枠の上限を考慮します。温かいキャッシュは元のアカウントを優先し、均等化の利益が再送コストを上回るか、冷えた状態で移動する価値がある場合に切り替えます。", "lastSelected": "最後に選択：{{account}}。別の会話は別のアカウントを同時に使う場合があります。", "selectedLast": "最後に選択", "title": "クォータプール", "onHint": "プール内のアカウントが自動で引き受けます。各アカウントの週次枠の一部を予約として残せます。", "offHint": "オフの間は手動選択が続き、新しいリクエストは選択中のアカウントを使います。ゲートは先に設定でき、プールをオンにするとそれに従って選びます。", "rules": "判定ルール", "rulesTitle": "クォータプールの判定ルール", "rankHint": "数字が順番です。▲▼ で入れ替えられます。", "availableThisWeek": "今週プールに提供できる残量", "availablePercent": "今週は {{value}}% まで利用可能", "stalled": "自動のクォータ判定を通過したアカウントはありません。送信時は有効なアカウントを試します。", "empty": "プールは空です。下のアカウントで「プールに追加」を押すと自動で引き受けます。", "next": "次", "standby": "待機", "outside": "プール外", "pause": "一時停止", "resume": "再開", "add": "プールに追加", "remove": "プールから削除", "moveUp": "順番を上げる", "moveDown": "順番を下げる", "burnable": "{{value}}% まで使用可", "atGate": "ゲートに到達", "noGate": "ゲートなし · 目盛りをドラッグ", "gateRead": "ゲート {{floor}}%", "gateLabel": "{{account}} の週次ゲート", "gateValue": "ゲート {{floor}}%、今週の残り {{left}}%", "saveFailed": "クォータプールを保存できませんでした：{{detail}}", "reason": { "paused": "一時停止中", "weeklyGate": "週次ゲート到達", "fiveHour": "5 時間枠切れ", "missingQuota": "クォータ不明" }, "rule": { "smart": {"title": "スマート配分とキャッシュ", "body": "数時間を目安に各アカウントの累積使用量の差を補正し、5時間枠の消費上限を常に考慮します。週次の残量とリセット時刻から公平な消費速度を計算し、実測の有効 token 速度で新しい会話を配分して負荷を直ちに予約します。各リクエストで均衡の利益とキャッシュの再送コストを比較します。キャッシュが温かい間は同じアカウントを優先し、冷却または圧縮後に再評価します。移動間隔は最低 30 分です。週次ゲートや 5 時間枠の予約残量に達すると、利用可能な別アカウントへ直ちに切り替えます。キャッシュは上流が制御し、同点や会話を識別できない場合は優先順を使います。"}, "gate": { "title": "ゲートは下限", "body": "週次ゲートに達した時点で自動利用を止め、ゲートより下の分は予約として残します。100% にするとそのアカウントには一切回しません。" }, "fiveHour": { "title": "5 時間枠は読み取り専用", "body": "これは上流側の制限です。使い切るとそのアカウントは待機し、リセット後に戻ります。" }, "order": { "title": "順番は自分で決める", "body": "数字が使う順番です。▲▼ で調整します。今使えないアカウントは飛ばされ、ほかの順番は変わりません。" }, "pause": { "title": "一時停止と削除", "body": "一時停止は設定を残したまま一時的に外し、削除するとプールでは使われなくなります。" }, "reset": { "title": "Reset は手動のみ", "body": "プールが Reset を自動で消費することはありません。手動でリセットしてもゲートの値はそのままです。" }, "empty": { "title": "プールに使えるアカウントなし", "body": "プール内の全アカウントが制限された場合、手動で選択したアカウントを試し、上流の利用制限エラーを表示します。" } } },
       "oauth": { "code": "認証コード", "loginPage": "ログインページ", "browserHint": "ブラウザを開きました。認証後にこのページが更新されます。", "copied": "認証コードをコピーしました", "copyFailed": "コピーできませんでした。コードを手動で選択してください", "copy": "認証コードをコピー", "waiting": "認証を待機中…", "waitingBrowser": "ブラウザ認証を待機中", "login": "ChatGPT にログイン", "refreshToken": "Token を更新", "logoutAll": "すべてログアウト" },
       "account": { "active": "使用中", "authenticated": "ログイン済み", "current": "現在のアカウント", "useThis": "これを使用" }, "quota": { "failed": "クォータを取得できません", "loading": "クォータを確認中", "retry": "再確認" }, "reset": { "show": "失効日を表示", "hide": "失効日を隠す", "ledgerTitle": "利用上限のリセット", "noneUsable": "このアカウントに使える Reset はありません。", "untitled": "Reset 枠", "spent": "使用済み", "lapsed": "失効", "noExpiry": "失効日は返ってきていません", "failed": "Reset を確認できません", "loading": "Reset を確認中", "use": "リセットを使う" },
       "grok": { "title": "Grok アカウント", "description": "Grok Build の新規リクエストは現在のアカウントを使用します。切り替えは即時反映され、実行中のリクエストは元のアカウントを使います。", "loginStatus": "ログイン状態", "browserHint": "公式 Grok CLI のログイン処理を開始しました。認証後にアカウントが追加されます。", "loginIncomplete": "公式ログイン処理が完了しませんでした。", "defaultAccount": "Grok CLI の既定アカウント", "externalCli": "外部 CLI", "managed": "Vellum 管理", "reauthenticate": "再認証", "refreshModels": "Grok モデルを再検出", "unlink": "リンク解除", "empty": "利用可能な Grok アカウントはありません。", "add": "Grok アカウントを追加" },
@@ -248,7 +244,7 @@ const ja: ResourceTree = {
     "boot_other": "起動 {{count}} 回 · PID {{pid}} · 前回起動 {{time}}",
     "bootFirst": "初回起動 · PID {{pid}}",
     "stats": {
-      "total": "累計 Token 数",
+      "total": "累計 Token 数（キャッシュ込み）",
       "peak": "Token ピーク",
       "longestRequest": "最長リクエスト時間",
       "currentStreak": "現在の連続記録",

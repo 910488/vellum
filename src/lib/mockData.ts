@@ -6,6 +6,7 @@ import type {
   RequestLog,
   RequestLogEntry,
   UsageActivity,
+  UsageActivityDay,
   ProviderUsage,
   ContextBudget,
   BootTelemetry,
@@ -227,11 +228,19 @@ export function requestLog(keep = 240): RequestLog {
 
 export function usageActivity(): UsageActivity {
   const log = requestLog();
-  const byDate = new Map<string, { tokens: number; requests: number }>();
+  const byDate = new Map<string, Omit<UsageActivityDay, "date">>();
   for (const entry of log.entries) {
     const date = new Date(entry.createdAt * 1000).toISOString().slice(0, 10);
-    const day = byDate.get(date) ?? { tokens: 0, requests: 0 };
+    const day = byDate.get(date) ?? {
+      tokens: 0,
+      outputTokens: 0,
+      cacheTokens: 0,
+      profileTokens: 0,
+      requests: 0,
+    };
     day.tokens += entry.inputTokens + entry.outputTokens;
+    day.outputTokens += entry.outputTokens;
+    day.cacheTokens = (day.cacheTokens ?? 0) + (entry.cachedInputTokens ?? 0);
     day.requests += 1;
     byDate.set(date, day);
   }

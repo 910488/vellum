@@ -112,6 +112,39 @@ export function buildHeatmap(
   };
 }
 
+/** 有一邊沒記到，合計就是不知道；`undefined` 是那天沒有用量。 */
+function addKnown(
+  sum: number | null | undefined,
+  value: number | null | undefined,
+): number | null {
+  return sum === null || value === null ? null : (sum ?? 0) + (value ?? 0);
+}
+
+export interface UsageSplit {
+  total: number;
+  output: number;
+  /** 分得出來的輸入，含快取。 */
+  input: number;
+  /** input 裡讀寫快取的部分；這段期間有一天沒記到就是 null。 */
+  cache: number | null;
+  /** 只有總數、分不出輸入輸出的部分（Codex 個人檔案）。 */
+  profile: number;
+}
+
+/** 一段日子的量由什麼組成。total 一定等於其餘各項相加。 */
+export function splitUsage(days: UsageDay[]): UsageSplit {
+  const split: UsageSplit = { total: 0, output: 0, input: 0, cache: 0, profile: 0 };
+  for (const day of days) {
+    const profile = day.profileTokens ?? 0;
+    split.total += dayTotal(day);
+    split.output += day.outputTokens;
+    split.input += day.inputTokens - profile;
+    split.profile += profile;
+    split.cache = addKnown(split.cache, day.cacheTokens);
+  }
+  return split;
+}
+
 /** Build the profile heatmap from Codex's authoritative daily token buckets. */
 export function buildActivityHeatmap(
   activityDays: UsageActivityDay[],
@@ -129,9 +162,12 @@ export function buildActivityHeatmap(
       failedRequests: 0,
     };
     // Codex exposes one canonical "text tokens" number, not an input/output
-    // decomposition. Keep it in one field so existing chart math remains
-    // unchanged without inventing a split.
-    day.inputTokens += item.tokens;
+    // decomposition. It stays inside inputTokens so the chart math holds, and
+    // profileTokens says how much of that has no split.
+    day.inputTokens += item.tokens - item.outputTokens;
+    day.outputTokens += item.outputTokens;
+    day.profileTokens = (day.profileTokens ?? 0) + item.profileTokens;
+    day.cacheTokens = addKnown(day.cacheTokens, item.cacheTokens);
     day.requests += item.requests;
     byDate.set(item.date, day);
   }
@@ -153,7 +189,7 @@ export function buildActivityHeatmap(
       requests: 0,
       failedRequests: 0,
     };
-    maxDayTokens = Math.max(maxDayTokens, found.inputTokens);
+    maxDayTokens = Math.max(maxDayTokens, dayTotal(found));
     days.push(found);
   }
   if (!fillRange) {

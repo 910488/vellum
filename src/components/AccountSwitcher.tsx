@@ -1,16 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { GateMeter, useGateDraft } from "@/components/GateMeter";
 import { Btn, Card, Meter, Notice, State, Toggle } from "@/components/ui";
 import { useLocaleFormat } from "@/i18n/useLocaleFormat";
 import { api } from "@/lib/api";
-import { claudeCodeApi, type ClaudeCodeStatus } from "@/lib/claudeCode";
+import { claudeCodeApi, type ClaudeCodeGate, type ClaudeCodeStatus } from "@/lib/claudeCode";
 import { codexWorkspaceLabel } from "@/lib/codexAccount";
 import {
   accountQuotaWindowLabel, accountQuotaWindows, claudeWindowRemaining, isFiveHourQuota, isWeeklyQuota,
 } from "@/lib/quota";
 import { normalizeQuotaPool, quotaPoolAccounts } from "@/lib/quotaPool";
 import { startVisiblePoll } from "@/lib/visiblePoll";
-import type { CodexOAuthStatus, QuotaPoolStatus, QuotaSnapshot } from "@/types";
+import type { CodexOAuthStatus, QuotaPoolSettings, QuotaPoolStatus, QuotaSnapshot } from "@/types";
 
 interface Reading {
   key: string;
@@ -19,6 +20,15 @@ interface Reading {
   resetAt: string | null;
   /** Weekly windows share one column, also for accounts that have no other. */
   weekly: boolean;
+  /** The share of this window to keep, when it can be set. */
+  gate?: {
+    floor: number;
+    label: string;
+    read: (floor: number) => string;
+    valueText: (floor: number) => string;
+    disabled?: boolean;
+    onSave: (floor: number) => Promise<void>;
+  };
 }
 
 interface Choice {
@@ -37,6 +47,27 @@ interface Choice {
   onUse: () => void;
 }
 
+function SwitcherReading({ reading: { label, remaining, resetAt, weekly, gate } }: { reading: Reading }) {
+  const { resetLabel } = useLocaleFormat();
+  const { floor, onInput, onCommit } = useGateDraft(gate?.floor ?? 0, gate?.onSave);
+  const tone = remaining <= 10 ? "coral" : "default";
+  const foot = [resetAt && resetLabel(resetAt), gate && floor > 0 && gate.read(floor)].filter(Boolean);
+  return (
+    <span className="switcher__reading" data-weekly={weekly || undefined}>
+      <span className="switcher__window">{label}</span>
+      <strong>{remaining}%</strong>
+      {gate ? (
+        <GateMeter percent={remaining} tone={tone} floor={floor} label={gate.label} valueText={gate.valueText(floor)}
+          disabled={gate.disabled} onInput={onInput} onCommit={onCommit} />
+      ) : <Meter percent={remaining} tone={tone} />}
+      {/* A gated window always has this line, so setting a gate moves nothing. */}
+      {foot.length || gate ? (
+        <small>{foot.length ? foot.map((part) => <span key={String(part)}>{part}</span>) : "\u00a0"}</small>
+      ) : null}
+    </span>
+  );
+}
+
 /** Same accounts, same choice: the caller keeps the object it already had. */
 function sameStatus(a: CodexOAuthStatus | null, b: CodexOAuthStatus): boolean {
   return a !== null && JSON.stringify(a) === JSON.stringify(b);
@@ -45,9 +76,9 @@ function sameStatus(a: CodexOAuthStatus | null, b: CodexOAuthStatus): boolean {
 /**
  * The two account choices, side by side, one click each.
  *
- * Everything else about an account (sign-in, gates, pool order, resets) stays
- * on the Models page. This answers only "which account is carrying my requests,
- * and how much is left on the others".
+ * Everything else about an account (sign-in, pool order, resets) stays on the
+ * Models page. This answers only "which account is carrying my requests, how
+ * much is left on the others, and how much of it do I keep".
  */
 export function AccountSwitcher({
   active,
@@ -66,7 +97,7 @@ export function AccountSwitcher({
   onManage: () => void;
 }) {
   const { t } = useTranslation();
-  const { resetLabel } = useLocaleFormat();
+  const groupId = useId();
   const [oauth, setOauth] = useState<CodexOAuthStatus | null>(null);
   const [pool, setPool] = useState<QuotaPoolStatus | null>(null);
   const [quotas, setQuotas] = useState<Record<string, QuotaSnapshot[]>>({});
@@ -77,7 +108,7 @@ export function AccountSwitcher({
   const [openaiError, setOpenaiError] = useState<string | null>(null);
   const [claudeError, setClaudeError] = useState<string | null>(null);
   const mounted = useRef(false);
-  /** Bumped by every switch, so a poll that started before it cannot undo it. */
+  /** Bumped by every write, so a poll that started before it cannot undo it. */
   const revision = useRef(0);
 
   const loadAccounts = useCallback(async () => {
@@ -149,31 +180,61 @@ export function AccountSwitcher({
     })();
   }, [refreshVersion, loadAccounts]);
 
-  async function act(key: string, setError: (next: string | null) => void, action: () => Promise<void>) {
-    revision.current++;
-    setSwitching(key);
-    setError(null);
-    try {
-      await action();
-      onChanged?.();
-    } catch (cause) {
-      if (mounted.current) setError(t("accounts.failed", { detail: String(cause) }));
-    } finally {
+  /** One at a time, so each write starts from what the last one left. */
+  const writes = useRef(Promise.resolve());
+  function write(
+    setError: (next: string | null) => void,
+    failure: "accounts.failed" | "accounts.gateFailed",
+    action: () => Promise<void>,
+  ): Promise<void> {
+    writes.current = writes.current.then(async () => {
       revision.current++;
-      if (mounted.current) {
-        setSwitching(null);
-        void loadAccounts();
+      setError(null);
+      try {
+        await action();
+        onChanged?.();
+      } catch (cause) {
+        if (mounted.current) setError(t(failure, { detail: String(cause) }));
+      } finally {
+        revision.current++;
+        if (mounted.current) void loadAccounts();
       }
-    }
+    });
+    return writes.current;
+  }
+
+  async function act(key: string, setError: (next: string | null) => void, action: () => Promise<void>) {
+    setSwitching(key);
+    await write(setError, "accounts.failed", action);
+    if (mounted.current) setSwitching(null);
   }
 
   /** Read before write: gates and order may have just changed on Models. */
-  async function setRotation(enabled: boolean) {
+  async function writePool(change: (settings: QuotaPoolSettings) => QuotaPoolSettings) {
     const [current, accounts] = await Promise.all([api.getCodexQuotaPool(), api.getCodexOAuthStatus()]);
-    const { strategy, members } = normalizeQuotaPool(current, accounts.accounts);
+    const { enabled, strategy, members } = change(normalizeQuotaPool(current, accounts.accounts));
     const next = await api.setCodexQuotaPool({ enabled, strategy, members });
     if (mounted.current) setPool(next);
   }
+
+  const setRotation = (enabled: boolean) => writePool((settings) => ({ ...settings, enabled }));
+
+  const saveOpenaiGate = (accountId: string, weeklyFloor: number) =>
+    write(setOpenaiError, "accounts.gateFailed", () => writePool((settings) => ({
+      ...settings,
+      members: settings.members.map((member) =>
+        member.accountId === accountId ? { ...member, weeklyFloor } : member),
+    })));
+
+  const saveClaudeGate = (accountId: string, key: keyof ClaudeCodeGate, floor: number) =>
+    write(setClaudeError, "accounts.gateFailed", async () => {
+      const stored = (await claudeCodeApi.status()).accounts.accounts
+        .find((account) => account.id === accountId)?.gate;
+      const next = await claudeCodeApi.setGate(accountId, {
+        fiveHour: stored?.fiveHour ?? 0, sevenDay: stored?.sevenDay ?? 0, [key]: floor,
+      });
+      if (mounted.current) setClaude(next);
+    });
 
   function chooseOpenai(accountId: string) {
     void act(`openai:${accountId}`, setOpenaiError, async () => {
@@ -209,19 +270,30 @@ export function AccountSwitcher({
     : oauth?.defaultAccountId ?? null;
 
   const openaiChoices: Choice[] = entries.map((entry) => {
-    const { account } = entry;
-    const readings = accountQuotaWindows(quotas[account.accountId] ?? []).map((window, index) => ({
+    const { account, member } = entry;
+    const name = account.email ?? `ChatGPT ${account.accountId.slice(0, 8)}`;
+    // One account alone, or one outside a running pool, has nothing to hand over to.
+    const gateable = rotating ? member.inPool : entries.length > 1;
+    const readings: Reading[] = accountQuotaWindows(quotas[account.accountId] ?? []).map((window, index) => ({
       key: `${index}`,
       label: isFiveHourQuota(window) && !window.lunaReserve ? t("accounts.fiveHour")
         : isWeeklyQuota(window) ? t("accounts.week") : accountQuotaWindowLabel(window, t),
       remaining: window.remaining,
       resetAt: window.resetAt,
       weekly: isWeeklyQuota(window),
+      gate: gateable && isWeeklyQuota(window) ? {
+        floor: member.weeklyFloor,
+        label: t("models.ui.pool.gateLabel", { account: name }),
+        read: (floor) => t("models.ui.pool.gateRead", { floor }),
+        valueText: (floor) => t("models.ui.pool.gateValue", { floor, left: window.remaining }),
+        disabled: member.paused,
+        onSave: (floor) => saveOpenaiGate(account.accountId, floor),
+      } : undefined,
     }));
     const inRotation = rotating && pooled.length > 0;
     return {
       key: `openai:${account.accountId}`,
-      name: account.email ?? `ChatGPT ${account.accountId.slice(0, 8)}`,
+      name,
       detail: codexWorkspaceLabel(account),
       readings,
       note: t(quotaFailed[account.accountId] ? "models.ui.quota.failed" : "models.ui.quota.loading"),
@@ -247,15 +319,24 @@ export function AccountSwitcher({
     ...claude.accounts.accounts.map((account) => ({
       key: `claude:${account.id}`,
       name: account.label,
-      readings: (["fiveHour", "sevenDay"] as const).flatMap((key) => {
+      readings: (["fiveHour", "sevenDay"] as const).flatMap((key): Reading[] => {
         const window = account.usage?.[key];
-        return window ? [{
+        if (!window) return [];
+        const remaining = claudeWindowRemaining(window);
+        return [{
           key,
           label: t(key === "fiveHour" ? "accounts.fiveHour" : "accounts.week"),
-          remaining: claudeWindowRemaining(window),
+          remaining,
           resetAt: window.resetsAt,
           weekly: key === "sevenDay",
-        }] : [];
+          gate: account.reauthorizeRequired ? undefined : {
+            floor: account.gate?.[key] ?? 0,
+            label: t("claudeCode.gateLabel", { account: account.label, window: t(`claudeCode.${key}Name`) }),
+            read: (floor) => t("claudeCode.gateRead", { floor }),
+            valueText: (floor) => t("claudeCode.gateValue", { floor, left: remaining }),
+            onSave: (floor) => saveClaudeGate(account.id, key, floor),
+          },
+        }];
       }),
       note: t(account.reauthorizeRequired ? "accounts.reauthorizeHint" : "claudeCode.usageNotLoaded"),
       current: selected === account.id,
@@ -267,16 +348,18 @@ export function AccountSwitcher({
     })),
   ] : [];
 
-  const renderChoices = (label: string, choices: Choice[]) => (
-    <ul className="switcher__list" role="radiogroup" aria-label={label}>
-      {choices.map((choice) => {
+  const renderChoices = (label: string, choices: Choice[]) => {
+    const listId = `${groupId}-${label}`;
+    return <ul className="switcher__list" role="radiogroup" aria-label={label}>
+      {choices.map((choice, index) => {
         const pending = switching === choice.key;
         return (
-          <li key={choice.key} role="none">
+          <li key={choice.key} role="none" className="switcher__item">
             <button
               type="button"
               role="radio"
               aria-checked={choice.current}
+              aria-describedby={`${listId}-${index}`}
               className="switcher__row"
               disabled={switching !== null || choice.disabled}
               onClick={() => {
@@ -295,22 +378,17 @@ export function AccountSwitcher({
                   : choice.reason ? <State tone="warn" label={choice.reason} />
                   : <span className="switcher__use">{choice.standing ?? t("accounts.use")}</span>}
               </span>
-              <span className="switcher__readings">
-                {choice.readings.length ? choice.readings.map((reading) => (
-                  <span className="switcher__reading" data-weekly={reading.weekly || undefined} key={reading.key}>
-                    <span className="switcher__window">{reading.label}</span>
-                    <strong>{reading.remaining}%</strong>
-                    <Meter percent={reading.remaining} tone={reading.remaining <= 10 ? "coral" : "default"} />
-                    {reading.resetAt ? <small>{resetLabel(reading.resetAt)}</small> : null}
-                  </span>
-                )) : <small className="switcher__note">{choice.note}</small>}
-              </span>
             </button>
+            <span className="switcher__readings" id={`${listId}-${index}`}>
+              {choice.readings.length
+                ? choice.readings.map((reading) => <SwitcherReading key={reading.key} reading={reading} />)
+                : <small className="switcher__note">{choice.note}</small>}
+            </span>
           </li>
         );
       })}
-    </ul>
-  );
+    </ul>;
+  };
 
   return (
     <Card className="switcher">
@@ -333,6 +411,8 @@ export function AccountSwitcher({
           : <p className="switcher__foot">{t(oauth ? "accounts.none" : "common.loading")}</p>}
         {openaiChoices.length && !proxyRunning ? <p className="switcher__foot">{t("accounts.routingOff")}</p>
           : rotating ? <p className="switcher__foot">{t(pooled.length ? "accounts.autoHint" : "accounts.autoEmpty")}</p>
+          : openaiChoices.length > 1 && entries.some((entry) => entry.member.weeklyFloor > 0)
+            ? <p className="switcher__foot">{t("accounts.gateNeedsPool")}</p>
           : null}
         {openaiError ? <Notice tone="error">{openaiError}</Notice> : null}
       </section>

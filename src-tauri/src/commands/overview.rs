@@ -390,7 +390,15 @@ fn build_usage_activity(
     official_name: String,
     warning: Option<RuntimeNotice>,
 ) -> UsageActivity {
-    let mut days = std::collections::BTreeMap::<String, (u64, u64)>::new();
+    let mut days = std::collections::BTreeMap::<String, UsageActivityDay>::new();
+    let empty_day = |date: &str| UsageActivityDay {
+        date: date.to_owned(),
+        tokens: 0,
+        output_tokens: 0,
+        cache_tokens: Some(0),
+        profile_tokens: 0,
+        requests: 0,
+    };
     let mut providers = Vec::new();
     let mut total_tokens = 0_u64;
     let mut longest_task_duration_ms = local.longest_request_ms;
@@ -412,8 +420,11 @@ fn build_usage_activity(
             official_current = official_current.max(profile.current_streak_days);
             official_longest = official_longest.max(profile.longest_streak_days);
             for day in profile.daily_usage {
-                let item = days.entry(day.date).or_default();
-                item.0 = item.0.saturating_add(day.tokens);
+                let item = days
+                    .entry(day.date)
+                    .or_insert_with_key(|date| empty_day(date));
+                item.tokens = item.tokens.saturating_add(day.tokens);
+                item.profile_tokens = item.profile_tokens.saturating_add(day.tokens);
             }
         }
         total_tokens = total_tokens.saturating_add(official_total);
@@ -431,9 +442,16 @@ fn build_usage_activity(
     }
 
     for day in local.days {
-        let item = days.entry(day.date).or_default();
-        item.0 = item.0.saturating_add(day.tokens);
-        item.1 = item.1.saturating_add(day.requests);
+        let item = days
+            .entry(day.date)
+            .or_insert_with_key(|date| empty_day(date));
+        item.tokens = item.tokens.saturating_add(day.tokens);
+        item.output_tokens = item.output_tokens.saturating_add(day.output_tokens);
+        item.cache_tokens = item
+            .cache_tokens
+            .zip(day.cache_tokens)
+            .map(|(sum, cached)| sum.saturating_add(cached));
+        item.requests = item.requests.saturating_add(day.requests);
     }
     for provider in local.providers {
         total_tokens = total_tokens.saturating_add(provider.tokens);
@@ -452,14 +470,7 @@ fn build_usage_activity(
             .then_with(|| left.provider.cmp(&right.provider))
     });
 
-    let days = days
-        .into_iter()
-        .map(|(date, (tokens, requests))| UsageActivityDay {
-            date,
-            tokens,
-            requests,
-        })
-        .collect::<Vec<_>>();
+    let days = days.into_values().collect::<Vec<_>>();
     let peak_tokens = authoritative_peak.max(days.iter().map(|day| day.tokens).max().unwrap_or(0));
     let (computed_current, computed_longest) = usage_streaks(&days);
     let (official_current, official_longest) = official_streaks.unwrap_or((0, 0));
@@ -1356,6 +1367,8 @@ mod tests {
                     route_id: "grok".into(),
                     provider: "Grok Build".into(),
                     tokens: 900,
+                    output_tokens: 100,
+                    cache_tokens: Some(600),
                     requests: 2,
                 }],
                 providers: vec![crate::usage::LocalProviderTotal {
@@ -1373,6 +1386,10 @@ mod tests {
         assert_eq!(activity.total_tokens, 4_085_259_723);
         assert_eq!(activity.peak_tokens, 324_455_603);
         assert_eq!(activity.days[1].tokens, 23_630_895);
+        // The profile's number has no split; only Vellum's own requests do.
+        assert_eq!(activity.days[1].profile_tokens, 23_629_995);
+        assert_eq!(activity.days[1].output_tokens, 100);
+        assert_eq!(activity.days[1].cache_tokens, Some(600));
         assert_eq!(activity.longest_task_duration_ms, 6_692_000);
         assert_eq!(activity.providers.len(), 2);
         assert_eq!(activity.providers[0].source, "codex_profile");

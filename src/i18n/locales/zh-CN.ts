@@ -121,6 +121,14 @@ const zhCN: ResourceTree = {
     },
     "monthLabel": "{{month}}月",
     "aria": "使用量热区图",
+    "read": {
+      "today": "今天",
+      "output": "输出",
+      "fresh": "新输入",
+      "cache": "缓存",
+      "input": "输入（含缓存）",
+      "profile": "OpenAI 账号（无细分）"
+    }
   },
   "runtime": {"notice": {"codexConfigStillPointedAtVellum": "Codex 的配置仍指向 Vellum。启动 Proxy 后重新启动 Codex App 即可继续使用。", "codexRunning": "Codex 正在运行；请重新启动以载入 Proxy 与模型菜单", "proxyStoppedCodexRestartRequired": "Proxy 已停止并还原设置；请重新启动 Codex 以离开旧的 Proxy／Bridge 连接", "codexRestartDetected": "已检测到 Codex 重新启动；Proxy 与模型菜单已载入", "routesAndCatalogUpdated": "Provider 设置与模型菜单已更改；重新启动 Vellum Proxy 与 Codex 后生效", "catalogRestored": "已还原模型菜单；Codex 需要重新启动", "catalogUpdated": "模型菜单已更新", "enhancedBridgeLost": "Codex 与 Vellum 的连接中断，目前无法发送消息。重新启动 Codex 即可恢复。", "enhancedDesktopRuntimeChanged": "Codex 的连接设置已更改；请重新启动 Codex 以应用", "enhancedLaunchCoreRepaired": "Codex Desktop 已更新内核，Vellum 已自动重启 Proxy 并准备好新的启动配置；请重新启动 Codex（原启动 {{launchId}}）", "enhancedLaunchCoreRepairFailed": "Codex Desktop 更新后，Vellum 无法自动重启 Proxy：{{reason}}。请手动重启 Proxy，再重新启动 Codex。", "officialAccountSwitchNativePlane": "Vellum 的账号切换不会改变 Codex Desktop 自身登录的账号", "enhancedDesktopBridgeReady": "Codex 已重新启动，并已连上 Vellum（启动 {{launchId}}）", "enhancedDesktopBridgeFailed": "Codex 已重新启动，但没有连上 Vellum：{{reason}}", "enhancedDesktopRuntimeNotArmed": "Proxy 已启动，但没有准备好 Codex 与 Vellum 的连接。原因：{{detail}}", "enhancedDesktopBridgeNotObserved": "Codex 已重新打开，但还没有连上 Vellum（启动 {{launchId}}）", "routeHotSwapped": "路由已即时切换", "slotSwitched": "{{slot}} 已切换至 {{model}}", "restartSucceeded": "Codex 已安全重新启动；新的运行时设置已加载", "restartNotDetected": "已发出启动 Codex 的请求，但 5 秒内没有检测到 App；请手动打开", "restartProcessCloseTimedOut": "Codex 未在 {{seconds}} 秒内完全关闭；已取消重新启动。选择「仍要重启」会强制结束 Codex，可能丢失尚未写入磁盘的内容。", "restartProcessStillRunning": "Codex 尚未完全退出（退出代码 {{exitCode}}）；已取消重新启动。选择「仍要重新启动」会强制结束 Codex，可能丢失尚未写入磁盘的内容。", "restartBlockedByActiveRequests_one": "仍有 {{count}} 个请求执行中", "restartBlockedByActiveRequests_other": "仍有 {{count}} 个请求执行中", "restartBlockedByCodexTurn_one": "Codex Desktop 有 {{count}} 个对话正在进行；现在重启会丢失它还没写入磁盘的内容", "restartBlockedByCodexTurn_other": "Codex Desktop 有 {{count}} 个对话正在进行；现在重启会丢失它们还没写入磁盘的内容", "restartBlockedByLifecycle": "Proxy 正在启动、停止或更改设置，请稍后再试", "restartTimedOut": "重启在 3 分钟内没有完成，已放弃；已恢复接受新请求", "restartExecutableMissing": "找不到可验证的 Codex App 执行文件", "restartExecutableInvalid": "Codex App 执行文件不存在或不是绝对路径", "restartUnavailableInPreview": "浏览器预览不会重新启动 Codex", "usageOAuthNotConfigured": "Vellum 尚未配置 OpenAI OAuth；OpenAI 的用量暂以 Proxy 记录推算", "usageProfileUnavailable_one": "{{count}} 个 OpenAI OAuth 账号的 Codex Token 统计暂时无法读取", "usageProfileUnavailable_other": "{{count}} 个 OpenAI OAuth 账号的 Codex Token 统计暂时无法读取", "webSearchDisabledMissingBraveKey": "由于未设置 Brave Search API 密钥，第三方网页搜索已被停用。请在设置中添加密钥以重新启用。"},},
   "settings": {
@@ -191,18 +199,6 @@ const zhCN: ResourceTree = {
       "refresh": "重新查询",
       "empty": "没有要显示的 Provider。到「设置」勾选，或到「模型」新增一家。"
     },
-    "health": {
-      "title": "连接质量",
-      "connectionReuse": "连接复用",
-      "reusing_one": "复用中 · {{count}} 条连接",
-      "reusing_other": "复用中 · {{count}} 条连接",
-      "notReusing": "未复用",
-      "firstByte": "首字延迟",
-      "reasoning": "推理内容",
-      "history": "历史保存",
-      "historyValue_one": "{{days}} 天 · 已加密",
-      "historyValue_other": "{{days}} 天 · 已加密"
-    },
     "headroom": {
       "exceeded": "已超过门槛，下个对话回合将触发压缩",
       "noEstimate": "尚无对话回合可供估算",
@@ -227,7 +223,7 @@ const zhCN: ResourceTree = {
         "consumeReset": { "title": "使用一个 Reset", "confirmLabel": "使用 Reset", "factAccount": "账号", "factEffect": "影响", "effectValue": "这会消耗一笔 Reset 额度，且无法恢复。" }
       },
       "chatgpt": { "title": "ChatGPT 账号", "description": "选择官方模型使用的账号。已发送的请求继续使用原账号；切换成功后创建的新请求使用新账号。Token 通常会自动更新，不需要重新登录。" },
-      "pool": { "strategyLabel": "分配策略", "strategyRank": "按顺序", "strategyBalanced": "智能均衡", "balancedHint": "以数小时为尺度修正累计用量差距，兼顾周与 5 小时上限；缓存热的对话优先留在原账号，只有平衡收益大于重发成本，或缓存转冷且值得移动时才换账号。", "lastSelected": "最近选取：{{account}}。不同对话可能同时使用不同账号。", "selectedLast": "最近选取", "title": "额度池", "onHint": "池里的账号会自动接手；每个账号可以保留一段每周额度。", "offHint": "关闭时维持手动切换，新请求使用你选定的账号。", "rules": "判定规则", "rulesTitle": "额度池判定规则", "rankHint": "左边的编号就是顺序，用 ▲▼ 调整。", "availableThisWeek": "这周还可以自动取用", "availablePercent": "池内这周还可以自动取用 {{value}}%", "stalled": "目前没有通过自动额度判断的账号；发送时仍会尝试有效账号。", "empty": "池是空的。从下面的账号点「加入池」才会开始自动轮替。", "next": "下一个", "standby": "待命", "outside": "未加入池", "pause": "暂停", "resume": "恢复", "add": "加入池", "remove": "移出池", "moveUp": "往前一个顺位", "moveDown": "往后一个顺位", "burnable": "可用 {{value}}%", "atGate": "已到门槛", "gateRead": "门槛 {{floor}}%", "gateLabel": "{{account}} 的每周门槛", "gateValue": "门槛 {{floor}}%，这周剩 {{left}}%", "saveFailed": "无法保存额度池：{{detail}}", "reason": { "paused": "已暂停", "weeklyGate": "每周窗到门槛", "fiveHour": "5 小时窗用完", "missingQuota": "额度数据不全" }, "rule": { "smart": {"title": "智能均衡与缓存", "body": "以数小时为尺度修正各账号累计用量的差距，并持续考虑 5 小时窗口的消耗上限。按周额度与重置时间计算公平消耗速率，以实测有效 token 速率分配新对话，并立即预留负载。每次请求都比较平衡收益与缓存重发成本；缓存热时优先留在原账号，变冷或压缩后可重新分配，两次移动至少间隔 30 分钟。达到周门槛或 5 小时保留量时立即改用其他可用账号。缓存由上游控制；同分时按顺序，无法识别对话时也按顺序。"}, "gate": { "title": "门槛是保留下限", "body": "每周用量到门槛时就停手，门槛以下的额度留给你自己；设成 100% 就完全不交给自动轮替。" }, "fiveHour": { "title": "5 小时窗口只读", "body": "这是上游限流；归零时暂时轮不到，重置后会自动回来。" }, "order": { "title": "顺序由你决定", "body": "编号就是轮替顺序，用 ▲▼ 调整；暂时用不了的账号会被跳过，其余账号的先后不变。" }, "pause": { "title": "暂停与移出", "body": "暂停会保留设置但暂时不用；移出后自动轮替不会再碰它。" }, "reset": { "title": "不自动花掉 Reset", "body": "额度池不会自动消耗 Reset；手动重置后门槛维持原值。" }, "empty": { "title": "自动轮替无可用账号", "body": "池内账号都受限时，会尝试手动选择的账号，并显示上游返回的额度错误。" } } },
+      "pool": { "strategyLabel": "分配策略", "strategyRank": "按顺序", "strategyBalanced": "智能均衡", "balancedHint": "以数小时为尺度修正累计用量差距，兼顾周与 5 小时上限；缓存热的对话优先留在原账号，只有平衡收益大于重发成本，或缓存转冷且值得移动时才换账号。", "lastSelected": "最近选取：{{account}}。不同对话可能同时使用不同账号。", "selectedLast": "最近选取", "title": "额度池", "onHint": "池里的账号会自动接手；每个账号可以保留一段每周额度。", "offHint": "关闭时维持手动切换，新请求使用你选定的账号。门槛可以先设好，开启额度池后就按它挑选账号。", "rules": "判定规则", "rulesTitle": "额度池判定规则", "rankHint": "左边的编号就是顺序，用 ▲▼ 调整。", "availableThisWeek": "这周还可以自动取用", "availablePercent": "池内这周还可以自动取用 {{value}}%", "stalled": "目前没有通过自动额度判断的账号；发送时仍会尝试有效账号。", "empty": "池是空的。从下面的账号点「加入池」才会开始自动接手。", "next": "下一个", "standby": "待命", "outside": "未加入池", "pause": "暂停", "resume": "恢复", "add": "加入池", "remove": "移出池", "moveUp": "往前一个顺位", "moveDown": "往后一个顺位", "burnable": "可用 {{value}}%", "atGate": "已到门槛", "noGate": "无门槛 · 拖动刻度设置", "gateRead": "门槛 {{floor}}%", "gateLabel": "{{account}} 的每周门槛", "gateValue": "门槛 {{floor}}%，这周剩 {{left}}%", "saveFailed": "无法保存额度池：{{detail}}", "reason": { "paused": "已暂停", "weeklyGate": "每周窗到门槛", "fiveHour": "5 小时窗用完", "missingQuota": "额度数据不全" }, "rule": { "smart": {"title": "智能均衡与缓存", "body": "以数小时为尺度修正各账号累计用量的差距，并持续考虑 5 小时窗口的消耗上限。按周额度与重置时间计算公平消耗速率，以实测有效 token 速率分配新对话，并立即预留负载。每次请求都比较平衡收益与缓存重发成本；缓存热时优先留在原账号，变冷或压缩后可重新分配，两次移动至少间隔 30 分钟。达到周门槛或 5 小时保留量时立即改用其他可用账号。缓存由上游控制；同分时按顺序，无法识别对话时也按顺序。"}, "gate": { "title": "门槛是保留下限", "body": "每周用量到门槛时就停手，门槛以下的额度留给你自己；设成 100% 就完全不交给额度池。" }, "fiveHour": { "title": "5 小时窗口只读", "body": "这是上游限流；归零时暂时轮不到，重置后会自动回来。" }, "order": { "title": "顺序由你决定", "body": "编号就是取用顺序，用 ▲▼ 调整；暂时用不了的账号会被跳过，其余账号的先后不变。" }, "pause": { "title": "暂停与移出", "body": "暂停会保留设置但暂时不用；移出后额度池不会再碰它。" }, "reset": { "title": "不自动花掉 Reset", "body": "额度池不会自动消耗 Reset；手动重置后门槛维持原值。" }, "empty": { "title": "额度池没有可用账号", "body": "池内账号都受限时，会尝试手动选择的账号，并显示上游返回的额度错误。" } } },
       "oauth": { "code": "授权码", "loginPage": "登录页面", "browserHint": "浏览器已打开，完成授权后这里会自动更新。", "copied": "授权码已复制", "copyFailed": "复制失败，请手动选择授权码", "copy": "复制授权码", "waiting": "等待授权…", "waitingBrowser": "等待浏览器授权", "login": "登录 ChatGPT", "refreshToken": "更新 Token", "logoutAll": "全部登出" },
       "account": { "active": "使用中", "authenticated": "已登录", "current": "当前账号", "useThis": "改用这个" }, "quota": { "failed": "额度查询失败", "loading": "额度查询中", "retry": "重新查询" }, "reset": { "show": "展开每张 Reset 的到期时间", "hide": "收起每张 Reset 的到期时间", "ledgerTitle": "用量上限重设", "noneUsable": "这个账号没有可用的 Reset。", "untitled": "Reset 额度", "spent": "已用掉", "lapsed": "已过期", "noExpiry": "上游没有给到期时间", "failed": "Reset 查询失败", "loading": "Reset 查询中", "use": "使用重置" },
       "grok": { "title": "Grok 账号", "description": "Grok Build 的新请求会使用当前账号。切换立即生效，进行中的请求不会中途更换账号。", "loginStatus": "登录状态", "browserHint": "官方 Grok CLI 已启动登录流程；完成授权后会自动加入账号。", "loginIncomplete": "官方登录流程尚未完成。", "defaultAccount": "Grok CLI 默认账号", "externalCli": "外部 CLI", "managed": "Vellum 管理", "reauthenticate": "重新验证", "refreshModels": "重新探测 Grok 模型", "unlink": "解除关联", "empty": "目前没有可用的 Grok 账号。", "add": "添加 Grok 账号" },
@@ -248,7 +244,7 @@ const zhCN: ResourceTree = {
     "boot_other": "已启动 {{count}} 次 · PID {{pid}} · 上次启动 {{time}}",
     "bootFirst": "首次启动 · PID {{pid}}",
     "stats": {
-      "total": "累计 Token 数",
+      "total": "累计 Token 数（含缓存）",
       "peak": "Token 峰值",
       "longestRequest": "最长请求时间",
       "currentStreak": "当前连续记录",
