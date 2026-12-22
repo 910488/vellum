@@ -962,7 +962,7 @@ mod tests {
     #[test]
     #[ignore = "probes the installed Codex Desktop core"]
     fn hash_matches_desktop_probe() {
-        let identity = crate::remote::desktop_codex::desktop_identity()
+        let identity = crate::desktop_codex::desktop_identity()
             .expect("no Codex Desktop core installed");
         let surface = ProtocolSurface::probe(Path::new(&identity.binary)).expect("probe");
         assert_eq!(surface.schema_sha256, identity.schema_sha256);
@@ -983,7 +983,7 @@ mod tests {
         let enhanced =
             crate::enhanced_runtime::desktop_manager::packaged_enhanced_executable(&data_root)
                 .expect("no Enhanced core in this build");
-        let identity = crate::remote::desktop_codex::desktop_identity()
+        let identity = crate::desktop_codex::desktop_identity()
             .expect("no Codex Desktop core installed");
         let result = compare(
             &ProtocolSurface::probe(&enhanced).expect("probe enhanced"),

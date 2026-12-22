@@ -430,7 +430,7 @@ pub fn sync_desktop_launch(
     adopt_discovered_official(data_root)?;
     match desktop_launch_desire(proxy_running) {
         DesktopLaunchDesire::Arm => {
-            let official = crate::remote::desktop_codex::desktop_identity()
+            let official = crate::desktop_codex::desktop_identity()
                 .map_err(|error| DesktopRuntimeManagerError::DesktopProbe(error.to_string()))?;
             configure_desktop_runtime(data_root, PathBuf::from(official.binary), true)?;
             prepare_desktop_launch(data_root, routes, models)
@@ -596,7 +596,7 @@ pub(crate) fn sync_proxy_desktop_launch<G>(
     models: &[ModelRoute],
     commit_guard: impl FnOnce() -> Result<G, DesktopRuntimeManagerError>,
 ) -> Result<Option<DesktopRuntimeLaunch>, DesktopRuntimeManagerError> {
-    let official = crate::remote::desktop_codex::desktop_identity()
+    let official = crate::desktop_codex::desktop_identity()
         .map_err(|error| DesktopRuntimeManagerError::DesktopProbe(error.to_string()))?;
     let enhanced = crate::updates::resolve_enhanced_runtime(data_root)
         .map(|runtime| running_identical_core(data_root, &runtime).unwrap_or(runtime.path));
@@ -1229,7 +1229,7 @@ fn enhanced_serves_official(
     let enhanced_hash = format!("sha256:{}", hex_sha256_file(enhanced)?);
     if let Some(signed) = crate::updates::signed_core_identity(data_root, enhanced, &enhanced_hash)
     {
-        let version = crate::remote::desktop_codex::core_version(official)
+        let version = crate::desktop_codex::core_version(official)
             .map_err(|error| DesktopRuntimeManagerError::DesktopProbe(error.to_string()))?;
         return Ok(crate::updates::CompatRange::new(&signed.protocol_compat).matches(&version));
     }
@@ -1381,7 +1381,7 @@ fn adopt_discovered_official(data_root: &Path) -> Result<(), DesktopRuntimeManag
     let Some(mut settings) = read_settings(data_root)? else {
         return Ok(());
     };
-    let Ok(identity) = crate::remote::desktop_codex::desktop_identity() else {
+    let Ok(identity) = crate::desktop_codex::desktop_identity() else {
         return Ok(());
     };
     let discovered = PathBuf::from(&identity.binary);
@@ -1989,7 +1989,7 @@ fn unconfigured_status(data_root: &Path) -> DesktopRuntimeStatus {
             "packaged {BRIDGE_EXECUTABLE_STEM} is missing from this install"
         ));
     }
-    match crate::remote::desktop_codex::desktop_identity() {
+    match crate::desktop_codex::desktop_identity() {
         Ok(identity) => status.official_codex_executable = Some(PathBuf::from(identity.binary)),
         Err(error) => status.blockers.push(error.to_string()),
     }
@@ -2051,7 +2051,7 @@ fn verify_settings(
             });
         }
     }
-    let desktop_identity = crate::remote::desktop_codex::desktop_identity()
+    let desktop_identity = crate::desktop_codex::desktop_identity()
         .map_err(|error| DesktopRuntimeManagerError::DesktopProbe(error.to_string()))?;
     let discovered_official = PathBuf::from(&desktop_identity.binary);
     if canonical(&discovered_official) != canonical(&settings.official_codex_executable) {
