@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import i18n from "i18next";
 import "@/i18n";
 import { App } from "@/App";
@@ -26,6 +26,19 @@ const apiMocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/api", () => ({ api: apiMocks, recordInvokeResult: vi.fn() }));
+
+/* The switcher has its own tests; here only where Today puts it matters. */
+const switcher = vi.hoisted(() => ({ mounts: 0, onRefreshed: null as null | (() => void) }));
+vi.mock("@/components/AccountSwitcher", async () => {
+  const { useEffect } = await import("react");
+  return {
+    AccountSwitcher: ({ onRefreshed }: { onRefreshed?: () => void }) => {
+      switcher.onRefreshed = onRefreshed ?? null;
+      useEffect(() => { switcher.mounts += 1; }, []);
+      return <section data-testid="account-switcher" />;
+    },
+  };
+});
 
 const stopped: ProxyStatus = {
   running: false,
@@ -195,6 +208,59 @@ describe("proxy lifecycle button state", () => {
     fireEvent.click(screen.getByRole("button", { name: i18n.t("today.proxy.start") }));
     await waitFor(() => expect(onProxyChanged).toHaveBeenCalledWith(running));
     expect(await screen.findByText(/failed to refresh/i)).toBeTruthy();
+  });
+
+  it("offers the account switch before the overview is in, and keeps it mounted", async () => {
+    switcher.mounts = 0;
+    const page = (next: Overview | null) => (
+      <Today
+        proxy={running}
+        overview={next}
+        onNavigate={() => {}}
+        onChanged={() => {}}
+        onProxyChanged={() => {}}
+        refreshVersion={0}
+        onRefreshComplete={() => {}}
+        active
+      />
+    );
+    const { rerender } = render(page(null));
+    expect(screen.getByTestId("account-switcher")).toBeTruthy();
+
+    rerender(page(overview));
+    expect(await screen.findByText(i18n.t("today.providers.empty"))).toBeTruthy();
+    expect(screen.getByTestId("account-switcher")).toBeTruthy();
+    expect(switcher.mounts).toBe(1);
+  });
+
+  it("finishes a refresh once both the page and the accounts are back", async () => {
+    let finishPage: (value: unknown[]) => void = () => {};
+    const onRefreshComplete = vi.fn();
+    const page = (refreshVersion: number) => (
+      <Today
+        proxy={running}
+        overview={overview}
+        onNavigate={() => {}}
+        onChanged={() => {}}
+        onProxyChanged={() => {}}
+        refreshVersion={refreshVersion}
+        onRefreshComplete={onRefreshComplete}
+        active
+      />
+    );
+    const { rerender } = render(page(0));
+    await screen.findByText(i18n.t("today.providers.empty"));
+
+    apiMocks.getProviderOverviews.mockImplementation(
+      () => new Promise((resolve) => { finishPage = resolve; }),
+    );
+    rerender(page(1));
+    act(() => switcher.onRefreshed?.());
+    expect(onRefreshComplete).not.toHaveBeenCalled();
+
+    await act(async () => finishPage([]));
+    await waitFor(() => expect(onRefreshComplete).toHaveBeenCalledWith(1));
+    expect(onRefreshComplete).toHaveBeenCalledTimes(1);
   });
 
   it("does not present the selected default model as one the user has used", async () => {

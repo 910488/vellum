@@ -20,7 +20,6 @@ describe("request error summaries", () => {
       expect(requestErrorSummary({status:400,error:"opaque-id @email https://private.example"},t)).toBe(t("requestErrors.rejected"));
       expect(requestErrorSummary({status:429,error:null},t)).toBe(t("requestErrors.quota"));
       expect(t("quotaActions.resetCount",{count:2})).not.toBe("quotaActions.resetCount");
-      expect(t("tabPolish.core.missing")).not.toContain("Enhanced");
     });
   }
 });

@@ -277,7 +277,7 @@ describe("Models screen Effort probe status", () => {
     renderModels();
     await screen.findByRole("slider");
     expect(screen.queryByText(t("models.ui.pool.reason.missingQuota"))).toBeNull();
-    expect(screen.queryByTitle(t("models.ui.fiveHour.autoHint"))).toBeNull();
+    expect(screen.queryByTitle(t("quotaActions.fiveHourHint"))).toBeNull();
     expect(screen.getAllByRole("progressbar").some((meter) => meter.getAttribute("aria-valuenow") === "100")).toBe(true);
   });
 

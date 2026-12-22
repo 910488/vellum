@@ -19,6 +19,7 @@ import {
   quotaUnavailableReason,
   supportsQuota,
 } from "@/lib/vocabulary";
+import { AccountSwitcher } from "@/components/AccountSwitcher";
 import { Sparkline } from "@/components/Sparkline";
 import { Btn, Cap, Card, Empty, Meter, Metric, Row, Rows, State, Tray } from "@/components/ui";
 import type {
@@ -69,6 +70,16 @@ export function Today({
   const [askedAt, setAskedAt] = useState<Record<string, number>>({});
   const [sessions, setSessions] = useState<SessionStatus[]>([]);
   const loadGeneration = useRef(0);
+  /* 重新整理要等兩邊都回來：這頁自己的資料，和帳號卡片的額度。 */
+  const refreshParts = useRef<{ version: number; done: Set<string> }>({ version: 0, done: new Set() });
+  const markRefreshed = useCallback((part: "page" | "accounts") => {
+    if (refreshVersion <= 0) return;
+    if (refreshParts.current.version !== refreshVersion) {
+      refreshParts.current = { version: refreshVersion, done: new Set() };
+    }
+    refreshParts.current.done.add(part);
+    if (refreshParts.current.done.size === 2) onRefreshComplete(refreshVersion);
+  }, [onRefreshComplete, refreshVersion]);
 
   useEffect(() => {
     let cancelled = false;
@@ -128,8 +139,8 @@ export function Today({
           ? t("today.errors.partialRefresh", { detail: failures.map((failure) => String(failure.reason)).join(t("common.listSeparator")) })
           : null,
       );
-      if (forceRefresh && refreshVersion > 0) onRefreshComplete(refreshVersion);
-  }, [onRefreshComplete, refreshVersion, t]);
+      if (forceRefresh) markRefreshed("page");
+  }, [markRefreshed, t]);
 
   useEffect(() => {
     void load(refreshVersion > 0);
@@ -167,12 +178,27 @@ export function Today({
     };
   }, [routeId, routeModel, refreshVersion]);
 
+  /* 換帳號是最常來這頁做的事，所以放最上面，也不等總覽問完上游。
+     key 讓它在總覽到了、整頁換版面時留在原地，不會重新掛載。 */
+  const accounts = (
+    <AccountSwitcher
+      key="accounts"
+      active={active}
+      proxyRunning={proxy?.running ?? false}
+      refreshVersion={refreshVersion}
+      onRefreshed={() => markRefreshed("accounts")}
+      onChanged={onChanged}
+      onManage={() => onNavigate("models")}
+    />
+  );
+
   if (!overview) {
     return (
       <>
         <div className="canvas__head">
           <h2 className="canvas__title">{t("today.title")}</h2>
         </div>
+        {accounts}
         <Card>
           <Empty>{t("today.loading")}</Empty>
         </Card>
@@ -315,6 +341,8 @@ export function Today({
       ) : null}
 
       {error ? <p className="note">{error}</p> : null}
+
+      {accounts}
 
       {/* 階段 2：三個數字移到第一屏。
           它們是這頁存在的理由 —— 以前被 Provider 卡推到第二屏，等於要捲動
