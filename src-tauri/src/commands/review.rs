@@ -119,8 +119,6 @@ pub fn set_review_settings(
     state: State<'_, AppState>,
 ) -> AppResult<ReviewSettingsUpdate> {
     let canonical = state.set_review_settings(settings)?;
-    let remote_hosts_pending_reapply =
-        crate::remote::deployment::count_hosts_pending_review_reapply(&state) as u32;
     Ok(ReviewSettingsUpdate {
         settings: canonical,
         // The shared runtime always re-reads Auto Review policy from
@@ -128,7 +126,8 @@ pub fn set_review_settings(
         // so this is never provisional — the very next local Guardian
         // request already sees it, with no proxy restart.
         local_applied: true,
-        remote_hosts_pending_reapply,
+        // No other host carries a copy of this policy.
+        remote_hosts_pending_reapply: 0,
     })
 }
 

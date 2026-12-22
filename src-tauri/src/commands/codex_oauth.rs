@@ -225,9 +225,6 @@ pub async fn set_default_codex_oauth_account(
             "officialAccountSwitchNativePlane",
         ));
     }
-    // Remote Control identity is a per-host role binding. Changing the local
-    // model-routing default must not silently change a remote daemon's login;
-    // Remote Manager exposes that choice explicitly.
     Ok(selected)
 }
 

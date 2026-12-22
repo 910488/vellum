@@ -19,13 +19,11 @@ These locations own the current behavior:
 | Compaction engine (Codex Local Compact 0.150 port) and its upstream provenance | `crates/vellum-proxy-runtime/src/codex_local_v0_150.rs`, `third_party/codex-0.150/PROVENANCE.md` |
 | Desktop proxy lifecycle and Enhanced Runtime orchestration | `src-tauri/src/commands/proxy.rs`, `src-tauri/src/enhanced_runtime/` |
 | Desktop HTTP and WebSocket bridge | `src-tauri/src/proxy.rs`, `src-tauri/src/proxy_runtime_bridge.rs` |
-| Remote deployment and daemon wiring | `src-tauri/src/remote/`, `crates/vellum-proxy-runtime/src/runtime.rs` |
 | Provider configuration and UI | `src/`, `src-tauri/src/commands/` |
 | Cross-provider evaluation gates | `evals/` and `evals/README.md` |
 
 `proxy_legacy.rs` is not the authority for shared behavior. A fix needed by
-Desktop, the headless daemon, or a bundled remote image belongs in
-`vellum-proxy-runtime`.
+Desktop belongs in `vellum-proxy-runtime`.
 
 ## Execution planes
 
@@ -660,7 +658,7 @@ Continuation state has an owner:
 Desktop Enhanced Runtime leaves routine conversation compaction to Codex. The
 proxy must not intercept or redirect Official `compaction_trigger` traffic.
 
-Remote and evaluation flows that do not have the same Codex-owned lifecycle may
+Evaluation flows that do not have the same Codex-owned lifecycle may
 use the canonical checkpoint pipeline in `vellum-proxy-runtime`. Vellum owns
 checkpoint assembly: a summarizer may return prose, and provider output is not
 required to be perfect JSON. The runtime validates, bounds, and assembles the
@@ -702,11 +700,6 @@ advertises is what decides who compacts:
 - Desktop publishes `context_window` and no `auto_compact_token_limit`, so
   Codex derives its own threshold and compacts the thread locally. This is the
   Enhanced Runtime path and the reason the local proxy is a gateway here.
-- A remote-managed Codex is published an explicit `auto_compact_token_limit`
-  derived from the deployed threshold, and its `compaction_trigger` reaches the
-  runtime, which compacts with the engine above.
-- A model with no policy in an opted-in projection omits `context_window` as
-  well, or Codex would schedule against its own fallback threshold.
 
 `features.auto_compaction` is not a Codex feature flag -- current Codex answers
 that name with "Unknown feature flag" -- so it is never written. The catalog is
@@ -783,7 +776,7 @@ deadline.
 Trajectory loop detection is diagnostic only. Repeated tool calls, identical
 tool results, or a long sequence of tool exchanges must not inject loop-guard
 instructions, remove the available tools, force a final answer, or reject a
-later continuation. This applies to Desktop and remote proxy execution alike.
+later continuation.
 Independent task-recovery policies and transport/resource limits keep their
 own contracts; trajectory observations do not escalate into execution control.
 
@@ -947,33 +940,10 @@ provider turns.
 UI summaries may abbreviate token values with `K` and `B`, but stored
 accounting retains exact values.
 
-## Remote boundary
+## Discovery
 
-Remote deployment packages the same shared proxy runtime; it is not a separate
-protocol implementation. A remote image may add transport, supervision, and
-deployment concerns, but provider routing, portability, streaming, error,
-continuation, and canonical-checkpoint behavior remain owned by
-`vellum-proxy-runtime`.
-
-Generated payloads under `src-tauri/resources/remote` are build artifacts.
-Never hand-edit them. Build scripts must derive them from the current source,
-and release validation must use a source-fingerprinted fresh image.
-
-Remote control and Desktop discovery must refer to the actual running task and
-effective Codex home. Do not infer availability from a second runtime database
-or a stale generated payload.
-
-Remote identity keeps two roles distinct:
-
-- the control account owns the Codex daemon, tasks, approvals, pairing, and
-  session authority; and
-- an optional Vellum-managed execution account changes only provider
-  authorization.
-
-Selecting an execution account must not rewrite the control account's
-`CODEX_HOME/auth.json`, restart its daemon, or change task ownership. Remote
-surfaces expose only bounded display identity and hashes, never tokens, raw
-credential data, or upstream bodies.
+Remote Control and Desktop discovery must refer to the actual running task and
+effective Codex home. Do not infer availability from a second runtime database.
 
 ## Change checklist
 
@@ -987,13 +957,11 @@ For changes covered by this contract:
 6. Run the relevant cross-provider continuation/compaction eval gate when that
    behavior changed.
 7. Run `git diff --check`.
-8. For release or remote-image work, follow `BUILDING.md`; do not treat a
+8. For release work, follow `BUILDING.md`; do not treat a
    development server as release validation.
 
 Detailed design, operations, and acceptance evidence belong in:
 
 - `docs/enhanced-runtime-mvp.md`
-- `docs/remote-proxy-manager.md`
-- `docs/remote-acceptance.md`
 - `evals/README.md`
 - `BUILDING.md`

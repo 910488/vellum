@@ -41,7 +41,6 @@ fn selection_is_highest_compatible_not_publish_order() {
             arch: "x64",
             installed_desktop: "0.2.9",
             bridge_api: "1.0.0",
-            remote_protocol: "3.0.0",
         },
     )
     .is_none());

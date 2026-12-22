@@ -387,29 +387,6 @@ impl CodexOAuthManager {
             .and_then(|guard| guard.clone())
     }
 
-    /// Identity only — never a token — for the blocking remote commands, which
-    /// run outside the async runtime and cannot await the store. Ordered by
-    /// account id so a pairing inventory presents the same rows in the same
-    /// places on every refresh. An empty result means the lock was held, not
-    /// that there are no accounts, so callers must not read it as "signed out".
-    pub fn peek_accounts(&self) -> Vec<(String, Option<String>, Option<String>)> {
-        let Ok(accounts) = self.accounts.try_read() else {
-            return Vec::new();
-        };
-        let mut listed: Vec<(String, Option<String>, Option<String>)> = accounts
-            .values()
-            .map(|account| {
-                (
-                    account.account_id.clone(),
-                    account.email.clone(),
-                    account.workspace_name.clone(),
-                )
-            })
-            .collect();
-        listed.sort_by(|left, right| left.0.cmp(&right.0));
-        listed
-    }
-
     pub async fn start_device_flow(&self) -> Result<DeviceLogin, OAuthError> {
         let response = self
             .client
@@ -2197,26 +2174,6 @@ fn quota_pool_observation_at(
             }),
         ),
     })
-}
-
-/// Read only the account identity from Codex Desktop's native auth file.
-/// Token material never leaves this function. Older files that lack the
-/// explicit account field fall back to the access-token identity claim.
-pub(crate) fn native_codex_account_id(auth_path: &Path) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(auth_path).ok()?).ok()?;
-    value
-        .pointer("/tokens/access_token")
-        .and_then(serde_json::Value::as_str)
-        .and_then(vellum_proxy_runtime::chatgpt_identity_from_jwt)
-        .map(|identity| identity.credential_id)
-        .or_else(|| {
-            value
-                .pointer("/tokens/account_id")
-                .or_else(|| value.pointer("/tokens/accountId"))
-                .and_then(serde_json::Value::as_str)
-                .filter(|account| !account.trim().is_empty())
-                .map(str::to_owned)
-        })
 }
 
 fn fallback_default_id(accounts: &HashMap<String, AccountMetadata>) -> Option<String> {
@@ -4482,27 +4439,5 @@ mod tests {
         )
         .unwrap();
         assert!(!String::from_utf8_lossy(&encrypted).contains("refresh-secret"));
-    }
-
-    #[test]
-    fn native_codex_identity_reader_returns_no_token_material() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("auth.json");
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({
-                "tokens": {
-                    "account_id": "acct-native",
-                    "access_token": "secret-access",
-                    "refresh_token": "secret-refresh"
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            native_codex_account_id(&path).as_deref(),
-            Some("acct-native")
-        );
     }
 }

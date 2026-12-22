@@ -4,7 +4,7 @@ import { assertionAfterAction } from "./assert-after-action.mjs";
 export { assertionAfterAction };
 
 /**
- * A desktop/live/remote case may PASS only after its named control is driven
+ * A desktop/live case may PASS only after its named control is driven
  * AND a case-specific assertion succeeds. Clicking the tab because `control`
  * is missing is forbidden.
  */

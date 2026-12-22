@@ -2,7 +2,7 @@
  * Writes update-manifest.json covering real release assets.
  * Signing happens separately so the raw bytes are what Ed25519 covers.
  * An empty assets array is a hard error: that signature would not bind
- * any installer / remote package / core archive.
+ * any installer or core archive.
  */
 import { createHash } from "node:crypto";
 import {
@@ -124,7 +124,7 @@ const assets = files
   })
   .sort((a, b) => a.name.localeCompare(b.name));
 
-const version = tag.replace(/^(desktop|remote|core)-v/, "");
+const version = tag.replace(/^(desktop|core)-v/, "");
 const manifest = {
   // Existing desktop installations understand schema 1. Core is the only
   // component that needs the schema-2 signed runnable tree.
@@ -139,6 +139,8 @@ const manifest = {
   releaseNotes: process.env.RELEASE_NOTES ?? null,
   minDesktopVersion: "0.2.0",
   bridgeApiCompat: ">=1.0.0 <2.0.0",
+  // Not read by current desktops, but installed versions up to 0.2.11 reject
+  // a manifest without it.
   remoteProtocolCompat: ">=3 <5",
   dataFormat: {
     compatible: true,

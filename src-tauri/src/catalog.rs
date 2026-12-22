@@ -3,18 +3,8 @@ use crate::harness::{self, HarnessProfile};
 use crate::model::{ModelRoute, ProviderKind, ReasoningEffortTransport, Route};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
-use vellum_proxy_runtime::config::RuntimeCompactionPolicy;
-
-/// Per-model Codex-native auto-compact policy, keyed by catalog slug
-/// (`ModelRoute::catalog_id`). Built by callers that have `AppState` (the
-/// only place the resolved global/route compaction policy lives) and passed
-/// through to catalog generation so `auto_compact_token_limit` reflects the
-/// same threshold Vellum would otherwise gate on. Absent entries (including
-/// every Grok route in this pass — see docs/protocol-source-of-truth.md)
-/// leave the field unset, matching today's stripped-on-projection behavior.
-pub type CompactionPolicyBySlug = HashMap<String, RuntimeCompactionPolicy>;
 
 pub(crate) const DEFAULT_CONTEXT_WINDOW: u64 = 121_600;
 
@@ -136,80 +126,14 @@ const OFFICIAL_ONLY_CATALOG_FIELDS: &[&str] = &[
     "default_reasoning_level",
 ];
 
-/// Whether the caller has opted into per-model compaction-aware catalog
-/// generation, and if so, this model's resolved policy (if any).
-///
-/// `NotOptedIn` covers Desktop's Enhanced Runtime projection as well as tests,
-/// eval fixtures, and callers re-deriving an already-known catalog through
-/// `catalog_json`/`catalog_json_with_official` without a compaction map
-/// (`compaction_policies: None`). That path publishes `context_window` for
-/// Codex's usage meter and native local compaction, while never publishing a
-/// Vellum-authored `auto_compact_token_limit`.
-///
-/// `OptedIn(policy)` covers remote-managed Codex catalog projection. Codex
-/// derives its own 90%-of-`context_window` auto-compact threshold whenever
-/// `auto_compact_token_limit` is absent but the model still advertises a
-/// `context_window` — there is no schema field that lets a model opt out of
-/// scheduling while keeping its context window visible. So a model with no
-/// policy in the map (for example a remote Grok route) or an
-/// explicitly disabled one omits `context_window`/`max_context_window`
-/// alongside the limit, or Codex would schedule against its own fallback
-/// threshold instead. The route's own context window is unaffected: only
-/// what remote Codex's catalog advertises for that model's auto-compact meter
-/// is withheld. Desktop does not use this mode because its non-OpenAI Vellum
-/// provider selects native local compaction.
-#[derive(Clone, Copy)]
-enum CompactionProjection<'a> {
-    NotOptedIn,
-    OptedIn(Option<&'a RuntimeCompactionPolicy>),
-}
-
-impl CompactionProjection<'_> {
-    fn from_map<'a>(
-        compaction_policies: Option<&'a CompactionPolicyBySlug>,
-        catalog_id: &str,
-    ) -> CompactionProjection<'a> {
-        match compaction_policies {
-            Some(map) => CompactionProjection::OptedIn(map.get(catalog_id)),
-            None => CompactionProjection::NotOptedIn,
-        }
-    }
-
-    /// Resolves to `(publish_context_window, auto_compact_token_limit)`.
-    fn resolve(self, context: u64) -> (bool, Option<u64>) {
-        match self {
-            CompactionProjection::NotOptedIn => (true, None),
-            CompactionProjection::OptedIn(policy) => {
-                let limit = policy.and_then(|policy| policy.auto_compact_token_limit(context));
-                (limit.is_some(), limit)
-            }
-        }
-    }
-}
-
-fn apply_context_and_compact_limit(
-    object: &mut serde_json::Map<String, Value>,
-    context: u64,
-    projection: CompactionProjection<'_>,
-) {
-    let (publish_context, limit) = projection.resolve(context);
-    if publish_context {
-        object.insert("context_window".into(), json!(context));
-        object.insert("max_context_window".into(), json!(context));
-        object.insert("effective_context_window_percent".into(), json!(95));
-    } else {
-        object.remove("context_window");
-        object.remove("max_context_window");
-        object.remove("effective_context_window_percent");
-    }
-    match limit {
-        Some(limit) => {
-            object.insert("auto_compact_token_limit".into(), json!(limit));
-        }
-        None => {
-            object.remove("auto_compact_token_limit");
-        }
-    }
+/// Publishes a third-party entry's context window for Codex's usage meter and
+/// its native local compaction. Vellum never authors an
+/// `auto_compact_token_limit`: Codex schedules compaction from the window.
+fn apply_context_window(object: &mut serde_json::Map<String, Value>, context: u64) {
+    object.insert("context_window".into(), json!(context));
+    object.insert("max_context_window".into(), json!(context));
+    object.insert("effective_context_window_percent".into(), json!(95));
+    object.remove("auto_compact_token_limit");
 }
 
 /// Codex reads this list to decide whether the attachment button is offered for
@@ -280,7 +204,6 @@ fn third_party_catalog_entry(
     model: &ModelRoute,
     priority: usize,
     profile: &HarnessProfile,
-    compaction_projection: CompactionProjection<'_>,
 ) -> Value {
     let context = model
         .context_window
@@ -364,18 +287,7 @@ fn third_party_catalog_entry(
     object.insert("upgrade".into(), Value::Null);
     object.insert("visibility".into(), json!("list"));
     object.insert("supported_in_api".into(), json!(true));
-    // Codex-native auto-compact scheduling (see
-    // docs/protocol-source-of-truth.md): Vellum computes an absolute token
-    // limit from the route's Canonical threshold/reserves and publishes it
-    // per-model, rather than rewriting requests itself once Codex crosses
-    // the line. See `CompactionProjection` for what gets omitted and why.
-    if let (_, Some(limit)) = compaction_projection.resolve(context) {
-        log::info!(
-            "[Compaction] catalog auto_compact_token_limit published: model={} limit={limit} context_window={context}",
-            model.catalog_id
-        );
-    }
-    apply_context_and_compact_limit(object, context, compaction_projection);
+    apply_context_window(object, context);
     apply_codex_catalog_schema_defaults(object, profile);
     if model.wire == crate::model::WireFormat::Chat {
         apply_chat_proxy_catalog_profile(object);
@@ -669,20 +581,6 @@ pub fn catalog_json(routes: &[Route]) -> Value {
 }
 
 pub fn catalog_json_with_official(routes: &[Route], official_catalog: Option<&Value>) -> Value {
-    catalog_json_with_official_and_compaction(routes, official_catalog, None)
-}
-
-/// Same as [`catalog_json_with_official`], but projects `auto_compact_token_limit`
-/// onto third-party entries from `compaction_policies` (keyed by catalog slug).
-/// The only real "publish to Codex" call sites (local proxy startup, the
-/// runtime HTTP catalog snapshot, remote desired-state) should call this with
-/// a resolved policy map; everything else (tests, eval fixtures) keeps the
-/// `None` behavior above unchanged.
-pub fn catalog_json_with_official_and_compaction(
-    routes: &[Route],
-    official_catalog: Option<&Value>,
-    compaction_policies: Option<&CompactionPolicyBySlug>,
-) -> Value {
     let mut output = official_catalog.cloned().unwrap_or_else(|| json!({}));
     let mut models = official_catalog
         .and_then(|value| value.get("models"))
@@ -701,8 +599,7 @@ pub fn catalog_json_with_official_and_compaction(
         .enumerate()
         .map(|(priority, model)| {
             let profile = profile_for(routes, &model);
-            let projection = CompactionProjection::from_map(compaction_policies, &model.catalog_id);
-            third_party_catalog_entry(&model, 1000 + priority, &profile, projection)
+            third_party_catalog_entry(&model, 1000 + priority, &profile)
         })
         .collect::<Vec<_>>();
     for model in generated {
@@ -844,28 +741,7 @@ pub fn write_catalog_with_model_routes_and_search(
     routes: &[Route],
     model_routes: &[ModelRoute],
     official_cache_path: Option<&Path>,
-    search_tool_available: bool,
-) -> AppResult<()> {
-    write_catalog_with_model_routes_and_search_and_compaction(
-        path,
-        routes,
-        model_routes,
-        official_cache_path,
-        search_tool_available,
-        None,
-    )
-}
-
-/// Same as [`write_catalog_with_model_routes_and_search`], but projects
-/// `auto_compact_token_limit` from `compaction_policies` (keyed by catalog
-/// slug) onto every third-party entry it writes or patches.
-pub fn write_catalog_with_model_routes_and_search_and_compaction(
-    path: &Path,
-    routes: &[Route],
-    model_routes: &[ModelRoute],
-    official_cache_path: Option<&Path>,
     _search_tool_available: bool,
-    compaction_policies: Option<&CompactionPolicyBySlug>,
 ) -> AppResult<()> {
     let official = official_cache_path.and_then(read_official_catalog);
     let official_slugs = official
@@ -876,8 +752,7 @@ pub fn write_catalog_with_model_routes_and_search_and_compaction(
         .flatten()
         .filter_map(|model| model.get("slug").and_then(Value::as_str).map(str::to_owned))
         .collect::<HashSet<_>>();
-    let mut value =
-        catalog_json_with_official_and_compaction(routes, official.as_ref(), compaction_policies);
+    let mut value = catalog_json_with_official(routes, official.as_ref());
     let models = value
         .get_mut("models")
         .and_then(Value::as_array_mut)
@@ -892,7 +767,6 @@ pub fn write_catalog_with_model_routes_and_search_and_compaction(
             .context_window
             .filter(|window| *window > 0)
             .unwrap_or(DEFAULT_CONTEXT_WINDOW);
-        let projection = CompactionProjection::from_map(compaction_policies, &model.catalog_id);
         // Never mutate Official cache entries: context windows and percentages
         // must round-trip byte-for-byte from Codex's own catalog.
         if official_slugs.contains(&model.catalog_id) {
@@ -902,17 +776,14 @@ pub fn write_catalog_with_model_routes_and_search_and_compaction(
             entry.get("slug").and_then(Value::as_str) == Some(model.catalog_id.as_str())
         }) {
             // ModelRoute is authoritative for third-party context overrides.
-            // The generated entry's limit was computed against the old
-            // context window; recompute so it stays consistent with the
-            // override instead of silently going stale.
             if let Some(object) = existing.as_object_mut() {
-                apply_context_and_compact_limit(object, context, projection);
+                apply_context_window(object, context);
             }
             continue;
         }
         seen.insert(model.catalog_id.clone());
         let profile = profile_for(routes, model);
-        let entry = third_party_catalog_entry(model, 2000 + priority, &profile, projection);
+        let entry = third_party_catalog_entry(model, 2000 + priority, &profile);
         models.push(entry);
     }
     ensure_catalog_ready_for_codex(&mut value)?;
@@ -1274,18 +1145,8 @@ mod tests {
         assert_eq!(models.len(), 1);
         models[0].context_window = Some(300_000);
         let catalog_id = models[0].catalog_id.clone();
-        let mut policies = CompactionPolicyBySlug::new();
-        policies.insert(catalog_id.clone(), RuntimeCompactionPolicy::default());
 
-        write_catalog_with_model_routes_and_search_and_compaction(
-            &path,
-            &[third],
-            &models,
-            None,
-            false,
-            Some(&policies),
-        )
-        .unwrap();
+        write_catalog_with_model_routes_and_search(&path, &[third], &models, None, false).unwrap();
 
         let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let entry = value["models"]
@@ -1300,50 +1161,6 @@ mod tests {
             entry["supports_search_tool"], true,
             "disabling Brave search must not disable deferred tool discovery"
         );
-    }
-
-    /// Grok is manual-`/compact`-only (see docs/protocol-source-of-truth.md):
-    /// no `compaction_policies` entry is ever built for it. Codex derives its
-    /// own 90%-of-`context_window` auto-compact threshold whenever a model
-    /// still advertises a context window, even with no explicit limit — so a
-    /// context override reaching the catalog for Grok would silently turn
-    /// scheduling back on. The context override must be dropped along with
-    /// the limit, not just the limit.
-    #[test]
-    fn writer_omits_context_window_for_a_grok_entry_despite_a_route_context_override() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("catalog.json");
-        let grok = route(ProviderKind::GrokCli, "grok-cli", "grok-4.5");
-        let mut models = model_routes(std::slice::from_ref(&grok));
-        assert_eq!(models.len(), 1);
-        models[0].context_window = Some(300_000);
-        let catalog_id = models[0].catalog_id.clone();
-        // Remote's projection never inserts a Grok entry (see
-        // docs/protocol-source-of-truth.md) — an opted-in, Grok-less map is
-        // what the one remaining opted-in call site produces. Desktop opts out
-        // entirely and is covered by the `NotOptedIn` cases above.
-        let policies = CompactionPolicyBySlug::new();
-
-        write_catalog_with_model_routes_and_search_and_compaction(
-            &path,
-            &[grok],
-            &models,
-            None,
-            false,
-            Some(&policies),
-        )
-        .unwrap();
-
-        let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let entry = value["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|model| model["slug"] == catalog_id)
-            .unwrap();
-        assert!(entry.get("context_window").is_none());
-        assert!(entry.get("max_context_window").is_none());
-        assert!(entry.get("auto_compact_token_limit").is_none());
     }
 
     #[test]
@@ -1644,10 +1461,6 @@ mod tests {
 
     #[test]
     fn third_party_catalog_omits_auto_compact_token_limit_without_a_policy() {
-        // `catalog_json`/`catalog_json_with_official` (no compaction map) must
-        // keep today's behavior: every existing caller (tests, eval fixtures,
-        // commands that only re-derive an already-known catalog) is unaffected
-        // until it opts in via `catalog_json_with_official_and_compaction`.
         let value = catalog_json(&[route(
             ProviderKind::OpenAiCompatible,
             "third",
@@ -1656,44 +1469,13 @@ mod tests {
         assert!(value["models"][0].get("auto_compact_token_limit").is_none());
         assert!(
             value["models"][0].get("context_window").is_some(),
-            "a caller that never opted into compaction_policies must keep \
-             publishing context_window exactly as before"
+            "Codex needs the window for its usage meter and local compaction"
         );
     }
 
     #[test]
-    fn third_party_catalog_projects_auto_compact_token_limit_from_policy() {
-        let third = route(ProviderKind::OpenAiCompatible, "third", "local-model");
-        let catalog_id = model_routes_with_official_catalog(std::slice::from_ref(&third), None)[0]
-            .catalog_id
-            .clone();
-        let mut policies = CompactionPolicyBySlug::new();
-        policies.insert(
-            catalog_id.clone(),
-            RuntimeCompactionPolicy {
-                threshold_percent: 60,
-                output_reserve_tokens: 1_000,
-                tool_reserve_tokens: 2_000,
-                grok_threshold_percent: None,
-            },
-        );
-        let value = catalog_json_with_official_and_compaction(&[third], None, Some(&policies));
-        let entry = value["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|model| model["slug"] == catalog_id)
-            .unwrap();
-        let context = entry["context_window"].as_u64().unwrap();
-        let expected = context * 60 / 100 - 3_000;
-        assert_eq!(entry["auto_compact_token_limit"], json!(expected));
-    }
-
-    #[test]
-    fn official_catalog_never_receives_a_projected_auto_compact_token_limit() {
-        // Official is native passthrough; Vellum must never author this field
-        // for an Official entry even if a policy happens to be keyed by its
-        // slug (it never should be, but the strip must not depend on that).
+    fn official_catalog_keeps_its_own_auto_compact_token_limit() {
+        // Official is native passthrough; Vellum never rewrites this field.
         let official = json!({
             "models": [{
                 "slug": "gpt-official",
@@ -1701,10 +1483,7 @@ mod tests {
                 "base_instructions": "official"
             }]
         });
-        let mut policies = CompactionPolicyBySlug::new();
-        policies.insert("gpt-official".into(), RuntimeCompactionPolicy::default());
-        let value =
-            catalog_json_with_official_and_compaction(&[], Some(&official), Some(&policies));
+        let value = catalog_json_with_official(&[], Some(&official));
         assert_eq!(value["models"][0]["auto_compact_token_limit"], 180_000);
     }
 

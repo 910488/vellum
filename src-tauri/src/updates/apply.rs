@@ -58,52 +58,6 @@ pub struct IdleEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteIdleInput {
-    pub policy_enabled: bool,
-    pub evidence: IdleEvidence,
-}
-
-pub fn remote_idle_decision(input: &RemoteIdleInput) -> ApplyDecision {
-    if !input.policy_enabled {
-        return ApplyDecision::Wait {
-            reason: "hostPolicyOff".into(),
-        };
-    }
-    if !input.evidence.observation_fresh {
-        return ApplyDecision::Wait {
-            reason: "staleObservation".into(),
-        };
-    }
-    if input.evidence.unknown_work {
-        return ApplyDecision::Refuse {
-            reason: "unknownWork".into(),
-        };
-    }
-    // Heartbeat expiry is connectivity, not idle.
-    if input.evidence.heartbeat_expired && !input.evidence.observation_fresh {
-        return ApplyDecision::Wait {
-            reason: "heartbeatExpiredIsNotIdle".into(),
-        };
-    }
-    if input.evidence.heartbeat_expired {
-        return ApplyDecision::Refuse {
-            reason: "heartbeatExpiredIsNotIdle".into(),
-        };
-    }
-    if !input.evidence.proxy_idle
-        || !input.evidence.native_sessions_idle
-        || !input.evidence.tools_idle
-        || !input.evidence.approvals_idle
-        || input.evidence.open_turns > 0
-    {
-        return ApplyDecision::Wait {
-            reason: "notIdle".into(),
-        };
-    }
-    ApplyDecision::Allow
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorePromoteInput {
     pub pending_verified: bool,
     pub bridge_compatible: bool,
@@ -182,18 +136,9 @@ pub fn idle_handoff_decision(enabled: bool, evidence: &IdleEvidence) -> ApplyDec
     }
 }
 
-pub fn wait_kind_for(component: super::UpdateComponent) -> super::machine::WaitKind {
-    match component {
-        super::UpdateComponent::Desktop => super::machine::WaitKind::Restart,
-        super::UpdateComponent::Remote => super::machine::WaitKind::Idle,
-        super::UpdateComponent::Core => super::machine::WaitKind::Restart,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::updates::UpdateComponent;
 
     #[test]
     fn open_ui_never_auto_closes_for_desktop() {
@@ -225,61 +170,6 @@ mod tests {
                 reason: "observationUnavailable".into()
             }
         );
-    }
-
-    #[test]
-    fn heartbeat_expiry_is_not_remote_idle() {
-        let decision = remote_idle_decision(&RemoteIdleInput {
-            policy_enabled: true,
-            evidence: IdleEvidence {
-                proxy_idle: true,
-                native_sessions_idle: true,
-                tools_idle: true,
-                approvals_idle: true,
-                heartbeat_expired: true,
-                observation_fresh: true,
-                unknown_work: false,
-                open_turns: 0,
-                durable_handoff_ready: None,
-            },
-        });
-        assert_eq!(
-            decision,
-            ApplyDecision::Refuse {
-                reason: "heartbeatExpiredIsNotIdle".into()
-            }
-        );
-    }
-
-    #[test]
-    fn new_turn_or_approval_blocks_remote() {
-        let mut evidence = IdleEvidence {
-            proxy_idle: true,
-            native_sessions_idle: true,
-            tools_idle: true,
-            approvals_idle: false,
-            heartbeat_expired: false,
-            observation_fresh: true,
-            unknown_work: false,
-            open_turns: 0,
-            durable_handoff_ready: None,
-        };
-        assert!(matches!(
-            remote_idle_decision(&RemoteIdleInput {
-                policy_enabled: true,
-                evidence: evidence.clone(),
-            }),
-            ApplyDecision::Wait { .. }
-        ));
-        evidence.approvals_idle = true;
-        evidence.open_turns = 1;
-        assert!(matches!(
-            remote_idle_decision(&RemoteIdleInput {
-                policy_enabled: true,
-                evidence,
-            }),
-            ApplyDecision::Wait { .. }
-        ));
     }
 
     #[test]
@@ -334,6 +224,5 @@ mod tests {
             &reasons,
             UpdatePhase::WaitingForRestart
         ));
-        assert!(wait_kind_for(UpdateComponent::Desktop).as_restart());
     }
 }

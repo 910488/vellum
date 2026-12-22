@@ -83,14 +83,6 @@ describe("versioned acceptance matrix", () => {
     }
   });
 
-  it("does not require PNG screenshots for docker-dev-host cases", () => {
-    for (const item of CASES) {
-      if (item.automation === "docker-dev-host") {
-        expect(item.evidence.some((file: string) => file.toLowerCase().endsWith(".png"))).toBe(false);
-      }
-    }
-  });
-
   it("fails CI if a ScreenId is added without matrix cases", () => {
     const screenIds = SCREENS.map((screen) => screen.id).sort();
     expect(screenIds).toEqual([...REQUIRED_TABS].sort());
@@ -100,7 +92,7 @@ describe("versioned acceptance matrix", () => {
     }
   });
 
-  it("does not treat renderer-mock-only or Broker-as-authority as live Enhanced/Remote pass criteria", () => {
+  it("does not treat renderer-mock-only or Broker-as-authority as live Enhanced pass criteria", () => {
     const live = CASES.filter((item) => item.lane === "live");
     for (const item of live) {
       expect(item.automation).not.toBe("vitest-jsdom");

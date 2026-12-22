@@ -565,7 +565,7 @@ pub(crate) fn refresh_catalog_if_running(state: &AppState) -> AppResult<()> {
         // Match startup: expose context capacity for the Desktop meter and
         // Enhanced native local compaction, without publishing a legacy
         // Vellum compaction schedule.
-        crate::catalog::write_catalog_with_model_routes_and_search_and_compaction(
+        crate::catalog::write_catalog_with_model_routes_and_search(
             &paths.catalog,
             &active_routes,
             &active_models,
@@ -574,7 +574,6 @@ pub(crate) fn refresh_catalog_if_running(state: &AppState) -> AppResult<()> {
                 .web_search_settings()
                 .with_stored_brave_key(&state.data_root())
                 .advertised(),
-            None,
         )?;
         // Desktop reads the catalog right away; the bridge must be able to
         // route whatever it now offers (see `refresh_model_provider_map`).

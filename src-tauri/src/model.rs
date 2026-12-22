@@ -9,12 +9,6 @@ use std::collections::BTreeMap;
 pub use vellum_proxy_runtime::InsecureHttpPolicy;
 pub use vellum_proxy_runtime::{ContinuationTail, ReasoningReplay, RuntimeChatCapabilities};
 
-// Re-export remote desktop-facing types from the shared protocol/client layer so
-// UI contract code can keep importing through `model` if needed later.
-pub use crate::remote::client::ConnectionState as RemoteConnectionStatus;
-pub use crate::remote::local_cache::CachedHost as RemoteHost;
-pub use crate::remote::reducer::RemoteThreadState as RemoteThreadSummary;
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum WireFormat {

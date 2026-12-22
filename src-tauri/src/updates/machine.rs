@@ -1,7 +1,7 @@
 //! Persistent update phase machine.
 //!
 //! `checking → available → downloading → verifying → staged →
-//! waitingForIdle | waitingForRestart → applying → validating → applied`
+//! waitingForRestart → applying → validating → applied`
 //! with `blocked` / `failed` / `rolledBack` carrying reason context in the
 //! journal, not in the phase enum.
 
@@ -16,6 +16,7 @@ pub enum UpdatePhase {
     Downloading,
     Verifying,
     Staged,
+    /// Nothing enters this phase; stored state may still name it.
     WaitingForIdle,
     WaitingForRestart,
     Applying,
@@ -55,7 +56,7 @@ pub enum UpdateEvent {
     StartDownload,
     DownloadProgress,
     StartVerify,
-    Staged { wait: WaitKind },
+    Staged,
     StartApply,
     StartValidate,
     Succeeded,
@@ -63,18 +64,6 @@ pub enum UpdateEvent {
     Fail,
     Rollback,
     Cancel,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WaitKind {
-    Idle,
-    Restart,
-}
-
-impl WaitKind {
-    pub fn as_restart(self) -> bool {
-        matches!(self, Self::Restart)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,18 +83,7 @@ pub fn transition(from: UpdatePhase, event: &UpdateEvent) -> Result<UpdatePhase,
         ) => UpdatePhase::Downloading,
         (UpdatePhase::Downloading, UpdateEvent::DownloadProgress) => UpdatePhase::Downloading,
         (UpdatePhase::Downloading, UpdateEvent::StartVerify) => UpdatePhase::Verifying,
-        (
-            UpdatePhase::Verifying,
-            UpdateEvent::Staged {
-                wait: WaitKind::Idle,
-            },
-        ) => UpdatePhase::WaitingForIdle,
-        (
-            UpdatePhase::Verifying,
-            UpdateEvent::Staged {
-                wait: WaitKind::Restart,
-            },
-        ) => UpdatePhase::WaitingForRestart,
+        (UpdatePhase::Verifying, UpdateEvent::Staged) => UpdatePhase::WaitingForRestart,
         (
             UpdatePhase::Staged | UpdatePhase::WaitingForIdle | UpdatePhase::WaitingForRestart,
             UpdateEvent::StartApply,
@@ -136,7 +114,7 @@ fn event_name(event: &UpdateEvent) -> &'static str {
         UpdateEvent::StartDownload => "startDownload",
         UpdateEvent::DownloadProgress => "downloadProgress",
         UpdateEvent::StartVerify => "startVerify",
-        UpdateEvent::Staged { .. } => "staged",
+        UpdateEvent::Staged => "staged",
         UpdateEvent::StartApply => "startApply",
         UpdateEvent::StartValidate => "startValidate",
         UpdateEvent::Succeeded => "succeeded",
@@ -159,9 +137,7 @@ mod tests {
             UpdateEvent::FoundAvailable,
             UpdateEvent::StartDownload,
             UpdateEvent::StartVerify,
-            UpdateEvent::Staged {
-                wait: WaitKind::Restart,
-            },
+            UpdateEvent::Staged,
             UpdateEvent::StartApply,
             UpdateEvent::StartValidate,
             UpdateEvent::Succeeded,

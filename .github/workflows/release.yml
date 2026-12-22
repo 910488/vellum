@@ -37,18 +37,16 @@ on:
   push:
     tags:
       - "desktop-v*"
-      - "remote-v*"
       - "core-v*"
   workflow_dispatch:
     inputs:
       component:
-        description: "Hot-update component (desktop = Vellum app, remote = Remote package, core = Enhanced Codex Core)"
+        description: "Hot-update component (desktop = Vellum app, core = Enhanced Codex Core)"
         required: true
         default: desktop
         type: choice
         options:
           - desktop
-          - remote
           - core
       channel:
         description: "GitHub Release channel"
@@ -126,7 +124,7 @@ jobs:
           if [ "$EVENT_NAME" = workflow_dispatch ] && [ -z "$REQUESTED_TAG" ]; then
             COMPONENT="$REQUESTED_COMPONENT"
             case "$COMPONENT" in
-              desktop|remote|core) ;;
+              desktop|core) ;;
               *) echo "unsupported component $COMPONENT" >&2; exit 1 ;;
             esac
             CHANNEL="$REQUESTED_CHANNEL"
@@ -161,7 +159,6 @@ jobs:
             TAG="${REQUESTED_TAG:-$REF_NAME}"
             case "$TAG" in
               desktop-v*) COMPONENT=desktop ;;
-              remote-v*) COMPONENT=remote ;;
               core-v*) COMPONENT=core ;;
               *) echo "unsupported tag $TAG" >&2; exit 1 ;;
             esac
@@ -198,74 +195,9 @@ jobs:
           LOCK_BASE64="$(node -e 'process.stdout.write(require("node:fs").readFileSync("enhanced-runtime.lock.json").toString("base64"))')"
           echo "enhanced_core_lock=$LOCK_BASE64" >> "$GITHUB_OUTPUT"
 
-  # A Desktop update replaces the executable, and build.rs compiles the remote
-  # manifest's hash into it. Without this payload the installed app reports
-  # ReleaseManifestUnavailable for every one-click deploy, and an older payload
-  # left on disk fails that hash. So each Desktop update carries its own.
-  desktop-remote-payload:
-    name: Desktop remote payload (Linux)
-    needs: resolve
-    if: needs.resolve.outputs.component == 'desktop'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.source_sha }}
-      - uses: ./.github/actions/prepare-release-source
-        with:
-          tag: ${{ needs.resolve.outputs.tag }}
-          enhanced-core-lock: ${{ needs.resolve.outputs.enhanced_core_lock }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Build Linux remote payloads
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: bash scripts/build-local-release.sh stage-only
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-remote-payload-linux
-          path: src-tauri/resources/remote
-          if-no-files-found: error
-          retention-days: 1
-
-  desktop-remote-payload-darwin:
-    name: Desktop remote payload (macOS ARM64)
-    needs: [resolve, desktop-remote-payload]
-    if: needs.resolve.outputs.component == 'desktop'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.source_sha }}
-      - uses: ./.github/actions/prepare-release-source
-        with:
-          tag: ${{ needs.resolve.outputs.tag }}
-          enhanced-core-lock: ${{ needs.resolve.outputs.enhanced_core_lock }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: desktop-remote-payload-linux
-          path: src-tauri/resources/remote
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - uses: dtolnay/rust-toolchain@1.99.0
-        with:
-          targets: aarch64-apple-darwin
-      - name: Build Darwin remote payload
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: bash scripts/stage-remote-darwin-payload.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-remote-payload
-          path: src-tauri/resources/remote
-          if-no-files-found: error
-          retention-days: 1
-
   windows-updater:
     name: Windows NSIS updater asset
-    needs: [resolve, desktop-remote-payload-darwin]
+    needs: resolve
     if: needs.resolve.outputs.component == 'desktop'
     runs-on: windows-latest
     environment: release-signing
@@ -281,11 +213,6 @@ jobs:
         with:
           tag: ${{ needs.resolve.outputs.tag }}
           enhanced-core-lock: ${{ needs.resolve.outputs.enhanced_core_lock }}
-      - name: Download embedded remote payload
-        uses: actions/download-artifact@v4
-        with:
-          name: desktop-remote-payload
-          path: src-tauri/resources/remote
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -307,7 +234,7 @@ jobs:
 
   macos-updater:
     name: macOS updater archives
-    needs: [resolve, desktop-remote-payload-darwin]
+    needs: resolve
     if: needs.resolve.outputs.component == 'desktop'
     runs-on: macos-latest
     environment: release-signing
@@ -323,11 +250,6 @@ jobs:
         with:
           tag: ${{ needs.resolve.outputs.tag }}
           enhanced-core-lock: ${{ needs.resolve.outputs.enhanced_core_lock }}
-      - name: Download embedded remote payload
-        uses: actions/download-artifact@v4
-        with:
-          name: desktop-remote-payload
-          path: src-tauri/resources/remote
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -355,73 +277,6 @@ jobs:
         with:
           name: updater-macos
           path: updater/*
-          if-no-files-found: error
-
-  remote-linux:
-    name: Remote Linux ${{ matrix.arch }} package
-    needs: resolve
-    if: needs.resolve.outputs.component == 'remote'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - arch: x64
-            docker: amd64
-          - arch: arm64
-            docker: arm64
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.source_sha }}
-      - uses: ./.github/actions/prepare-release-source
-        with:
-          tag: ${{ needs.resolve.outputs.tag }}
-          enhanced-core-lock: ${{ needs.resolve.outputs.enhanced_core_lock }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Build Linux remote payloads
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: bash scripts/build-local-release.sh stage-only
-      - name: Pack architecture set
-        run: |
-          mkdir -p updater
-          tar -C src-tauri/resources/remote -czf "updater/vellum-remote-linux-${{ matrix.arch }}.tar.gz" "linux-${{ matrix.docker }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: updater-remote-${{ matrix.arch }}
-          path: updater/vellum-remote-linux-${{ matrix.arch }}.tar.gz
-          if-no-files-found: error
-
-  remote-darwin:
-    name: Remote macOS ARM64 package
-    needs: resolve
-    if: needs.resolve.outputs.component == 'remote'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.source_sha }}
-      - uses: ./.github/actions/prepare-release-source
-        with:
-          tag: ${{ needs.resolve.outputs.tag }}
-          enhanced-core-lock: ${{ needs.resolve.outputs.enhanced_core_lock }}
-      - uses: dtolnay/rust-toolchain@1.99.0
-        with:
-          targets: aarch64-apple-darwin
-      - name: Build Darwin remote payload
-        run: |
-          cargo build -p vellum-remote-agent -p vellum-proxy-daemon --release --target aarch64-apple-darwin
-          mkdir -p src-tauri/resources/remote/darwin-arm64 updater
-          cp target/aarch64-apple-darwin/release/vellum-remote-agent src-tauri/resources/remote/darwin-arm64/vellum-remote-agent
-          cp target/aarch64-apple-darwin/release/vellum-proxy-daemon src-tauri/resources/remote/darwin-arm64/vellum-proxy-daemon
-          tar -C src-tauri/resources/remote -czf updater/vellum-remote-darwin-arm64.tar.gz darwin-arm64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: updater-remote-darwin-arm64
-          path: updater/vellum-remote-darwin-arm64.tar.gz
           if-no-files-found: error
 
   core-from-lockfile:
@@ -533,10 +388,6 @@ jobs:
       - resolve
       - windows-updater
       - macos-updater
-      - desktop-remote-payload
-      - desktop-remote-payload-darwin
-      - remote-linux
-      - remote-darwin
       - core-from-lockfile
     if: |
       always()

@@ -1,4 +1,4 @@
-use crate::catalog::write_catalog_with_model_routes_and_search_and_compaction;
+use crate::catalog::write_catalog_with_model_routes_and_search;
 use crate::codex::{
     apply_proxy_config, has_active_lease, reconcile_lease, restore_proxy_config, CodexPaths,
 };
@@ -300,7 +300,7 @@ async fn start_proxy_transaction_on(
     // Commit from current settings under the lifecycle lock. A file left by
     // an earlier prepare is not proof that its routes/search settings match.
     {
-        write_catalog_with_model_routes_and_search_and_compaction(
+        write_catalog_with_model_routes_and_search(
             &paths.catalog,
             &state.routes(),
             &state.model_routes(),
@@ -309,7 +309,6 @@ async fn start_proxy_transaction_on(
                 .web_search_settings()
                 .with_stored_brave_key(&state.data_root())
                 .advertised(),
-            None,
         )?;
     }
     if let Ok(bytes) = std::fs::read(&paths.catalog) {

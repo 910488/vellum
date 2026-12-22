@@ -14,7 +14,7 @@ import {
   resolveHostSecrets,
 } from "../scripts/qa/lib/credential-channel.mjs";
 import { acquireRunLock, releaseRunLock, renderWsb, forbiddenMapping } from "../scripts/qa/lib/wsb.mjs";
-import { destroyOnceChannel, remoteCaseVerdict } from "../scripts/qa/lib/sandbox-lane.mjs";
+import { destroyOnceChannel } from "../scripts/qa/lib/sandbox-lane.mjs";
 import { assertionAfterAction } from "../scripts/qa/lib/assert-after-action.mjs";
 import { buildAfterFromDump } from "../scripts/qa/lib/build-after-from-dump.mjs";
 import { liveRunnerFor, scoreLiveCase } from "../scripts/qa/lib/live-runners.mjs";
@@ -173,31 +173,6 @@ describe("wsb generation", () => {
     expect(existsSync(path.join(outputHost, "once.key"))).toBe(false);
   });
 
-  it("maps remote UI rows through shipped host-state assertions", () => {
-    const blocked = remoteCaseVerdict(
-      { id: "remote.deploy.clean-host" },
-      { buttons: [] },
-      { ok: true },
-    );
-    expect(blocked.verdict).toBe("BLOCKED");
-    const row = remoteCaseVerdict(
-      { id: "tab.remote.bootstrap-confirm" },
-      {
-        buttons: [
-          {
-            id: "tab.remote.bootstrap-confirm",
-            verdict: "FAIL",
-            reason: "state-unchanged",
-            detail: "hostState did not change",
-          },
-        ],
-      },
-      { ok: true },
-    );
-    expect(row.verdict).toBe("FAIL");
-    expect(row.reason).toBe("state-unchanged");
-  });
-
   it("refuses to steal another run's lock", () => {
     const dir = tmp();
     const lock = path.join(dir, "sandbox.lock");
@@ -237,8 +212,8 @@ describe("models + budget expansion", () => {
 });
 
 describe("drivers", () => {
-  it("covers desktop/live/remote/sandbox cases with prepare/input/action/wait/verify/restore", () => {
-    const needed = CASES.filter((item) => ["desktop", "live", "remote", "sandbox"].includes(item.lane));
+  it("covers desktop/live/sandbox cases with prepare/input/action/wait/verify/restore", () => {
+    const needed = CASES.filter((item) => ["desktop", "live", "sandbox"].includes(item.lane));
     expect(needed.length).toBeGreaterThan(80);
     for (const item of needed) {
       const driver = driverFor(item.id);
@@ -259,7 +234,6 @@ describe("drivers", () => {
     expect(driverFor("enhanced.core.read-file")?.action.kind).toBe("live-session");
     expect(driverFor("subagent.spawn-two")?.action.kind).toBe("live-session");
     expect(driverFor("guardian.known-defect")?.action.kind).toBe("live-session");
-    expect(driverFor("remote.deploy.clean-host")?.action.kind).toBe("remote-ui");
     expect(driverFor("tray.show")?.action.kind).toBe("manual-checkpoint");
     expect(Object.keys(DRIVERS).length).toBeGreaterThanOrEqual(needed.length);
   });
@@ -289,17 +263,6 @@ describe("drivers", () => {
     });
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("outcome-not-verified");
-  });
-
-  it("blocks remote host-state when Vellum did not click", () => {
-    const result = assertionAfterAction({
-      before: { hostState: "unreachable" },
-      after: { clicked: false, vellumRunning: false, hostState: "unreachable" },
-      verify: { kind: "host-state", requireReadyz: true, requireDaemonOwner: "codexCliDaemon" },
-    });
-    expect(result.ok).toBe(false);
-    expect(result.verdict).toBe("BLOCKED");
-    expect(result.reason).toBe("launcher-unavailable");
   });
 
   it("field-changed stays FAIL when dump left activeTab null", () => {
@@ -464,15 +427,6 @@ describe("drivers", () => {
       verify: { kind: "attestation-pin", digest: `sha256:${"a".repeat(12)}${"c".repeat(52)}` },
     });
     expect(result).toMatchObject({ ok: false, reason: "attestation-mismatch" });
-  });
-
-  it("does not accept a claimed remote change when host state is identical", () => {
-    const result = assertionAfterAction({
-      before: { hostState: "ready" },
-      after: { clicked: true, vellumRunning: true, hostState: "ready", hostStateChanged: true, readyz: true },
-      verify: { kind: "host-state", requireReadyz: true },
-    });
-    expect(result).toMatchObject({ ok: false, reason: "state-unchanged" });
   });
 });
 
