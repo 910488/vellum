@@ -5651,3 +5651,116 @@ html[data-performance="low"] .settings-index {
 .claude-code__more { margin-top: 18px; }
 .claude-code__more > summary { cursor: pointer; font-size: 12.5px; color: var(--ink-faint); }
 .claude-code__more[open] { display: grid; gap: 10px; }
+
+/* ---------- 帳號切換 ---------- */
+/* 一張卡、中間一條細線：左邊決定 Codex 用誰，右邊決定 Claude 用誰。
+   不拆成兩張並排的卡 —— 那會讀成兩個功能，其實是同一個問題問兩次。
+
+   每一列整列都是按鈕。以前要換帳號得先找到那一列、再找列尾的小字連結；
+   這裡唯一會做的事就是換，所以整列就是那個動作。 */
+.switcher {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  position: relative;
+  padding: 0;
+}
+.switcher__side {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 20px 18px 58px;
+}
+.switcher__side + .switcher__side { border-left: 1px solid var(--edge); }
+.switcher__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 30px;
+  padding: 0 10px 8px;
+}
+.switcher__head h3 { margin: 0; font-size: 17px; }
+.switcher__auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+.switcher__list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.switcher__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 14px;
+  width: 100%;
+  padding: 11px 10px 12px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+.switcher__row:hover:not(:disabled) { background: var(--surface-sunk); }
+.switcher__row[aria-checked="true"] { cursor: default; }
+.switcher__row:disabled { cursor: default; }
+.switcher__who { display: grid; min-width: 0; }
+.switcher__name {
+  overflow: hidden;
+  font-size: 14.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.switcher__detail {
+  overflow: hidden;
+  color: var(--ink-faint);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.switcher__state { align-self: start; justify-self: end; }
+.switcher__use {
+  color: var(--ink-faint);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.switcher__row:hover:not(:disabled) .switcher__use,
+.switcher__row:focus-visible .switcher__use { color: var(--ink); }
+.switcher__readings {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 22px;
+}
+/* 視窗名稱與百分比各佔一端，條在下面橫跨兩欄：四種語言的名稱長短
+   不一，讓它們各自推擠，兩欄的條就永遠對不齊。 */
+.switcher__reading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0 8px;
+  font-size: 12.5px;
+}
+.switcher__reading[data-weekly] { grid-column: 2; }
+.switcher__window { color: var(--ink-soft); }
+.switcher__reading strong { font-variant-numeric: tabular-nums; }
+.switcher__reading .meter { grid-column: 1 / -1; height: 5px; margin-top: 4px; }
+.switcher__reading small {
+  grid-column: 1 / -1;
+  margin-top: 4px;
+  color: var(--ink-faint);
+  font-size: 11.5px;
+}
+.switcher__note { grid-column: 1 / -1; color: var(--ink-faint); font-size: 12.5px; }
+.switcher__foot { margin: 8px 10px 0; color: var(--ink-faint); font-size: 12.5px; line-height: 1.6; }
+.switcher__side > .notice { margin: 10px 10px 0; }
+.switcher__manage { position: absolute; right: 20px; bottom: 16px; }
+
+@media (max-width: 900px) {
+  .switcher { grid-template-columns: minmax(0, 1fr); }
+  .switcher__side { padding-bottom: 20px; }
+  .switcher__side + .switcher__side { border-top: 1px solid var(--edge); border-left: 0; padding-bottom: 58px; }
+}

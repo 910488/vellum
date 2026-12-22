@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Btn, Cap, Card, Confirm, Meter, Notice, Row, Rows, Segment, State } from "@/components/ui";
 import { useLocaleFormat } from "@/i18n/useLocaleFormat";
 import { claudeCodeApi, type ClaudeCodeRecentProject, type ClaudeCodeScope, type ClaudeCodeStatus, type ClaudeCodeWindow } from "@/lib/claudeCode";
+import { claudeWindowRemaining } from "@/lib/quota";
 import { startVisiblePoll } from "@/lib/visiblePoll";
 
 type Phase = "loading" | "repair" | "stopped" | "resume" | "connected" | "waiting";
@@ -30,7 +31,7 @@ type GateKey = "fiveHour" | "sevenDay";
 function FableWindow({ window, credits }: { window: ClaudeCodeWindow; credits: boolean | null }) {
   const { t } = useTranslation();
   const { resetLabel } = useLocaleFormat();
-  const remaining = Math.round(windowRemaining(window));
+  const remaining = claudeWindowRemaining(window);
   return <span className="acct__quota-window acct__quota-window--fable">
     <span className="acct__quota-line">
       <strong>{remaining}%</strong>
@@ -41,12 +42,6 @@ function FableWindow({ window, credits }: { window: ClaudeCodeWindow; credits: b
       {credits === null ? t("claudeCode.fableShown") : t(credits ? "claudeCode.creditsOn" : "claudeCode.creditsOff")}
     </small>
   </span>;
-}
-
-/** Matches the backend: a window past its reset is whole again. */
-function windowRemaining(window: { utilization: number; resetsAt: string | null }) {
-  if (window.resetsAt && Date.parse(window.resetsAt) <= Date.now()) return 100;
-  return Math.max(0, Math.min(100, 100 - window.utilization));
 }
 
 function folderName(path: string) {
@@ -196,7 +191,7 @@ export function ClaudeCodeCard({ active, refreshVersion = 0, onRefreshed }: {
               {account.usage ? <>{(["fiveHour", "sevenDay"] as const).map((key) => {
                 const window = account.usage![key];
                 if (!window) return null;
-                const remaining = Math.round(windowRemaining(window));
+                const remaining = claudeWindowRemaining(window);
                 const saved = account.gate?.[key] ?? 0;
                 const floor = draft?.id === account.id && draft.key === key ? draft.floor : saved;
                 const burnable = Math.max(0, remaining - floor);
