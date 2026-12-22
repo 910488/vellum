@@ -20,10 +20,9 @@ import {
   supportsQuota,
 } from "@/lib/vocabulary";
 import { Sparkline } from "@/components/Sparkline";
-import { Btn, Cap, Card, Empty, FindingCard, Meter, Metric, Notice, Row, Rows, State, Tray } from "@/components/ui";
+import { Btn, Cap, Card, Empty, Meter, Metric, Row, Rows, State, Tray } from "@/components/ui";
 import type {
   ContextBudget,
-  EnhancedDesktopRuntimeStatus,
   Overview,
   ProviderOverview,
   ProxyStatus,
@@ -38,7 +37,6 @@ import type { ScreenId } from "./registry";
 const SESSIONS_SHOWN = 10;
 
 export function Today({
-  enhancedRuntime,
   proxy,
   overview,
   onNavigate,
@@ -48,7 +46,6 @@ export function Today({
   onRefreshComplete,
   active = true,
 }: {
-  enhancedRuntime?: EnhancedDesktopRuntimeStatus | null;
   proxy: ProxyStatus | null;
   overview: Overview | null;
   onNavigate: (id: ScreenId) => void;
@@ -183,7 +180,7 @@ export function Today({
     );
   }
 
-  const { route, lastSuccessfulRoute, quota, usage, health, findings } = overview;
+  const { route, lastSuccessfulRoute, quota, usage, health } = overview;
   const ctxPercent = percent(usage.usedTokens, usage.windowTokens);
 
   async function refreshProviderQuota(routeId: string) {
@@ -246,7 +243,7 @@ export function Today({
       <div className="watch__row" key={session.id} data-serving={isLive(session, nowSeconds)}>
         <div className="watch__who">
           <span className="watch__name">
-            {sessionLabel(session, t("context.sessions.untitled"))}
+            {sessionLabel(session, t("today.sessions.untitled"))}
           </span>
           <span className="rows__hint">{session.provider}</span>
         </div>
@@ -291,7 +288,6 @@ export function Today({
 
   return (
     <>
-      {enhancedRuntime?.enhancedCore === "missing" ? <Notice tone="warn" raw={enhancedRuntime.blockers.join("\n")}>{t(enhancedRuntime.bridgeProtectionActive ? "bridgeFallback.active" : enhancedRuntime.bridgePrepared ? "bridgeFallback.prepared" : "bridgeFallback.failed")}</Notice> : null}
       <div className="canvas__head">
         <div>
           <p className="eyebrow">{t("today.title")}</p>
@@ -418,23 +414,6 @@ export function Today({
           <p className="card__sub">{t("today.requests", { count: usage.turns })}</p>
         </Card>
       </div>
-
-      {/* 有事才出現。沒事的時候一張寫著「目前沒有需要處理的事」的卡，
-          只是佔掉第一屏的位置。 */}
-      {findings.length ? (
-        <Card>
-          <div className="rowline">
-            <Cap>{t("today.findings.title")}</Cap>
-            <span className="rows__hint">{t("today.findings.count", { count: findings.length })}</span>
-          </div>
-          {findings.map((f) => (
-            <FindingCard key={f.id} severity={f.severity} title={f.title} meta={f.location} />
-          ))}
-          <div className="rowline" style={{ marginTop: 16 }}>
-            <Btn onClick={() => onNavigate("context")}>{t("today.findings.adjustContext")}</Btn>
-          </div>
-        </Card>
-      ) : null}
 
       {/* 工作階段。
           同時開好幾個 Codex 視窗時，每個視窗是**獨立的對話、獨立的上下文視窗**。

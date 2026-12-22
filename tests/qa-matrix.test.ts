@@ -59,9 +59,6 @@ describe("versioned acceptance matrix", () => {
     expect(REQUIRED_TABS).toEqual([
       "today",
       "models",
-      "context",
-      "enhanced",
-      "remote",
       "log",
       "settings",
     ]);

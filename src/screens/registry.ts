@@ -2,7 +2,7 @@
  * Screen registry. Labels/titles/blurbs come from i18n keys.
  */
 
-export type ScreenId = "today" | "models" | "enhanced" | "context" | "remote" | "log" | "settings";
+export type ScreenId = "today" | "models" | "log" | "settings";
 
 export interface ScreenDef {
   id: ScreenId;
@@ -25,24 +25,6 @@ export const SCREENS: ScreenDef[] = [
     blurbKey: "navigation.models.blurb",
   },
   {
-    id: "context",
-    labelKey: "navigation.context.label",
-    titleKey: "navigation.context.title",
-    blurbKey: "navigation.context.blurb",
-  },
-  {
-    id: "enhanced",
-    labelKey: "navigation.enhanced.label",
-    titleKey: "navigation.enhanced.title",
-    blurbKey: "navigation.enhanced.blurb",
-  },
-  {
-    id: "remote",
-    labelKey: "navigation.remote.label",
-    titleKey: "navigation.remote.title",
-    blurbKey: "navigation.remote.blurb",
-  },
-  {
     id: "log",
     labelKey: "navigation.log.label",
     titleKey: "navigation.log.title",
@@ -62,10 +44,7 @@ export function screenById(id: ScreenId): ScreenDef {
   return found;
 }
 
-export function visibleScreens(remoteVisible: boolean): ScreenDef[] {
-  return SCREENS.filter((screen) => screen.id !== "remote" || remoteVisible);
-}
-
-export function accessibleScreen(id: ScreenId, remoteVisible: boolean): ScreenId {
-  return id === "remote" && !remoteVisible ? "today" : id;
+/** 任何認不得的畫面 id（例如舊版留下的）都落回現況。 */
+export function accessibleScreen(id: string): ScreenId {
+  return SCREENS.find((screen) => screen.id === id)?.id ?? "today";
 }

@@ -1174,8 +1174,7 @@ export function Models({
    * 存下這個模型的最大上下文長度。
    *
    * 空字串＝交回自動判定，不是 0 —— 所以 null 與 0 一定要分開處理。
-   * 這個值是模型的屬性（視窗多大），不是某個對話的狀態，所以它住在這一頁；
-   * 「上下文」頁只負責讀，不再有設定區。
+   * 這個值是模型的屬性（視窗多大），不是某個對話的狀態，所以它住在這一頁。
    */
   async function saveModelWindow(route: Route, catalogId: string) {
     const raw = windowDraft.trim();

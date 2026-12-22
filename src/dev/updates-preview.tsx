@@ -19,11 +19,7 @@ import { getLocalePreference, setLocalePreference } from "@/i18n";
 import { APP_LOCALES, type LocalePreference } from "@/i18n/locale";
 import { Btn, Card } from "@/components/ui";
 import { UpdateIndicator } from "@/components/UpdateIndicator";
-import {
-  VellumUpdate,
-  type VellumUpdateHosts,
-  type VellumUpdateState,
-} from "@/components/VellumUpdate";
+import { VellumUpdate, type VellumUpdateState } from "@/components/VellumUpdate";
 
 import "@/styles/tokens.css";
 import "@/styles/base.css";
@@ -42,21 +38,12 @@ const SCENES = {
   installing: "安裝中",
   updated: "已更新",
   incomplete: "安裝不完整",
-  coreMissing: "Enhanced core 缺失",
   ready: "已下載，等重啟",
   scheduled: "已排定（對話還在跑）",
   failed: "失敗",
   unsigned: "這個組建不能自動更新（現況）",
 } as const;
 type Scene = keyof typeof SCENES;
-
-const HOSTS = {
-  none: { label: "沒有遠端主機", value: { total: 0, pending: 0, failed: 0 } },
-  current: { label: "2 台都最新", value: { total: 2, pending: 0, failed: 0 } },
-  pending: { label: "2 台、1 台待更新", value: { total: 2, pending: 1, failed: 0 } },
-  failed: { label: "3 台、1 台失敗", value: { total: 3, pending: 1, failed: 1 } },
-} satisfies Record<string, { label: string; value: VellumUpdateHosts }>;
-type Hosts = keyof typeof HOSTS;
 
 const THEMES = ["light", "dark"] as const;
 const NOTES = [
@@ -71,7 +58,6 @@ function stateFor(scene: Scene, early: boolean): VellumUpdateState {
     case "current":
       return { kind: "current", checkedAt: new Date(Date.now() - 42 * 60_000).toISOString() };
     case "neverChecked":
-    case "coreMissing":
       return { kind: "current", checkedAt: null };
     case "checking":
       return { kind: "checking" };
@@ -80,7 +66,7 @@ function stateFor(scene: Scene, early: boolean): VellumUpdateState {
     case "downloading":
       return { kind: "downloading", version, percent: 62, bytes: 110_360_000, total: 178_000_000 };
     case "installing": return { kind: "installing", version };
-    case "updated": return { kind: "updated", version, corePending: false };
+    case "updated": return { kind: "updated", version };
     case "incomplete": return { kind: "failed", version, reason: "desktopInstallIncomplete" };
     case "ready":
       return { kind: "ready", version };
@@ -97,7 +83,6 @@ function Harness() {
   usePreviewCaptureReady();
   const { t } = useTranslation();
   const [scene, setScene] = useState<Scene>("ready");
-  const [hosts, setHosts] = useState<Hosts>("pending");
   const [pref, setPref] = useState<LocalePreference>(getLocalePreference());
   const [theme, setTheme] = useState<(typeof THEMES)[number]>("light");
   const [autoUpdate, setAutoUpdate] = useState(true);
@@ -123,14 +108,6 @@ function Harness() {
           <select value={scene} onChange={(event) => setScene(event.target.value as Scene)}>
             {Object.entries(SCENES).map(([value, label]) => (
               <option key={value} value={value}>{label}</option>
-            ))}
-          </select>
-        </label>
-        <label>
-          <span>主機</span>
-          <select value={hosts} onChange={(event) => setHosts(event.target.value as Hosts)}>
-            {Object.entries(HOSTS).map(([value, item]) => (
-              <option key={value} value={value}>{item.label}</option>
             ))}
           </select>
         </label>
@@ -173,12 +150,9 @@ function Harness() {
                   state: stateFor(scene, earlyAccess),
                   autoUpdate,
                   earlyAccess,
-                  hosts: HOSTS[hosts].value,
-                  core: { activeVersion: scene === "coreMissing" ? null : scene === "updated" ? (earlyAccess ? NIGHTLY : NEXT) : CURRENT, pendingVersion: scene === "ready" ? NEXT : null, missing: scene === "coreMissing" },
                   notes: NOTES,
                 }}
                 actions={{
-                  onRepairCore: () => go("downloading", "修復缺失的 core"),
                   onCheck: () =>
                     go("checking", "檢查更新", { scene: autoUpdate ? "downloading" : "available", ms: 1200 }),
                   onUpdate: () => go("downloading", "下載並更新：update_vellum"),
@@ -197,7 +171,6 @@ function Harness() {
                     setEarlyAccess(next);
                     setLog(next ? "搶先體驗版：開，目標改成 nightly" : "搶先體驗版：關");
                   },
-                  onOpenHosts: () => setLog("跳到遠端管理頁"),
                 }}
               />
           </Card>

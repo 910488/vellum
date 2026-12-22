@@ -5,13 +5,7 @@
  * 讓 UI 可以完全獨立於 Rust 端開發與測試。接線時只要把 mock 拿掉即可，
  * 呼叫端一行都不用改。
  */
-import { EMPTY_OBSERVATIONS, type RuntimeObservations } from "./enhanced";
-import type { RemoteHandoffThread, RemoteHandoffPreflight, RemoteHandoffRecord, RemoteHandoffRequirements } from "./remoteHandoff";
 import type {
-  CompactionDetail,
-  CompactionTranscript,
-  CompactionPreview,
-  CompactionSnapshot,
   CodexOAuthAccount,
   CodexOAuthDeviceLogin,
   CodexOAuthStatus,
@@ -20,7 +14,6 @@ import type {
   CodexResetCredits,
   CodexResetResult,
   ContextBudget,
-  Finding,
   GrokAccountStatus,
   GrokModelCatalog,
   GrokLoginStatus,
@@ -32,49 +25,24 @@ import type {
   RequestLog,
   BootTelemetry,
   UsageActivity,
-  ReviewSettings,
-  ReviewSettingsUpdate,
-  ReviewStats,
-  SubagentCapability,
-  SubagentSettings,
   SessionStatus,
   ModelRoute,
   CatalogStatus,
   InsecureHttpPolicy,
   RestoreResult,
   RuntimeStatus,
-  EnhancedDesktopRuntimeStatus,
-  EnhancedQualificationResult,
   CatalogVersion,
   RestartResult,
   Route,
   WebSearchProbeResult,
   WebSearchSettings,
   WebSearchSettingsView,
-  RemoteDeploymentPlan,
-  RemoteHostDesiredState,
-  RemoteHostCandidate,
-  RemoteHostStatus,
-  RemoteSessionSummary,
-  RemoteModelSelection,
-  RemoteOperationProgress,
-  RemoteGrokStatus,
-  RemoteChatGptAccountPairing,
-  RemoteChatGptAccountLogin,
-  RemoteChatGptAccountStatus,
-  RemoteOfficialExecutionAccount,
-  RemoteOfficialExecutionAccountLogin,
-  RemoteOfficialExecutionAccountPoll,
-  RemoteControlPairing,
-  RemoteReleaseStatus,
-  DesktopCodexCompatibilityStatus,
-  SshTrustStatus,
-  PendingHostFingerprint,
   UpdateStatusSnapshot,
   RestartToUpdate,
   UpdateOperation,
   UpdatePreferences,
   UpdateComponent,
+  DesktopBridgeStatus,
 } from "@/types";
 import * as mock from "./mockData";
 import { cachedQuery, invalidateCachedQueries } from "./queryCache";
@@ -148,10 +116,6 @@ function delay<T>(value: T, ms = 220): Promise<T> {
   return new Promise((resolve) => setTimeout(() => resolve(value), ms));
 }
 
-/**
- * 瀏覽器預覽沒有 Codex Desktop，也就沒有 bridge attestation。
- * `active` 只能是 false —— 預覽台先假裝 ready，正是要防的那種假陽性。
- */
 function previewLayer(component: UpdateComponent, applyCondition: string): import("@/types").LayerStatus {
   return {
     component,
@@ -168,16 +132,13 @@ function previewLayer(component: UpdateComponent, applyCondition: string): impor
     downloadBytes: 0,
     downloadTotal: 0,
     liveAutoUpdate: false,
-    hosts: [],
   };
 }
 
 function previewUpdateStatus(): UpdateStatusSnapshot {
   return {
     desktop: previewLayer("desktop", "restartVellum"),
-    remote: previewLayer("remote", "hostIdle"),
-    core: previewLayer("core", "nextCoreStart"),
-    preferences: { channel: "stable", autoCheck: true, autoDownload: true, coreIdleHandoff: false },
+    preferences: { channel: "stable", autoCheck: true, autoDownload: true },
     liveAutoUpdate: false,
     attention: "none",
     checkedAt: null,
@@ -185,317 +146,7 @@ function previewUpdateStatus(): UpdateStatusSnapshot {
   };
 }
 
-function previewEnhancedRuntimeStatus(): EnhancedDesktopRuntimeStatus {
-  return {
-    configured: false,
-    enabled: false,
-    artifactReady: false,
-    active: false,
-    bridgeObserved: false,
-    ready: false,
-    activationState: "disabled",
-    environmentState: "released",
-    environmentValue: null,
-    observedBridgeExecutable: null,
-    restartRequired: false,
-    launchId: null,
-    bridgeState: null,
-    bridgePid: null,
-    officialChildPid: null,
-    enhancedChildPid: null,
-    enhancedRuntimeDigest: null,
-    activeRuntimeDigest: null,
-    activeFeatureProfile: null,
-    officialCodexExecutable: null,
-    enhancedCodexExecutable: null,
-    coreAvailable: false,
-    missingHelpers: [],
-    launchCoreDrift: false,
-    bridgeExecutable: null,
-    // 瀏覽器預覽沒有任何一支 Codex core 可以問，所以比對「跑不了」，
-    // 而不是「跑了，結果一致」——後者會是預覽台最不該假裝的那種綠燈。
-    protocol: null,
-    serving: false,
-    unverified: false,
-    lastQualification: null,
-    blockers: [],
-  };
-}
-
-export type RemoteSidebarMode = "auto" | "show" | "hide";
-let previewRemoteSidebarMode: RemoteSidebarMode = "auto";
 export const api = {
-  getRemoteManagerFeatureFlags(): Promise<{
-    nativeCodexRemoteManager: boolean;
-    showInSidebar?: boolean;
-    sidebarMode?: RemoteSidebarMode;
-    legacyBrokerHostsDropped?: string[];
-  }> {
-    if (!hasTauri()) return delay({ nativeCodexRemoteManager: true, showInSidebar: previewRemoteSidebarMode === "show", sidebarMode: previewRemoteSidebarMode, legacyBrokerHostsDropped: [] });
-    return call("get_remote_manager_feature_flags");
-  },
-
-  setRemoteSidebarMode(mode: RemoteSidebarMode): Promise<{ showInSidebar: boolean; sidebarMode: RemoteSidebarMode }> {
-    if (!hasTauri()) { previewRemoteSidebarMode = mode; return delay({ showInSidebar: mode === "show", sidebarMode: mode }); }
-    return afterSettingsChange(call<{ showInSidebar: boolean; sidebarMode: RemoteSidebarMode }>("set_remote_sidebar_mode", { mode })).then((flags) => { window.dispatchEvent(new Event("vellum:remote-sidebar-changed")); return flags; });
-  },
-
-  discoverRemoteConnections(): Promise<RemoteHostCandidate[]> {
-    if (!hasTauri()) return delay([]);
-    return call<RemoteHostCandidate[]>("discover_remote_connections").then((hosts) => { window.dispatchEvent(new Event("vellum:remote-sidebar-changed")); return hosts; });
-  },
-
-  inspectRemoteHost(hostId: string): Promise<RemoteHostStatus> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteHostStatus>("inspect_remote_host", { hostId });
-  },
-
-  listRemoteHandoffThreads(): Promise<RemoteHandoffThread[]> {
-    if (!hasTauri()) return delay([]);
-    return call("list_remote_handoff_threads");
-  },
-
-  preflightRemoteHandoff(hostId: string, threadId: string, requirements: RemoteHandoffRequirements = {}): Promise<RemoteHandoffPreflight> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("preflight_remote_handoff", { hostId, threadId, requirements });
-  },
-
-  startRemoteHandoff(hostId: string, threadId: string, brief: string, requirements: RemoteHandoffRequirements = {}): Promise<RemoteHandoffRecord> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("start_remote_handoff", { hostId, threadId, brief, requirements });
-  },
-
-  resumeRemoteHandoff(handoffId: string): Promise<RemoteHandoffRecord> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("resume_remote_handoff", { handoffId });
-  },
-
-  pollRemoteHandoff(handoffId: string): Promise<RemoteHandoffRecord> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("poll_remote_handoff", { handoffId });
-  },
-
-  listRemoteHandoffs(): Promise<RemoteHandoffRecord[]> {
-    if (!hasTauri()) return delay([]);
-    return call("list_remote_handoffs");
-  },
-
-  getRemoteHandoffThreadLink(handoffId: string): Promise<string | null> {
-    return call("get_remote_handoff_thread_link", { handoffId });
-  },
-  openRemoteHandoffThread(handoffId: string): Promise<void> {
-    return call("open_remote_handoff_thread", { handoffId });
-  },
-
-  captureRemoteHandoff(handoffId: string): Promise<RemoteHandoffRecord> {
-    return call("capture_remote_handoff", { handoffId });
-  },
-  reviewRemoteHandoff(handoffId: string): Promise<import("./remoteHandoff").RemoteHandoffReview> {
-    return call("review_remote_handoff", { handoffId });
-  },
-  settleRemoteHandoff(handoffId: string, branchOnly = false): Promise<RemoteHandoffRecord> {
-    return call("settle_remote_handoff", { handoffId, branchOnly });
-  },
-  discardRemoteHandoff(handoffId: string): Promise<RemoteHandoffRecord> {
-    return call("discard_remote_handoff", { handoffId });
-  },
-  acknowledgeRemoteHandoff(handoffId: string): Promise<void> {
-    return call("acknowledge_remote_handoff", { handoffId });
-  },
-
-  getDesktopCodexCompatibility(hostId: string): Promise<DesktopCodexCompatibilityStatus> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<DesktopCodexCompatibilityStatus>("get_desktop_codex_compatibility", { hostId });
-  },
-
-  updateRemoteCodexForDesktop(hostId: string): Promise<RemoteOperationProgress> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteOperationProgress>("update_remote_codex_for_desktop", { hostId });
-  },
-
-  bootstrapRemoteHost(hostId: string): Promise<RemoteOperationProgress> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteOperationProgress>("bootstrap_remote_host", { hostId });
-  },
-
-  listRemoteHostModels(hostId: string): Promise<import("@/types").RemoteModelOption[]> {
-    return call<import("@/types").RemoteModelOption[]>("list_remote_host_models", { hostId });
-  },
-
-  updateRemoteHostModels(hostId: string, catalogIds: string[]): Promise<RemoteOperationProgress> {
-    return call<RemoteOperationProgress>("update_remote_host_models", { hostId, catalogIds });
-  },
-
-  cancelRemoteDeployment(hostId: string, operationId: string): Promise<void> {
-    return call<void>("cancel_remote_deployment", { hostId, operationId });
-  },
-
-  confirmRemoteDeploymentTakeover(hostId: string, operationId: string, token: string): Promise<void> {
-    return call<void>("confirm_remote_deployment_takeover", { hostId, operationId, token });
-  },
-
-  /** Resolves effective SSH trust. May scan a host key and reuse matching
-   * user known_hosts trust into Vellum's private store. Never authenticates. */
-  getRemoteSshTrustStatus(hostId: string): Promise<SshTrustStatus> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<SshTrustStatus>("remote_ssh_trust_status", { hostId });
-  },
-
-  addRemoteSshHost(destination: string): Promise<import("@/types").AddedRemoteHost> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("add_remote_ssh_host", { destination });
-  },
-
-  /** Fetches (without trusting) the key the host is currently offering, via
-   * `ssh-keyscan`. Shows the user something to cross-check before they
-   * confirm — nothing is written to disk by this call. */
-  fetchRemoteSshFingerprint(hostId: string): Promise<PendingHostFingerprint> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<PendingHostFingerprint>("remote_ssh_fetch_fingerprint", { hostId });
-  },
-
-  /** Records the user's explicit confirmation of `fingerprint` and appends
-   * the matching key to Vellum's known_hosts file. Only call this after a
-   * real user action (a button click) — never automatically. */
-  confirmRemoteSshFingerprint(hostId: string, fingerprint: string): Promise<void> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<void>("remote_ssh_confirm_fingerprint", { hostId, fingerprint });
-  },
-
-  planRemoteDeployment(
-    hostId: string,
-    selection: RemoteModelSelection,
-  ): Promise<RemoteDeploymentPlan> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteDeploymentPlan>("plan_remote_deployment", { hostId, selection });
-  },
-
-  /**
-   * Rebuild a plan from this host's own last-applied model selection and
-   * policy overrides. Unlike `planRemoteDeployment`, this never sends an
-   * empty `RemotePolicyOverrides` — the backend reuses the host's saved
-   * overrides (`autoReviewEnabled` etc.), so it is the only reapply path
-   * that cannot silently reset them.
-   */
-  reapplyRemoteDeployment(hostId: string): Promise<RemoteDeploymentPlan> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteDeploymentPlan>("reapply_remote_deployment", { hostId });
-  },
-
-  applyRemoteDeployment(hostId: string, planId: string): Promise<RemoteOperationProgress> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteOperationProgress>("apply_remote_deployment", { hostId, planId });
-  },
-
-  getRemoteOperation(operationId: string): Promise<RemoteOperationProgress> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteOperationProgress>("get_remote_operation", { operationId });
-  },
-
-  getRemoteDeploySummary(hostId: string): Promise<import("@/types").RemoteDeploySummary> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("get_remote_deploy_summary", { hostId });
-  },
-
-  restartRemoteNativeCodex(hostId: string, operationId: string): Promise<unknown> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("restart_remote_native_codex", { hostId, operationId });
-  },
-
-  restoreRemoteHost(hostId: string): Promise<RemoteOperationProgress> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteOperationProgress>("restore_remote_host", { hostId });
-  },
-
-  stopRemoteAppOwnedCodex(hostId: string, operationId: string): Promise<unknown> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("stop_remote_app_owned_codex", { hostId, operationId });
-  },
-
-  startRemoteGrokLogin(hostId: string): Promise<RemoteGrokStatus> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteGrokStatus>("start_remote_grok_login", { hostId });
-  },
-
-  /**
-   * 記住 Remote Manager 目前顯示哪一台。Desktop 換 ChatGPT 帳號時，只有這一台
-   * 會跟著換，其餘主機在 Remote Manager 裡以「與 Desktop 不一致」呈現。
-   */
-  setActiveRemoteHost(hostId: string | null): Promise<void> {
-    if (!hasTauri()) return Promise.resolve();
-    return call<void>("set_active_remote_host", { hostId });
-  },
-
-  listRemoteCodexAccountPairings(hostId: string): Promise<RemoteChatGptAccountPairing[]> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteChatGptAccountPairing[]>("list_remote_codex_account_pairings", { hostId });
-  },
-
-  startRemoteCodexAccountLogin(hostId: string, accountId?: string): Promise<RemoteChatGptAccountLogin> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteChatGptAccountLogin>("start_remote_codex_account_login", { hostId, accountId });
-  },
-
-  pollRemoteCodexAccountLogin(hostId: string): Promise<RemoteChatGptAccountStatus> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteChatGptAccountStatus>("poll_remote_codex_account_login", { hostId });
-  },
-
-  activateRemoteCodexAccount(hostId: string, accountId?: string): Promise<RemoteChatGptAccountStatus> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteChatGptAccountStatus>("activate_remote_codex_account", { hostId, accountId });
-  },
-
-  listRemoteOfficialExecutionAccounts(hostId: string): Promise<RemoteOfficialExecutionAccount[]> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteOfficialExecutionAccount[]>("list_remote_official_execution_accounts", { hostId });
-  },
-
-  startRemoteOfficialExecutionAccountLogin(hostId: string, displayName: string): Promise<RemoteOfficialExecutionAccountLogin> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteOfficialExecutionAccountLogin>("start_remote_official_execution_account_login", { hostId, displayName });
-  },
-
-  pollRemoteOfficialExecutionAccountLogin(hostId: string, loginId: string): Promise<RemoteOfficialExecutionAccountPoll> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteOfficialExecutionAccountPoll>("poll_remote_official_execution_account_login", { hostId, loginId });
-  },
-
-  selectRemoteOfficialExecutionAccount(hostId: string, accountIdHash: string): Promise<unknown> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("select_remote_official_execution_account", { hostId, accountIdHash });
-  },
-
-  clearRemoteOfficialExecutionAccountSelection(hostId: string): Promise<unknown> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("clear_remote_official_execution_account_selection", { hostId });
-  },
-
-  removeRemoteOfficialExecutionAccount(hostId: string, accountIdHash: string): Promise<unknown> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call("remove_remote_official_execution_account", { hostId, accountIdHash });
-  },
-
-  startRemoteControlPairing(hostId: string): Promise<RemoteControlPairing> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteControlPairing>("start_remote_control_pairing", { hostId });
-  },
-
-  pollRemoteGrokLogin(hostId: string): Promise<RemoteGrokStatus> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteGrokStatus>("poll_remote_grok_login", { hostId });
-  },
-
-  refreshRemoteGrokLogin(hostId: string): Promise<RemoteGrokStatus> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteGrokStatus>("refresh_remote_grok_login", { hostId });
-  },
-
-  cancelRemoteGrokLogin(hostId: string): Promise<RemoteGrokStatus> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteGrokStatus>("cancel_remote_grok_login", { hostId });
-  },
-
   getCodexOAuthStatus(): Promise<CodexOAuthStatus> {
     if (!hasTauri()) {
       return delay(mock.codexOAuthStatus());
@@ -790,11 +441,6 @@ export const api = {
     return cachedQuery("model-routes", () => call<ModelRoute[]>("list_model_routes"), { ttlMs: 30_000 });
   },
 
-  listReviewModelRoutes(): Promise<ModelRoute[]> {
-    if (!hasTauri()) return this.listModelRoutes();
-    return call<ModelRoute[]>("list_review_model_routes");
-  },
-
   reprobeRouteCapabilities(routeId: string): Promise<import("../types").RouteReprobeReport> {
     if (!hasTauri()) {
       const route = mock.routes().find((candidate) => candidate.id === routeId);
@@ -860,62 +506,6 @@ export const api = {
     return call<ContextBudget>("set_budget_override", { catalogId, tokens });
   },
 
-  getReviewSettings(): Promise<ReviewSettings> {
-    if (!hasTauri()) return delay(mock.reviewSettings());
-    return call<ReviewSettings>("get_review_settings");
-  },
-
-  setReviewSettings(settings: ReviewSettings): Promise<ReviewSettingsUpdate> {
-    if (!hasTauri()) {
-      return delay({ settings, localApplied: true, remoteHostsPendingReapply: 0 });
-    }
-    return call<ReviewSettingsUpdate>("set_review_settings", { settings });
-  },
-
-  getSubagentSettings(): Promise<SubagentSettings> {
-    if (!hasTauri()) return delay(mock.subagentSettings());
-    return call<SubagentSettings>("get_subagent_settings");
-  },
-
-  getRemoteReleaseStatus(): Promise<RemoteReleaseStatus> {
-    if (!hasTauri()) return delay({
-      ready: false,
-      trust: "bundled",
-      releaseVersion: null,
-      codexVersion: null,
-      agentVersion: null,
-      brokerVersion: null,
-      proxyImage: null,
-      proxyDigest: null,
-      detail: "Remote deployment resources are only available in the packaged app.",
-    });
-    return call<RemoteReleaseStatus>("get_remote_release_status");
-  },
-
-  getSubagentCapability(): Promise<SubagentCapability> {
-    if (!hasTauri()) {
-      return delay({
-        supported: true,
-        desktopVersion: "26.818.61809",
-        runtimeVersion: "0.149.0",
-        detail: "Renderer mock supports native sub-agent defaults",
-      });
-    }
-    return call<SubagentCapability>("get_subagent_capability");
-  },
-
-  setSubagentSettings(settings: SubagentSettings): Promise<SubagentSettings> {
-    if (!hasTauri()) return delay(settings);
-    return call<SubagentSettings>("set_subagent_settings", { settings });
-  },
-
-  /**
-   * 自動審查實際跑了誰。
-   *
-   * 需要新的 Rust 指令 `get_review_stats`（tests/api-contract.test.ts 會盯著，
-   * 註冊之前那個測試是紅的 —— 那正是它的用途：把待接的線列出來）。
-   * 後端要記的是每次審查最後由哪個 routeId／model 回答，以及那次是不是備援。
-   */
   /**
    * 目前的工作階段。
    *
@@ -927,11 +517,6 @@ export const api = {
   listSessions(): Promise<SessionStatus[]> {
     if (!hasTauri()) return delay(mock.sessions(), 240);
     return cachedQuery("sessions", () => call<SessionStatus[]>("get_sessions"), { ttlMs: 15_000 });
-  },
-
-  getReviewStats(): Promise<ReviewStats> {
-    if (!hasTauri()) return delay(mock.reviewStats(), 260);
-    return call<ReviewStats>("get_review_stats");
   },
 
   getWebSearchSettings(): Promise<WebSearchSettingsView> {
@@ -972,55 +557,9 @@ export const api = {
     return call<WebSearchProbeResult>("probe_web_search", { query });
   },
 
-  /**
-   * `sessionId` 指定要看哪一個工作階段；省略時維持舊行為，回傳最新一次壓縮。
-   * 後端尚未接受這個參數之前，多送的欄位會被忽略，畫面照樣拿得到資料。
-   */
-  getCompactionPreview(sessionId?: string): Promise<CompactionPreview> {
-    if (!hasTauri()) return delay(mock.compaction());
-    return call<CompactionPreview>("get_compaction_preview", { sessionId });
-  },
-
-  /**
-   * Runtime 壓縮明細的唯讀觀測。Codex 沒有公開來源／替換內容時，
-   * originAvailable=false；舊版 Vellum journal 只作歷史顯示。
-   */
-  getCompactionDetail(sessionId?: string): Promise<CompactionDetail> {
-    if (!hasTauri()) return delay(mock.compactionDetail(), 320);
-    return call<CompactionDetail>("get_compaction_detail", { sessionId });
-  },
-
-  /** Both Context cards from one backend selection/read. */
-  getCompactionSnapshot(sessionId?: string): Promise<CompactionSnapshot> {
-    if (!hasTauri()) return delay(mock.compactionSnapshot(), 320);
-    return call<CompactionSnapshot>("get_compaction_snapshot", { sessionId });
-  },
-
-  /**
-   * 這次壓縮的原文：送出去的指示，與模型寫回來的結果。
-   *
-   * 後端指令尚未實作（`get_compaction_transcript`）。在瀏覽器預覽台上走 mock，
-   * 在桌面版上會拿到「找不到指令」的錯誤 —— 那是對的：畫面此刻該說「讀不到」，
-   * 不是自己編一段內容出來充數。
-   */
-  getCompactionTranscript(sessionId: string): Promise<CompactionTranscript> {
-    if (!hasTauri()) return delay(mock.compactionTranscript(), 280);
-    return call<CompactionTranscript>("get_compaction_transcript", { sessionId });
-  },
-
   refreshQuota(routeId: string): Promise<Overview> {
     if (!hasTauri()) return delay(mock.overview(), 600);
     return call<Overview>("refresh_quota", { routeId });
-  },
-
-  runReview(
-    content: string,
-    model?: string,
-    endpoint?: string,
-    apiKey?: string,
-  ): Promise<Finding[]> {
-    if (!hasTauri()) return delay([]);
-    return call<Finding[]>("run_review", { content, model, endpoint, apiKey });
   },
 
   /**
@@ -1313,8 +852,6 @@ export const api = {
     return call<RuntimeStatus>("rollback_catalog_version", { versionId });
   },
 
-  /// `force` skips the check for a Codex Desktop turn still in flight. It is
-  /// the user's answer to being told one is running, never a default.
   getUpdateStatus(): Promise<UpdateStatusSnapshot> {
     if (!hasTauri()) return delay(previewUpdateStatus());
     return call<UpdateStatusSnapshot>("get_update_status");
@@ -1324,16 +861,16 @@ export const api = {
     return call<UpdateStatusSnapshot>("check_updates", { component });
   },
   setUpdatePreferences(patch: Partial<UpdatePreferences>): Promise<UpdatePreferences> {
-    if (!hasTauri()) return delay({ channel: "stable", autoCheck: true, autoDownload: true, coreIdleHandoff: false, ...patch });
+    if (!hasTauri()) return delay({ channel: "stable", autoCheck: true, autoDownload: true, ...patch });
     return afterSettingsChange(call<UpdatePreferences>("set_update_preferences", patch));
   },
-  downloadUpdate(component: UpdateComponent, hostId?: string): Promise<UpdateOperation> {
+  downloadUpdate(component: UpdateComponent): Promise<UpdateOperation> {
     if (!hasTauri()) return delay({ operationId: "preview", component, phase: "downloading", targetVersion: null });
-    return call<UpdateOperation>("download_update", { component, hostId });
+    return call<UpdateOperation>("download_update", { component });
   },
-  applyUpdate(component: UpdateComponent, hostId?: string): Promise<UpdateOperation> {
+  applyUpdate(component: UpdateComponent): Promise<UpdateOperation> {
     if (!hasTauri()) return delay({ operationId: "preview", component, phase: "waitingForRestart", targetVersion: null });
-    return call<UpdateOperation>("apply_update", { component, hostId });
+    return call<UpdateOperation>("apply_update", { component });
   },
   /** Installs the staged Vellum update: stops the proxy, starts the installer, and exits. */
   restartToApplyDesktopUpdate(): Promise<UpdateOperation> {
@@ -1362,96 +899,33 @@ export const api = {
     if (!hasTauri()) return delay({ operationId: "preview", component, phase: "rolledBack", targetVersion: null });
     return call<UpdateOperation>("rollback_update", { component });
   },
-  setRemoteUpdatePolicy(hostId: string, idleAutoUpdate: boolean): Promise<{ hostId: string; idleAutoUpdate: boolean }> {
-    if (!hasTauri()) return delay({ hostId, idleAutoUpdate });
-    return afterSettingsChange(call("set_remote_update_policy", { hostId, idleAutoUpdate }));
-  },
-
+  /// `force` skips the check for a Codex Desktop turn still in flight. It is
+  /// the user's answer to being told one is running, never a default.
   restartCodexSafely(force = false): Promise<RestartResult> {
     if (!hasTauri())
       return delay({ restarted: false, notice: { code: "restartUnavailableInPreview", params: {} } });
     return call<RestartResult>("restart_codex_safely", { force });
   },
 
-  getEnhancedDesktopRuntimeStatus(): Promise<EnhancedDesktopRuntimeStatus> {
+  /** 瀏覽器預覽沒有 Codex Desktop，所以永遠是「沒有連線、也不用重啟」。 */
+  getDesktopBridgeStatus(): Promise<DesktopBridgeStatus> {
     if (!hasTauri()) {
-      return delay(previewEnhancedRuntimeStatus());
+      return delay({
+        restartRequired: false,
+        serving: false,
+        bridgeState: null,
+        bridgePid: null,
+        officialChildPid: null,
+        officialCodexExecutable: null,
+        blockers: [],
+      });
     }
-    return call<EnhancedDesktopRuntimeStatus>("get_enhanced_desktop_runtime_status");
+    return call<DesktopBridgeStatus>("get_desktop_bridge_status");
   },
 
-  getEnhancedRuntimeObservations(): Promise<RuntimeObservations> {
-    if (!hasTauri()) return delay(EMPTY_OBSERVATIONS);
-    return call<RuntimeObservations>("list_enhanced_runtime_sessions");
-  },
-  recheckEnhancedRuntimeCompatibility(): Promise<EnhancedDesktopRuntimeStatus> {
-    if (!hasTauri()) return delay(previewEnhancedRuntimeStatus());
-    return call<EnhancedDesktopRuntimeStatus>("recheck_enhanced_runtime_compatibility");
-  },
-  exportEnhancedRuntimeDiagnostics(): Promise<string> {
-    if (!hasTauri()) return Promise.reject(new Error("Vellum Desktop required"));
-    return call<string>("export_enhanced_runtime_diagnostics");
-  },
   exportVellumLogs(): Promise<string> {
     if (!hasTauri()) return Promise.reject(new Error("Vellum Desktop required"));
     return call<string>("export_vellum_logs");
   },
 
-  configureEnhancedDesktopRuntime(input: {
-    officialCodexExecutable: string;
-    enabled: boolean;
-  }): Promise<EnhancedDesktopRuntimeStatus> {
-    if (!hasTauri()) {
-      return delay({
-        ...previewEnhancedRuntimeStatus(),
-        configured: true,
-        enabled: input.enabled,
-        officialCodexExecutable: input.officialCodexExecutable,
-        blockers: ["Enhanced Runtime requires Vellum Desktop"],
-      });
-    }
-    return call<EnhancedDesktopRuntimeStatus>("configure_enhanced_desktop_runtime", input);
-  },
-
-  disableEnhancedDesktopRuntime(): Promise<EnhancedDesktopRuntimeStatus> {
-    if (!hasTauri()) return delay(previewEnhancedRuntimeStatus());
-    return call<EnhancedDesktopRuntimeStatus>("disable_enhanced_desktop_runtime");
-  },
-
-  runEnhancedInstalledGate(): Promise<EnhancedQualificationResult> {
-    if (!hasTauri()) {
-      return Promise.reject(new Error("The installed gate requires Vellum Desktop"));
-    }
-    return call<EnhancedQualificationResult>("run_enhanced_installed_gate");
-  },
-
-  repairRemoteManager(hostId: string, operationId: string): Promise<unknown> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<unknown>("remote_manager_repair", { hostId, operationId });
-  },
-
-  createRemoteSupportBundle(hostId: string): Promise<unknown> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<unknown>("remote_manager_support_bundle", { hostId });
-  },
-
-  installRemotePinnedCodex(hostId: string, operationId: string): Promise<unknown> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<unknown>("install_remote_pinned_codex", { hostId, operationId });
-  },
-
-  updateRemoteComponents(hostId: string, operationId: string): Promise<unknown> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<unknown>("update_remote_components", { hostId, operationId });
-  },
-
-  getRemoteDesiredState(hostId: string): Promise<RemoteHostDesiredState> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteHostDesiredState>("get_remote_desired_state", { hostId });
-  },
-
-  getRemoteSessionSummary(hostId: string): Promise<RemoteSessionSummary> {
-    if (!hasTauri()) return Promise.reject(new Error("Remote Manager requires Tauri"));
-    return call<RemoteSessionSummary>("remote_session_summary", { hostId });
-  },
 };

@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { api } from "@/lib/api";
 import { Btn, Card } from "@/components/ui";
 import { VellumUpdate } from "@/components/VellumUpdate";
-import { autoUpdateOn, vellumUpdateHosts, vellumUpdateState } from "@/lib/vellumUpdate";
+import { autoUpdateOn, vellumUpdateState } from "@/lib/vellumUpdate";
 import { isUserPresent } from "@/lib/presence";
 import type { UpdateStatusSnapshot } from "@/types";
 
@@ -21,13 +21,11 @@ export function UpdatePanel({
   snapshot,
   onChanged,
   onClose,
-  onOpenHosts,
 }: {
   open: boolean;
   snapshot: UpdateStatusSnapshot | null;
   onChanged: (next: UpdateStatusSnapshot) => void;
   onClose: () => void;
-  onOpenHosts: () => void;
 }) {
   const { t } = useTranslation();
   const ref = useRef<HTMLDialogElement>(null);
@@ -50,7 +48,7 @@ export function UpdatePanel({
           <Btn soft onClick={onClose}>{t("common.close")}</Btn>
         </div>
         {snapshot ? (
-          <UpdateCards snapshot={snapshot} onChanged={onChanged} onOpenHosts={onOpenHosts} />
+          <UpdateCards snapshot={snapshot} onChanged={onChanged} />
         ) : (
           <p className="note">{t("common.loading")}</p>
         )}
@@ -60,18 +58,15 @@ export function UpdatePanel({
 }
 
 /**
- * 更新面板的容器：把後端三層快照翻成一張卡（見 lib/vellumUpdate），
- * 動作也只剩「更新 Vellum」這一件事 —— 後端的 update_vellum 會一起
- * 處理 Desktop、core 與開了閒置更新的遠端主機。
+ * 更新面板的容器：把後端快照翻成一張卡（見 lib/vellumUpdate），
+ * 動作只有「更新 Vellum」這一件事。
  */
 export function UpdateCards({
   snapshot,
   onChanged,
-  onOpenHosts,
 }: {
   snapshot: UpdateStatusSnapshot;
   onChanged: (next: UpdateStatusSnapshot) => void;
-  onOpenHosts: () => void;
 }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState<"restarting" | boolean>(false);
@@ -133,14 +128,11 @@ export function UpdateCards({
           state: busy === "restarting" ? { kind: "installing", version: snapshot.desktop.stagedVersion ?? snapshot.desktop.targetVersion ?? snapshot.desktop.currentVersion } : state,
           autoUpdate: auto,
           earlyAccess: snapshot.preferences.channel === "preview",
-          hosts: vellumUpdateHosts(snapshot.remote),
-          core: snapshot.coreRuntime ?? { activeVersion: snapshot.core.currentVersion, pendingVersion: snapshot.core.stagedVersion, missing: false },
           notes: snapshot.desktop.releaseNotes,
           busy: busy === "restarting" ? "restarting" : busy !== false && state.kind !== "checking",
           error,
         }}
         actions={{
-          onRepairCore: () => snapshot.liveAutoUpdate ? void run(async () => onChanged(await api.updateVellum())) : void window.open(RELEASES_URL, "_blank", "noopener,noreferrer"),
           onCheck: () => {
             setChecking(true);
             // 自動更新開著時，檢查到新版就直接下載，和背景排程做的事一樣。
@@ -152,12 +144,7 @@ export function UpdateCards({
             : void update(),
           onCancel: () =>
             void run(async () => {
-              for (const component of ["desktop", "core"] as const) {
-                const phase = snapshot[component].phase;
-                if (phase === "downloading" || phase === "verifying") {
-                  await api.cancelUpdateDownload(component);
-                }
-              }
+              await api.cancelUpdateDownload("desktop");
               await refresh();
             }),
           onRestart: () =>
@@ -185,7 +172,6 @@ export function UpdateCards({
               // 換了頻道，「最新版」的定義就跟著換，要重查一次。
               onChanged(await api.checkUpdates());
             }),
-          onOpenHosts,
         }}
       />
     </Card>

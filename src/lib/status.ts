@@ -1,18 +1,18 @@
 /**
  * System status decoding. Headline labels are translation keys.
  */
-import type { EnhancedDesktopRuntimeStatus, Overview, ProxyStatus, RuntimeNotice, RuntimeStatus, UpdateAttention, UpdateStatusSnapshot } from "@/types";
+import type { DesktopBridgeStatus, Overview, ProxyStatus, RuntimeNotice, RuntimeStatus, UpdateAttention, UpdateStatusSnapshot } from "@/types";
 import type { ScreenId } from "@/screens/registry";
 
 export interface SystemStatus {
   proxy: ProxyStatus | null;
   runtime: RuntimeStatus | null;
-  enhancedRuntime?: EnhancedDesktopRuntimeStatus | null;
+  bridge?: DesktopBridgeStatus | null;
   overview: Overview | null;
   updates?: UpdateStatusSnapshot | null;
 }
 
-export const EMPTY_STATUS: SystemStatus = { proxy: null, runtime: null, enhancedRuntime: null, overview: null, updates: null };
+export const EMPTY_STATUS: SystemStatus = { proxy: null, runtime: null, bridge: null, overview: null, updates: null };
 
 export interface Headline {
   tone: "ok" | "warn" | "quiet";
@@ -26,8 +26,8 @@ export interface Headline {
   restartRequired: boolean;
   /** 為什麼要重啟。亮燈卻說不出原因，使用者只能猜。 */
   restartReasons: RuntimeNotice[];
-  /** Enhanced Runtime 自己判定重啟能修好的狀況。 */
-  enhancedRestart: boolean;
+  /** Vellum 在 Codex 裡的連線判定重啟能修好的狀況。 */
+  bridgeRestart: boolean;
   /** 真的壞掉時的原文，直接顯示。 */
   error: string | null;
   /** 需要處理、但不是故障的狀態。前端自己組句子。 */
@@ -35,7 +35,7 @@ export interface Headline {
   updateAttention: UpdateAttention;
 }
 
-export function headline({ proxy, runtime, enhancedRuntime, overview, updates }: SystemStatus): Headline {
+export function headline({ proxy, runtime, bridge, overview, updates }: SystemStatus): Headline {
   const defaultRoute = overview?.route ?? null;
   const telemetry = overview?.lastSuccessfulRoute ?? null;
   const routeId = telemetry?.routeId ?? defaultRoute?.id ?? null;
@@ -48,9 +48,9 @@ export function headline({ proxy, runtime, enhancedRuntime, overview, updates }:
       overview?.quota && routeId === overview.quota.routeId
         ? 100 - overview.quota.usedPercent
         : null,
-    restartRequired: (runtime?.restartRequired ?? false) || (enhancedRuntime?.restartRequired ?? false),
+    restartRequired: (runtime?.restartRequired ?? false) || (bridge?.restartRequired ?? false),
     restartReasons: runtime?.restartRequired ? runtime.restartReasons : [],
-    enhancedRestart: enhancedRuntime?.restartRequired ?? false,
+    bridgeRestart: bridge?.restartRequired ?? false,
     error: proxy?.lastError ?? null,
     notice: proxy?.notice ?? null,
     updateAttention: updates?.attention ?? "none",
@@ -71,12 +71,10 @@ export function headline({ proxy, runtime, enhancedRuntime, overview, updates }:
   return { ...base, modelIsLive: true, tone: "ok", labelKey: "status.live" };
 }
 
-export function attention({ runtime, overview }: SystemStatus): Partial<Record<ScreenId, number>> {
+export function attention({ runtime }: SystemStatus): Partial<Record<ScreenId, number>> {
   const result: Partial<Record<ScreenId, number>> = {};
-  const findings = overview?.findings.length ?? 0;
-  if (findings > 0) result.today = findings;
-  const modelReasons = (runtime?.restartReasons ?? []).filter((reason) =>
-    reason.code !== "desktopUpdateReady" && reason.code !== "remoteUpdateReady",
+  const modelReasons = (runtime?.restartReasons ?? []).filter(
+    (reason) => reason.code !== "desktopUpdateReady",
   );
   if (runtime?.restartRequired && modelReasons.length) {
     result.models = Math.max(1, modelReasons.length);
