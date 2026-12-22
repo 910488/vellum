@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, recordInvokeResult } from "@/lib/api";
 import { EMPTY_STATUS, attention, type SystemStatus } from "@/lib/status";
@@ -37,11 +37,15 @@ export function App() {
   const statusLoadGeneration = useRef(0);
   const refreshInFlight = useRef<Promise<void> | null>(null);
   const pageRefreshWaiter = useRef<{ version: number; resolve: () => void } | null>(null);
+  const canvas = useRef<HTMLElement | null>(null);
+  /* 各頁共用同一個捲動容器，所以要各記各的位置，否則從設定底部切去模型會落在半路。 */
+  const scrollTops = useRef(new Map<ScreenId, number>());
 
   const navigate = useCallback((requested: ScreenId) => {
     const next = accessibleScreen(requested);
     if (next === screen) return;
     const startedAt = performance.now();
+    scrollTops.current.set(screen, canvas.current?.scrollTop ?? 0);
     setMountedScreens((current) => {
       const updated = new Set(current);
       // Set insertion order doubles as a tiny LRU. Keeping the current page
@@ -66,6 +70,10 @@ export function App() {
         performance.now() - startedAt,
       );
     });
+  }, [screen]);
+
+  useLayoutEffect(() => {
+    if (canvas.current) canvas.current.scrollTop = scrollTops.current.get(screen) ?? 0;
   }, [screen]);
 
   const refresh = useCallback(async (force = false, manageSpinner = true) => {
@@ -253,7 +261,7 @@ export function App() {
           updateAttention={(status.updates?.attention ?? "none") !== "none"}
         />
 
-        <main className="canvas">
+        <main className="canvas" ref={canvas}>
           {mountedScreens.has("today") ? (
             <div className="screen-slot" hidden={screen !== "today"}>
             <Today

@@ -22,6 +22,8 @@ const apiMocks = vi.hoisted(() => ({
   getDesktopBridgeStatus: vi.fn(),
   getOverview: vi.fn(),
   getUpdateStatus: vi.fn(),
+  listCatalogVersions: vi.fn(),
+  getWebSearchSettings: vi.fn(),
   subscribeProxyLifecycle: vi.fn(),
 }));
 
@@ -388,6 +390,8 @@ describe("proxy lifecycle events reach the UI without a poll", () => {
     apiMocks.getRuntimeStatus.mockResolvedValue(runtimeStopped);
     apiMocks.getDesktopBridgeStatus.mockResolvedValue(bridgeIdle);
     apiMocks.getOverview.mockResolvedValue(overview);
+    apiMocks.listCatalogVersions.mockResolvedValue([]);
+    apiMocks.getWebSearchSettings.mockResolvedValue(null);
     apiMocks.getUpdateStatus.mockResolvedValue({
       desktop: { component: "desktop", currentVersion: "0.2.9", availableVersion: null, stagedVersion: null, channel: "stable", phase: "idle", applyCondition: "idle", releaseNotes: null, failureReason: null, operationId: null, targetVersion: null, downloadBytes: 0, downloadTotal: 0, liveAutoUpdate: false },
       preferences: { channel: "stable", autoCheck: true, autoDownload: true },
@@ -415,6 +419,21 @@ describe("proxy lifecycle events reach the UI without a poll", () => {
     render(<App />);
     const pill = await screen.findByText(i18n.t("status.restartCodexRequired"));
     expect(pill.closest("[title]")?.getAttribute("title")).toBe(i18n.t("status.restartReasonBridge"));
+  });
+
+  it("opens each page at its own scroll position", async () => {
+    render(<App />);
+    const go = (id: string) => fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${i18n.t(`navigation.${id}.label`)}`) }));
+    const canvas = screen.getByRole("main");
+    canvas.scrollTop = 640;
+    go("settings");
+    expect(canvas.scrollTop).toBe(0);
+    canvas.scrollTop = 120;
+    go("today");
+    expect(canvas.scrollTop).toBe(640);
+    go("settings");
+    expect(canvas.scrollTop).toBe(120);
+    await screen.findByRole("heading", { name: i18n.t("tabPolish.settingsTitle") });
   });
 
   it("shows preparing stages from events while the start command is still in flight", async () => {

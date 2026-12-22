@@ -303,9 +303,11 @@ export function WebSearch({
         </>
       ) : null}
 
-      <p className="note" style={{ marginTop: 12 }}>
-        {webSearchSaving ? t("common.processing") : webSearchNotice ?? ""}
-      </p>
+      {webSearchSaving || webSearchNotice ? (
+        <p className="note" role="status" style={{ marginTop: 12 }}>
+          {webSearchSaving ? t("common.processing") : webSearchNotice}
+        </p>
+      ) : null}
     </Card>
   );
 }
