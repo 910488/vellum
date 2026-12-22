@@ -18,9 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vellum_lib::catalog::write_catalog_with_model_routes;
 use vellum_lib::codex::{apply_proxy_config, CodexPaths};
-use vellum_lib::model::{
-    AuthKind, CreateRouteInput, ProviderKind, SubagentMode, SubagentSettings, WireFormat,
-};
+use vellum_lib::model::{AuthKind, CreateRouteInput, ProviderKind, WireFormat};
 use vellum_lib::state::AppState;
 
 #[derive(Clone, Debug)]
@@ -453,14 +451,6 @@ async fn ui_selected_third_party_model_is_used_by_a_real_native_codex_spawn() {
         .expect("child catalog model")
         .clone();
     *target_child.lock().expect("child id poisoned") = child.upstream_model.clone();
-    state
-        .set_subagent_settings(SubagentSettings {
-            mode: SubagentMode::Custom,
-            route_id: Some(route.id.clone()),
-            catalog_id: Some(child.catalog_id.clone()),
-            reasoning_effort: None,
-        })
-        .expect("persist UI-equivalent subagent setting");
 
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -518,16 +508,19 @@ async fn ui_selected_third_party_model_is_used_by_a_real_native_codex_spawn() {
     apply_proxy_config(
         &paths,
         &format!("http://{proxy_address}/v1"),
-        &state.subagent_settings(),
         TEST_BOUNDARY_KEY,
         proxy_address.port(),
     )
-    .expect("apply Vellum config and [agents] defaults");
-    let config = std::fs::read_to_string(&paths.config).expect("read applied config");
-    assert!(config.contains(&format!(
-        "default_subagent_model = \"{}\"",
+    .expect("apply Vellum config");
+    // The child model comes from Codex's own `[agents]` default, which a user
+    // sets in `config.toml`.
+    let mut config = std::fs::read_to_string(&paths.config).expect("read applied config");
+    assert!(!config.contains("[agents]"));
+    config.push_str(&format!(
+        "\n[agents]\ndefault_subagent_model = \"{}\"\n",
         child.catalog_id
-    )));
+    ));
+    std::fs::write(&paths.config, config).expect("choose the child model");
 
     let binary = codex_binary();
     assert!(

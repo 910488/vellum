@@ -146,11 +146,6 @@ struct Inner {
     /// `POST /v1/alpha/search`. Default for a fresh install: OFF.
     #[serde(default)]
     web_search: crate::web_search::WebSearchSettings,
-    /// Vellum-managed defaults for Codex native sub-agents. `inherit` keeps
-    /// Codex's own behaviour; `custom` writes `[agents]` defaults on the next
-    /// Proxy apply and hot-updates them while the Proxy is running.
-    #[serde(default)]
-    subagent: SubagentSettings,
     #[serde(default)]
     remote_sidebar_forced: bool,
     /// Hide the Remote Manager even when managed hosts exist. Kept separate
@@ -257,7 +252,6 @@ impl AppState {
             overrides: HashMap::new(),
             findings: Vec::new(),
             web_search: crate::web_search::WebSearchSettings::default(),
-            subagent: SubagentSettings::default(),
             remote_sidebar_forced: false,
             remote_sidebar_hidden: false,
         });
@@ -996,10 +990,6 @@ impl AppState {
         persist_inner(&self.data_root, &guard);
     }
 
-    pub fn subagent_settings(&self) -> SubagentSettings {
-        self.inner.lock().expect("state poisoned").subagent.clone()
-    }
-
     pub(crate) fn remote_sidebar_mode(&self) -> RemoteSidebarMode {
         let inner = self.inner.lock().expect("app state poisoned");
         if inner.remote_sidebar_hidden {
@@ -1020,65 +1010,6 @@ impl AppState {
             (inner.remote_sidebar_forced, inner.remote_sidebar_hidden) = previous;
             return Err(AppError::Message(error));
         }
-        Ok(())
-    }
-
-    /// Validate and persist sub-agent defaults.
-    ///
-    /// `custom` requires an enabled Provider and a catalog model belonging to
-    /// it; an explicit reasoning effort must be verifiably supported by that
-    /// model. Stale selections are rejected at save time rather than silently
-    /// remapped, and `inherit` never touches Codex's own defaults.
-    pub fn set_subagent_settings(&self, settings: SubagentSettings) -> AppResult<()> {
-        if settings.mode == SubagentMode::Custom {
-            let route_id = settings
-                .route_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| AppError::Message("子代理預設需要選擇 Provider".into()))?;
-            let catalog_id = settings
-                .catalog_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| AppError::Message("子代理預設需要選擇模型".into()))?;
-            let routes = self.routes();
-            let route = routes
-                .iter()
-                .find(|route| route.id == route_id)
-                .ok_or_else(|| {
-                    AppError::Message(format!("Provider `{route_id}` 不存在或已停用"))
-                })?;
-            if !route.enabled {
-                return Err(AppError::Message(format!(
-                    "Provider `{}` 已停用，無法作為子代理預設",
-                    route.name
-                )));
-            }
-            let model = self
-                .model_routes()
-                .into_iter()
-                .find(|model| model.catalog_id == catalog_id && model.route_id == route_id)
-                .ok_or_else(|| {
-                    AppError::Message(format!(
-                        "模型 `{catalog_id}` 不存在於 Provider `{route_id}` 的可用清單"
-                    ))
-                })?;
-            if let Some(effort) = settings
-                .reasoning_effort
-                .as_deref()
-                .filter(|effort| !effort.is_empty())
-            {
-                if !model.reasoning_efforts.iter().any(|known| known == effort) {
-                    return Err(AppError::Message(format!(
-                        "模型 `{}` 未驗證支援 reasoning effort `{effort}`",
-                        model.upstream_model
-                    )));
-                }
-            }
-        }
-        let mut guard = self.inner.lock().expect("state poisoned");
-        guard.subagent = settings;
-        persist_inner(&self.data_root, &guard);
         Ok(())
     }
 
@@ -2644,7 +2575,6 @@ mod tests {
             overrides: HashMap::new(),
             findings: Vec::new(),
             web_search: crate::web_search::WebSearchSettings::default(),
-            subagent: SubagentSettings::default(),
             remote_sidebar_forced: false,
             remote_sidebar_hidden: false,
         };
@@ -2951,119 +2881,6 @@ mod tests {
             })
             .unwrap_err();
         assert!(format!("{error}").contains("不同 Provider"));
-    }
-
-    #[test]
-    fn subagent_settings_default_to_inherit_and_persist_across_reopen() {
-        let temp = tempfile::tempdir().unwrap();
-        let state = AppState::with_data_dir(temp.path().to_path_buf());
-        let defaults = state.subagent_settings();
-        assert_eq!(defaults.mode, SubagentMode::Inherit);
-        assert_eq!(defaults.route_id, None);
-        assert_eq!(defaults.catalog_id, None);
-        assert_eq!(defaults.reasoning_effort, None);
-
-        let official = state
-            .model_routes()
-            .into_iter()
-            .find(|model| model.route_id == "openai-official")
-            .expect("seeded official model");
-        let custom = SubagentSettings {
-            mode: SubagentMode::Custom,
-            route_id: Some(official.route_id.clone()),
-            catalog_id: Some(official.catalog_id.clone()),
-            reasoning_effort: None,
-        };
-        state.set_subagent_settings(custom.clone()).unwrap();
-        assert_eq!(state.subagent_settings(), custom);
-
-        let reopened = AppState::with_data_dir(temp.path().to_path_buf());
-        assert_eq!(reopened.subagent_settings(), custom);
-    }
-
-    #[test]
-    fn subagent_custom_rejects_unknown_disabled_or_unsupported_selections() {
-        let temp = tempfile::tempdir().unwrap();
-        let state = AppState::with_data_dir(temp.path().to_path_buf());
-        let official = state
-            .model_routes()
-            .into_iter()
-            .find(|model| model.route_id == "openai-official")
-            .expect("seeded official model");
-
-        // Unknown Provider.
-        let error = state
-            .set_subagent_settings(SubagentSettings {
-                mode: SubagentMode::Custom,
-                route_id: Some("missing-provider".into()),
-                catalog_id: Some(official.catalog_id.clone()),
-                reasoning_effort: None,
-            })
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("不存在或已停用"), "{error}");
-
-        // A catalog model that does not belong to the selected Provider.
-        let error = state
-            .set_subagent_settings(SubagentSettings {
-                mode: SubagentMode::Custom,
-                route_id: Some(official.route_id.clone()),
-                catalog_id: Some("grok-cli:grok-4.5".into()),
-                reasoning_effort: None,
-            })
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("不存在於 Provider"), "{error}");
-
-        // Disabled Provider.
-        assert!(state.set_route_enabled("openai-official", false));
-        let error = state
-            .set_subagent_settings(SubagentSettings {
-                mode: SubagentMode::Custom,
-                route_id: Some(official.route_id.clone()),
-                catalog_id: Some(official.catalog_id.clone()),
-                reasoning_effort: None,
-            })
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("已停用"), "{error}");
-        assert!(state.set_route_enabled("openai-official", true));
-
-        // An effort the model has not verified.
-        let error = state
-            .set_subagent_settings(SubagentSettings {
-                mode: SubagentMode::Custom,
-                route_id: Some(official.route_id.clone()),
-                catalog_id: Some(official.catalog_id.clone()),
-                reasoning_effort: Some("definitely-not-supported".into()),
-            })
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("未驗證支援"), "{error}");
-    }
-
-    #[test]
-    fn subagent_settings_migrate_to_inherit_from_old_settings_file() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            temp.path().join("settings.json"),
-            serde_json::json!({
-                "routes": [],
-                "review": {
-                    "onEdit": false,
-                    "beforeSend": true,
-                    "beforeCompact": true,
-                    "routeId": "",
-                    "model": ""
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let state = AppState::with_data_dir(temp.path().to_path_buf());
-        assert_eq!(state.subagent_settings().mode, SubagentMode::Inherit);
-        assert_eq!(state.subagent_settings().catalog_id, None);
-        assert_eq!(state.subagent_settings().reasoning_effort, None);
     }
 
     /// Legacy shape from before Brave-only consolidation: an explicit

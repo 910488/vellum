@@ -39,14 +39,15 @@ const MANAGED_FEATURE_KEYS: &[&str] = &[
     "enable_request_compression",
     "image_generation",
 ];
-/// Keys under `[agents]` that Vellum manages for native Codex sub-agents.
-/// Only these two nested keys are written and restored; everything else in
-/// `[agents]` (enabled, thread caps, custom agent files, …) is left alone.
+/// Codex's sub-agent default keys under `[agents]`. Vellum never writes values
+/// of its own here, but a config or lease from an older version can still hold
+/// some, so apply and restore return both keys to the user's originals.
+/// Everything else in `[agents]` (enabled, thread caps, custom agent files, …)
+/// is left alone.
 const MANAGED_AGENT_KEYS: &[&str] = &[
     "default_subagent_model",
     "default_subagent_reasoning_effort",
 ];
-pub const MIN_NATIVE_SUBAGENT_DEFAULTS_VERSION: &str = "0.147.0";
 
 #[derive(Debug, Clone)]
 pub struct CodexPaths {
@@ -505,163 +506,6 @@ pub fn local_codex_candidates() -> Vec<PathBuf> {
         std::env::var_os("VELLUM_CODEX_BIN").map(PathBuf::from),
         std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
     )
-}
-
-fn command_output_with_timeout(
-    command: &mut std::process::Command,
-    timeout: std::time::Duration,
-) -> std::io::Result<std::process::Output> {
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = command.spawn()?;
-    let started = std::time::Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output();
-        }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait_with_output();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "command did not exit before capability probe timeout",
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
-pub fn native_subagent_capability() -> crate::model::SubagentCapability {
-    let minimum = parse_codex_version(MIN_NATIVE_SUBAGENT_DEFAULTS_VERSION)
-        .expect("native sub-agent minimum version is valid");
-    let mut failures = Vec::new();
-    for candidate in local_codex_candidates() {
-        let mut command = crate::process::background_command(&candidate);
-        command.arg("--version");
-        match command_output_with_timeout(&mut command, std::time::Duration::from_secs(3)) {
-            Ok(output) if output.status.success() => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let reported = format!("{stdout} {stderr}");
-                let Some(version) = parse_codex_version(&reported) else {
-                    failures.push(format!(
-                        "{} returned an unrecognized version",
-                        candidate.display()
-                    ));
-                    continue;
-                };
-                let version_text = format!("{}.{}.{}", version.0, version.1, version.2);
-                let supported = version >= minimum;
-                let desktop_version = installed_desktop_app_version();
-                return crate::model::SubagentCapability {
-                    supported,
-                    desktop_version: desktop_version.clone(),
-                    runtime_version: Some(version_text.clone()),
-                    detail: if supported {
-                        match desktop_version {
-                            Some(desktop) => format!(
-                                "Codex Desktop {desktop} runtime supports native sub-agent model defaults"
-                            ),
-                            None => "Codex Desktop runtime supports native sub-agent model defaults"
-                                .into(),
-                        }
-                    } else {
-                        format!(
-                            "Codex Desktop runtime {version_text} does not support native sub-agent model defaults; update the Desktop app (runtime {} or newer is required)",
-                            MIN_NATIVE_SUBAGENT_DEFAULTS_VERSION
-                        )
-                    },
-                };
-            }
-            Ok(output) => failures.push(format!(
-                "{} --version exited with {}",
-                candidate.display(),
-                output.status
-            )),
-            Err(error) => failures.push(format!("{}: {error}", candidate.display())),
-        }
-    }
-    crate::model::SubagentCapability {
-        supported: false,
-        desktop_version: installed_desktop_app_version(),
-        runtime_version: None,
-        detail: format!(
-            "Codex Desktop runtime was not found or could not be queried ({})",
-            failures.join("; ")
-        ),
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn installed_desktop_app_version() -> Option<String> {
-    let registry = dirs::data_local_dir()?
-        .join("OpenAI")
-        .join("Codex")
-        .join("chrome-native-hosts-v2.json");
-    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(registry).ok()?).ok()?;
-    value
-        .get("entries")?
-        .as_array()?
-        .iter()
-        .filter(|entry| {
-            entry
-                .pointer("/paths/resourcesPath")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|path| Path::new(path).is_dir())
-        })
-        .max_by_key(|entry| {
-            entry
-                .get("updatedAt")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-        })
-        .and_then(|entry| entry.get("appVersion"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-}
-
-#[cfg(target_os = "macos")]
-fn installed_desktop_app_version() -> Option<String> {
-    crate::install_paths::macos_codex_app_candidates(dirs::home_dir().as_deref())
-        .into_iter()
-        .map(|app| app.join("Contents").join("Info.plist"))
-        .find_map(|plist| {
-            if !plist.is_file() {
-                return None;
-            }
-            crate::process::background_command("plutil")
-                .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
-                .arg(&plist)
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-                .filter(|value| !value.is_empty())
-        })
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn installed_desktop_app_version() -> Option<String> {
-    None
-}
-
-pub fn ensure_native_subagent_supported(
-    settings: &crate::model::SubagentSettings,
-) -> AppResult<()> {
-    if settings.mode == crate::model::SubagentMode::Inherit {
-        return Ok(());
-    }
-    let capability = native_subagent_capability();
-    if capability.supported {
-        Ok(())
-    } else {
-        Err(AppError::Message(format!(
-            "nativeSubagentUnsupported: {}",
-            capability.detail
-        )))
-    }
 }
 
 /// Whether the installed Codex accepts the custom-provider shape Vellum needs.
@@ -1625,14 +1469,16 @@ fn scrub_vellum_from_baseline(
             changed = true;
         }
     }
-    for key in MANAGED_AGENT_KEYS {
-        if agent_key(document, key)
-            .and_then(Item::as_str)
-            .is_some_and(|value| value.starts_with("vlm-"))
-        {
+    // An older Vellum wrote the sub-agent model and its effort together, so an
+    // effort beside a Vellum model id is Vellum's as well.
+    if agent_key(document, "default_subagent_model")
+        .and_then(Item::as_str)
+        .is_some_and(|value| value.starts_with("vlm-"))
+    {
+        for key in MANAGED_AGENT_KEYS {
             remove_agent_key(document, key);
-            changed = true;
         }
+        changed = true;
     }
     changed
 }
@@ -1640,7 +1486,6 @@ fn scrub_vellum_from_baseline(
 pub fn apply_proxy_config(
     paths: &CodexPaths,
     proxy_base_url: &str,
-    subagent: &crate::model::SubagentSettings,
     boundary_key: &str,
     port: u16,
 ) -> AppResult<()> {
@@ -1709,7 +1554,7 @@ pub fn apply_proxy_config(
     remove_reserved_provider_tables(&mut document);
     write_vellum_provider(&mut document, proxy_base_url, boundary_key)?;
     write_vellum_official_provider(&mut document, proxy_base_url, boundary_key)?;
-    apply_subagent_keys(&mut document, subagent, Some(&original_doc));
+    restore_original_subagent_keys(&mut document, &original_doc);
     let applied = document.to_string();
 
     // `reconcile_lease` runs before this, on every start, and clears out any
@@ -1798,46 +1643,6 @@ fn relinquish_legacy_image_generation(
     match feature_item(original, KEY) {
         Some(item) => set_feature_item(current, KEY, item.clone()),
         None => remove_feature(current, KEY),
-    }
-}
-
-/// Hot-update the `[agents]` sub-agent defaults in a managed Codex config.
-///
-/// No-op while Vellum has no active lease: the settings are only persisted in
-/// Vellum and are applied by the next [`apply_proxy_config`]. When a lease is
-/// active the live config and the lease's `applied_config` are both updated,
-/// so a later restore still only reverts keys Vellum actually wrote.
-pub fn apply_subagent_defaults(
-    paths: &CodexPaths,
-    subagent: &crate::model::SubagentSettings,
-) -> AppResult<()> {
-    let Some(stored) = read_stored_lease(paths)? else {
-        return Ok(());
-    };
-    let original = parse_config(stored.original_config())?;
-    let current = read_config(&paths.config)?;
-    let mut document = parse_config(&current)?;
-    apply_subagent_keys(&mut document, subagent, Some(&original));
-    write_text_atomic(&paths.config, &document.to_string())?;
-
-    let mut applied_doc = parse_config(stored.applied_config())?;
-    apply_subagent_keys(&mut applied_doc, subagent, Some(&original));
-    let applied = applied_doc.to_string();
-    match stored {
-        StoredLease::V2(mut lease) => {
-            lease.applied_hash = hash_config(&applied);
-            lease.applied_config = applied;
-            write_json_atomic(&paths.lease, &lease)
-        }
-        StoredLease::Legacy {
-            original_config, ..
-        } => write_json_atomic(
-            &paths.lease,
-            &LegacyConfigLease {
-                original_config,
-                applied_config: applied,
-            },
-        ),
     }
 }
 
@@ -2058,41 +1863,12 @@ fn remove_agent_key(document: &mut DocumentMut, key: &str) {
     }
 }
 
-fn apply_subagent_keys(
-    document: &mut DocumentMut,
-    settings: &crate::model::SubagentSettings,
-    original: Option<&DocumentMut>,
-) {
-    use crate::model::SubagentMode;
-    match settings.mode {
-        SubagentMode::Inherit => {
-            for key in MANAGED_AGENT_KEYS {
-                // Inherit means Vellum does not manage these keys: restore the
-                // values Codex had when the lease started instead of removing
-                // them, so a user's own sub-agent defaults keep working while
-                // Vellum is active. Custom-to-inherit therefore relinquishes
-                // Vellum's written values and returns to the original ones.
-                match original.and_then(|doc| agent_key(doc, key)) {
-                    Some(item) => set_agent_key(document, key, item.clone()),
-                    None => remove_agent_key(document, key),
-                }
-            }
-        }
-        SubagentMode::Custom => {
-            match settings.catalog_id.as_deref().filter(|id| !id.is_empty()) {
-                Some(model) => set_agent_key(document, "default_subagent_model", value(model)),
-                None => remove_agent_key(document, "default_subagent_model"),
-            }
-            match settings
-                .reasoning_effort
-                .as_deref()
-                .filter(|effort| !effort.is_empty())
-            {
-                Some(effort) => {
-                    set_agent_key(document, "default_subagent_reasoning_effort", value(effort))
-                }
-                None => remove_agent_key(document, "default_subagent_reasoning_effort"),
-            }
+/// Give Codex's sub-agent defaults the values they had when the lease started.
+fn restore_original_subagent_keys(document: &mut DocumentMut, original: &DocumentMut) {
+    for key in MANAGED_AGENT_KEYS {
+        match agent_key(original, key) {
+            Some(item) => set_agent_key(document, key, item.clone()),
+            None => remove_agent_key(document, key),
         }
     }
 }
@@ -2325,7 +2101,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_codex_cli_versions_for_native_subagent_gate() {
+    fn parses_codex_cli_versions() {
         assert_eq!(parse_codex_version("codex-cli 0.147.0"), Some((0, 147, 0)));
         assert_eq!(parse_codex_version("codex 1.2.3-beta.1"), Some((1, 2, 3)));
         assert_eq!(parse_codex_version("not-a-version"), None);
@@ -2379,7 +2155,6 @@ mod tests {
             assert!(detail.contains(&location.display().to_string()));
         }
     }
-    use crate::model::{SubagentMode, SubagentSettings};
 
     fn paths(root: &Path) -> CodexPaths {
         CodexPaths {
@@ -2545,7 +2320,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -2610,7 +2384,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -2665,7 +2438,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -2726,8 +2498,7 @@ mod tests {
             apply_proxy_config(
                 &paths,
                 "http://127.0.0.1:15721/v1",
-                &SubagentSettings::default(),
-                TEST_BOUNDARY_KEY,
+                    TEST_BOUNDARY_KEY,
                 15721,
             )
             .unwrap();
@@ -2775,7 +2546,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -2808,7 +2578,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -2846,7 +2615,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -2894,7 +2662,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -2938,7 +2705,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -2970,7 +2736,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3015,7 +2780,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3036,7 +2800,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3081,7 +2844,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3114,7 +2876,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3162,7 +2923,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3201,7 +2961,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3242,7 +3001,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3259,17 +3017,44 @@ mod tests {
         assert_eq!(restored["features"]["other"].as_bool(), Some(true));
     }
 
-    fn custom_subagent(model: &str, effort: Option<&str>) -> SubagentSettings {
-        SubagentSettings {
-            mode: SubagentMode::Custom,
-            route_id: Some("grok-cli".into()),
-            catalog_id: Some(model.into()),
-            reasoning_effort: effort.map(str::to_string),
-        }
+    /// Leave the config and lease the way an older Vellum did when it managed
+    /// the sub-agent defaults: both name its values.
+    fn write_old_subagent_defaults(paths: &CodexPaths, model: &str, effort: Option<&str>) {
+        let write = |text: &str| {
+            let mut document = text.parse::<DocumentMut>().unwrap();
+            set_agent_key(&mut document, "default_subagent_model", value(model));
+            match effort {
+                Some(effort) => set_agent_key(
+                    &mut document,
+                    "default_subagent_reasoning_effort",
+                    value(effort),
+                ),
+                None => remove_agent_key(&mut document, "default_subagent_reasoning_effort"),
+            }
+            document.to_string()
+        };
+        let live = std::fs::read_to_string(&paths.config).unwrap();
+        std::fs::write(&paths.config, write(&live)).unwrap();
+        let mut lease: ConfigLeaseV2 =
+            serde_json::from_slice(&std::fs::read(&paths.lease).unwrap()).unwrap();
+        lease.applied_config = write(&lease.applied_config);
+        lease.applied_hash = hash_config(&lease.applied_config);
+        write_json_atomic(&paths.lease, &lease).unwrap();
+    }
+
+    fn apply(paths: &CodexPaths) {
+        apply_proxy_config(paths, "http://127.0.0.1:15721/v1", TEST_BOUNDARY_KEY, 15721).unwrap();
+    }
+
+    fn live_config(paths: &CodexPaths) -> DocumentMut {
+        std::fs::read_to_string(&paths.config)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap()
     }
 
     #[test]
-    fn custom_subagent_defaults_are_written_and_restored_without_touching_other_agents_keys() {
+    fn restoring_an_old_lease_removes_vellums_subagent_defaults_and_no_other_agents_key() {
         let temp = tempfile::tempdir().unwrap();
         let paths = paths(temp.path());
         std::fs::create_dir_all(paths.config.parent().unwrap()).unwrap();
@@ -3279,14 +3064,8 @@ mod tests {
         )
         .unwrap();
 
-        apply_proxy_config(
-            &paths,
-            "http://127.0.0.1:15721/v1",
-            &custom_subagent("vlm-test-model", Some("high")),
-            TEST_BOUNDARY_KEY,
-            15721,
-        )
-        .unwrap();
+        apply(&paths);
+        write_old_subagent_defaults(&paths, "vlm-test-model", Some("high"));
         let applied = std::fs::read_to_string(&paths.config)
             .unwrap()
             .parse::<DocumentMut>()
@@ -3340,20 +3119,13 @@ mod tests {
 ",
         )
         .unwrap();
-        apply_proxy_config(
-            &paths,
-            "http://127.0.0.1:15721/v1",
-            &custom_subagent("vlm-beb60d2887-qwen", None),
-            TEST_BOUNDARY_KEY,
-            15721,
-        )
-        .unwrap();
+        apply(&paths);
+        write_old_subagent_defaults(&paths, "vlm-beb60d2887-qwen", Some("high"));
         std::fs::remove_file(&paths.lease).unwrap();
 
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3363,6 +3135,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&paths.lease).unwrap()).unwrap();
         let baseline = lease.original_config.parse::<DocumentMut>().unwrap();
         assert!(agent_key(&baseline, "default_subagent_model").is_none());
+        assert!(agent_key(&baseline, "default_subagent_reasoning_effort").is_none());
         assert!(model_provider_item(&baseline, VELLUM_PROVIDER_NAME).is_none());
         assert!(model_provider_item(&baseline, VELLUM_OFFICIAL_PROVIDER_NAME).is_none());
         assert_ne!(
@@ -3377,6 +3150,7 @@ mod tests {
             .parse::<DocumentMut>()
             .unwrap();
         assert!(agent_key(&restored, "default_subagent_model").is_none());
+        assert!(agent_key(&restored, "default_subagent_reasoning_effort").is_none());
     }
 
     /// An install that already has a laundered lease on disk repairs it on the
@@ -3395,7 +3169,6 @@ mod tests {
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3419,7 +3192,6 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3434,69 +3206,7 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
     }
 
     #[test]
-    fn apply_subagent_defaults_hot_updates_live_config_and_lease() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = paths(temp.path());
-        std::fs::create_dir_all(paths.config.parent().unwrap()).unwrap();
-        std::fs::write(&paths.config, "model_provider = \"openai\"\n").unwrap();
-
-        apply_proxy_config(
-            &paths,
-            "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
-            TEST_BOUNDARY_KEY,
-            15721,
-        )
-        .unwrap();
-        apply_subagent_defaults(&paths, &custom_subagent("vlm-x", Some("low"))).unwrap();
-
-        let live = std::fs::read_to_string(&paths.config)
-            .unwrap()
-            .parse::<DocumentMut>()
-            .unwrap();
-        assert_eq!(
-            live["agents"]["default_subagent_model"].as_str(),
-            Some("vlm-x")
-        );
-        assert_eq!(
-            live["agents"]["default_subagent_reasoning_effort"].as_str(),
-            Some("low")
-        );
-
-        // The lease's applied_config must agree, so a later restore removes
-        // exactly the keys Vellum wrote.
-        let lease: ConfigLeaseV2 =
-            serde_json::from_slice(&std::fs::read(&paths.lease).unwrap()).unwrap();
-        let applied = lease.applied_config.parse::<DocumentMut>().unwrap();
-        assert_eq!(
-            applied["agents"]["default_subagent_model"].as_str(),
-            Some("vlm-x")
-        );
-
-        // Switching back to inherit removes both keys from config and lease.
-        apply_subagent_defaults(&paths, &SubagentSettings::default()).unwrap();
-        let live = std::fs::read_to_string(&paths.config)
-            .unwrap()
-            .parse::<DocumentMut>()
-            .unwrap();
-        assert!(live.get("agents").is_none());
-        let lease: ConfigLeaseV2 =
-            serde_json::from_slice(&std::fs::read(&paths.lease).unwrap()).unwrap();
-        assert!(lease
-            .applied_config
-            .parse::<DocumentMut>()
-            .unwrap()
-            .get("agents")
-            .is_none());
-
-        assert!(restore_proxy_config(&paths).unwrap());
-        let restored = std::fs::read_to_string(&paths.config).unwrap();
-        assert!(restored.contains("model_provider = \"openai\""));
-        assert!(!restored.contains("[agents]"));
-    }
-
-    #[test]
-    fn inherit_preserves_preexisting_subagent_defaults() {
+    fn applying_keeps_the_users_subagent_defaults_and_takes_old_vellum_ones_back() {
         let temp = tempfile::tempdir().unwrap();
         let paths = paths(temp.path());
         std::fs::create_dir_all(paths.config.parent().unwrap()).unwrap();
@@ -3506,12 +3216,11 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
         )
         .unwrap();
 
-        // Vellum starts in inherit mode: Codex's own sub-agent defaults stay in
-        // the live config instead of being deleted for the lease duration.
+        // Codex's own sub-agent defaults stay in the live config instead of
+        // being deleted for the lease duration.
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3530,10 +3239,10 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
             Some("low")
         );
 
-        // Custom writes Vellum's defaults; switching back to inherit restores
-        // the pre-existing values rather than removing them.
-        apply_subagent_defaults(&paths, &custom_subagent("vlm-x", Some("medium"))).unwrap();
-        apply_subagent_defaults(&paths, &SubagentSettings::default()).unwrap();
+        // Values an older Vellum left under a lease that is still held give way
+        // to the pre-existing ones on the next apply.
+        write_old_subagent_defaults(&paths, "vlm-x", Some("medium"));
+        apply(&paths);
         let live = std::fs::read_to_string(&paths.config)
             .unwrap()
             .parse::<DocumentMut>()
@@ -3565,6 +3274,26 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
         );
     }
 
+    /// The same update for someone who never had sub-agent defaults of their
+    /// own, including an Official model id that carries no `vlm-` prefix.
+    #[test]
+    fn applying_removes_old_vellum_subagent_defaults_when_there_was_no_original() {
+        for model in ["vlm-x", "gpt-5.6"] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = paths(temp.path());
+            std::fs::create_dir_all(paths.config.parent().unwrap()).unwrap();
+            std::fs::write(&paths.config, "model_provider = \"openai\"\n").unwrap();
+            apply(&paths);
+            write_old_subagent_defaults(&paths, model, Some("low"));
+
+            apply(&paths);
+            assert!(live_config(&paths).get("agents").is_none(), "{model}");
+
+            assert!(restore_proxy_config(&paths).unwrap());
+            assert!(live_config(&paths).get("agents").is_none(), "{model}");
+        }
+    }
+
     #[test]
     fn restore_returns_original_subagent_defaults_when_untouched() {
         let temp = tempfile::tempdir().unwrap();
@@ -3576,14 +3305,8 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
         )
         .unwrap();
 
-        apply_proxy_config(
-            &paths,
-            "http://127.0.0.1:15721/v1",
-            &custom_subagent("vlm-vellum", None),
-            TEST_BOUNDARY_KEY,
-            15721,
-        )
-        .unwrap();
+        apply(&paths);
+        write_old_subagent_defaults(&paths, "vlm-vellum", None);
         assert!(restore_proxy_config(&paths).unwrap());
         let restored = std::fs::read_to_string(&paths.config)
             .unwrap()
@@ -3603,14 +3326,8 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
         std::fs::create_dir_all(paths.config.parent().unwrap()).unwrap();
         std::fs::write(&paths.config, "model_provider = \"openai\"\n").unwrap();
 
-        apply_proxy_config(
-            &paths,
-            "http://127.0.0.1:15721/v1",
-            &custom_subagent("vlm-vellum", None),
-            TEST_BOUNDARY_KEY,
-            15721,
-        )
-        .unwrap();
+        apply(&paths);
+        write_old_subagent_defaults(&paths, "vlm-vellum", None);
         let mut edited = std::fs::read_to_string(&paths.config)
             .unwrap()
             .parse::<DocumentMut>()
@@ -3651,7 +3368,6 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )
@@ -3674,7 +3390,6 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
         apply_proxy_config(
             &paths,
             "http://127.0.0.1:15721/v1",
-            &SubagentSettings::default(),
             TEST_BOUNDARY_KEY,
             15721,
         )

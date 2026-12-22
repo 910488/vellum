@@ -741,59 +741,6 @@ pub enum ReviewPolicy {
     Failover,
 }
 
-/// Which sub-agent model default Vellum should manage in Codex.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum SubagentMode {
-    /// Leave Codex's own sub-agent defaults untouched (the parent model keeps
-    /// deciding what a spawned agent runs on).
-    #[default]
-    Inherit,
-    /// Write the selected Provider/model/effort as Codex's sub-agent defaults.
-    Custom,
-}
-
-/// Vellum-managed defaults for Codex native sub-agents.
-///
-/// Codex resolves each spawned agent independently: an explicit spawn value,
-/// then `[agents]` defaults, then the parent's value. Vellum only manages the
-/// `[agents].default_subagent_model` and
-/// `[agents].default_subagent_reasoning_effort` keys, so `inherit` keeps the
-/// existing Codex behaviour byte-for-byte and `custom` only adds defaults that
-/// an explicit spawn request can still override.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SubagentSettings {
-    #[serde(default)]
-    pub mode: SubagentMode,
-    /// Provider route the default model belongs to. The Provider itself is
-    /// derived from this route so a Provider/model mismatch can never be
-    /// persisted.
-    #[serde(default)]
-    pub route_id: Option<String>,
-    /// Stable catalog id written to `agents.default_subagent_model`.
-    #[serde(default)]
-    pub catalog_id: Option<String>,
-    /// Reasoning effort written to `agents.default_subagent_reasoning_effort`.
-    /// `None` means automatic: omit the key so the selected model uses its own
-    /// default effort.
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-}
-
-/// Runtime support for Codex's native `[agents]` default-model keys.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SubagentCapability {
-    pub supported: bool,
-    /// User-facing Desktop app build (for example `26.818.61809`).
-    pub desktop_version: Option<String>,
-    /// Bundled core version used only for capability verification. The UI
-    /// must not present this as the user's installed CLI version.
-    pub runtime_version: Option<String>,
-    pub detail: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewProviderStat {

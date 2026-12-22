@@ -382,7 +382,6 @@ async fn start_proxy_transaction_on(
     if let Err(error) = apply_proxy_config(
         &paths,
         &base_url,
-        &state.subagent_settings(),
         boundary_key_value.as_str(),
         bound_port,
     ) {
