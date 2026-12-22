@@ -783,38 +783,6 @@ impl Default for ReviewSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CompactionSegment {
-    /// Stable semantic key used by the renderer. `label` is presentation only.
-    #[serde(default)]
-    pub kind: String,
-    pub label: String,
-    pub before: u32,
-    pub after: u32,
-    pub tone: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompactionPreview {
-    pub before_tokens: u64,
-    pub after_tokens: u64,
-    #[serde(default = "default_true")]
-    pub after_tokens_exact: bool,
-    pub segments: Vec<CompactionSegment>,
-    pub keep_recent_turns: u32,
-    /// `official_canonical`, `local_canonical`, or `pending`.
-    #[serde(default)]
-    pub engine: String,
-    #[serde(default)]
-    pub readable_replay_tokens: u64,
-    #[serde(default)]
-    pub cross_session_tokens: u64,
-    #[serde(default)]
-    pub cross_session_available: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ProbeResult {
     pub reachable: bool,
     pub wire: Option<WireFormat>,

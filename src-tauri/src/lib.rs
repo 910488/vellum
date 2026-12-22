@@ -14,7 +14,6 @@ pub mod codex_oauth;
 pub mod codex_profile;
 pub mod codex_quota;
 pub mod commands;
-pub mod compaction;
 pub mod continuation;
 pub mod credentials;
 pub mod crypto;
@@ -31,7 +30,6 @@ pub mod harness;
 pub mod history;
 pub mod install_paths;
 mod log_retention;
-pub mod loop_guard;
 pub mod model;
 pub mod panic_hook;
 pub mod policy;
@@ -323,11 +321,6 @@ pub fn run() {
             commands::get_review_settings,
             commands::set_review_settings,
             commands::get_review_stats,
-            commands::get_compaction_preview,
-            commands::get_compaction_detail,
-            commands::get_compaction_snapshot,
-            commands::get_compaction_handoffs,
-            commands::get_compaction_transcript,
             commands::run_review,
             commands::get_proxy_status,
             commands::get_catalog_status,

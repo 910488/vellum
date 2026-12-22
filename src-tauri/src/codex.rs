@@ -665,18 +665,9 @@ pub struct CodexSessionRuntime {
 pub struct CodexCompactionEvent {
     pub created_at: i64,
     pub event_id: i64,
-    /// The Codex thread this compaction happened in, as the rollout file
-    /// names it — a bare uuid. It is deliberately *not* a conversation key:
-    /// the same conversation is called three different things depending on
-    /// who is naming it, so binding an event to a session goes through
-    /// [`conversation_key_matches`] rather than string equality.
-    pub thread_id: Option<String>,
     pub label: Option<String>,
     pub tokens_before: Option<u64>,
     pub tokens_after: Option<u64>,
-    /// Verbatim replacement summary persisted by current Codex rollouts.
-    /// Official compactions leave this empty and persist only opaque state.
-    pub replacement_text: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -764,9 +755,8 @@ pub fn read_recent_compaction_events(limit: usize) -> Vec<CodexCompactionEvent> 
             continue;
         }
         let complete = scan.trailing.drain(..complete_len).collect::<Vec<_>>();
-        let thread_id = thread_id_from_rollout_path(path);
-        let label = thread_id.as_ref().and_then(|id| labels.get(id)).cloned();
-        parse_compaction_lines(&complete, thread_id, label, scan);
+        let label = thread_id_from_rollout_path(path).and_then(|id| labels.get(&id).cloned());
+        parse_compaction_lines(&complete, label, scan);
     }
 
     let mut events = candidates
@@ -797,12 +787,7 @@ fn collect_rollout_files(directory: &Path, result: &mut Vec<(PathBuf, SystemTime
     }
 }
 
-fn parse_compaction_lines(
-    bytes: &[u8],
-    thread_id: Option<String>,
-    label: Option<String>,
-    scan: &mut RolloutScan,
-) {
+fn parse_compaction_lines(bytes: &[u8], label: Option<String>, scan: &mut RolloutScan) {
     for line in bytes.split(|byte| *byte == b'\n') {
         if line.is_empty() {
             continue;
@@ -847,31 +832,14 @@ fn parse_compaction_lines(
             .last()
             .is_some_and(|event| (timestamp_ms / 1000 - event.created_at).abs() <= 2);
         if duplicate {
-            if scan
-                .events
-                .last()
-                .is_some_and(|event| event.replacement_text.is_none())
-            {
-                scan.events.last_mut().unwrap().replacement_text = value
-                    .pointer("/payload/message")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|text| !text.trim().is_empty())
-                    .map(str::to_string);
-            }
             continue;
         }
         scan.events.push(CodexCompactionEvent {
             created_at: timestamp_ms / 1000,
             event_id: timestamp_ms,
-            thread_id: thread_id.clone(),
             label: label.clone(),
             tokens_before: scan.last_tokens,
             tokens_after: None,
-            replacement_text: value
-                .pointer("/payload/message")
-                .and_then(serde_json::Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .map(str::to_string),
         });
         scan.pending_event = Some(scan.events.len() - 1);
     }
@@ -3554,7 +3522,6 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
         let mut scan = RolloutScan::default();
         parse_compaction_lines(
             lines.as_bytes(),
-            Some("01a079b3-33f3-7bb3-a4c9-e60261a5267d".into()),
             Some("Fix Vellum".into()),
             &mut scan,
         );
@@ -3563,10 +3530,6 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
         assert_eq!(scan.events[0].tokens_before, Some(224_440));
         assert_eq!(scan.events[0].tokens_after, Some(13_097));
         assert_eq!(scan.events[0].label.as_deref(), Some("Fix Vellum"));
-        assert_eq!(
-            scan.events[0].replacement_text.as_deref(),
-            Some("  summary\n")
-        );
     }
 
     #[test]
@@ -3577,7 +3540,7 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
             "{\"timestamp\":\"2026-08-20T12:02:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":12000}}}}\n",
         );
         let mut scan = RolloutScan::default();
-        parse_compaction_lines(lines.as_bytes(), None, None, &mut scan);
+        parse_compaction_lines(lines.as_bytes(), None, &mut scan);
 
         assert_eq!(scan.events.len(), 1);
         assert_eq!(scan.events[0].tokens_before, Some(200_000));
