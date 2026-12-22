@@ -284,6 +284,13 @@ impl RuntimeError {
         let status = self.http_status();
         let code = if matches!(self, Self::PreviousResponseNotFound(_)) {
             "previous_response_not_found"
+        } else if matches!(self, Self::ProviderRequestRejected { upstream_status, message }
+            if is_context_window_error(*upstream_status, message))
+        {
+            // Codex compacts, or drops the oldest items when it is already
+            // compacting, only for this code. `invalid_prompt` ends the turn
+            // and leaves the thread just as full, so every retry fails too.
+            "context_length_exceeded"
         } else if status == axum::http::StatusCode::BAD_REQUEST {
             "invalid_prompt"
         } else {
@@ -349,6 +356,35 @@ impl RuntimeError {
         let status = self.http_status();
         (status, Json(self.to_error_payload())).into_response()
     }
+}
+
+/// Recognize a provider's "input is longer than my context window" rejection.
+///
+/// Codex has a typed `ContextWindowExceeded` error from a single provider.
+/// Vellum spans several, so this matches on the status plus the bounded
+/// provider diagnostic. It is deliberately conservative: a request that is
+/// merely malformed must not be mistaken for a context-window rejection, or
+/// the retreat loop would silently discard history to fix a bug it cannot fix.
+pub(crate) fn is_context_window_error(status: u16, diagnostic: &str) -> bool {
+    if !matches!(status, 400 | 413 | 422) {
+        return false;
+    }
+    let haystack = diagnostic.to_ascii_lowercase();
+    const SIGNALS: &[&str] = &[
+        "context_length_exceeded",
+        "context length exceeded",
+        "maximum context length",
+        "context window",
+        "too many tokens",
+        "reduce the length of the messages",
+        "input is too long",
+        "prompt is too long",
+        "request too large",
+        // llama.cpp
+        "exceeds the available context size",
+        "exceed_context_size_error",
+    ];
+    SIGNALS.iter().any(|signal| haystack.contains(signal))
 }
 
 #[cfg(test)]
