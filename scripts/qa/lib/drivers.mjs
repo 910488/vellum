@@ -26,5 +26,5 @@ export function controlFallbackRejected(matrixCase) {
 }
 
 export function candidateGateIsNotLiveTask(source) {
-  return source === "enhanced-integration-gate" || source === "candidate-provider-gate";
+  return source === "candidate-provider-gate";
 }

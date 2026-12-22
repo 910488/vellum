@@ -227,7 +227,7 @@ export function injectSpecs(kind, outDir) {
             ? {
                 verdict: "NOT_RUN",
                 reason: "case-driver-unavailable",
-                detail: "candidate provider gate must not count as a real Enhanced/Desktop task",
+                detail: "candidate provider gate must not count as a real Desktop task",
               }
             : { verdict: "PASS" };
         },

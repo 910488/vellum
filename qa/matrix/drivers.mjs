@@ -29,14 +29,6 @@ const EXPLICIT = {
     action: { kind: "invoke", control: "重新整理", controlType: "Button", process: "Vellum" },
     verify: { kind: "field-changed", field: "refreshedAt" },
   },
-  "tab.enhanced.recheck": {
-    action: { kind: "invoke", control: "重新檢查相容性", controlType: "Button", process: "Vellum" },
-    verify: { kind: "field-changed", field: "compatibilityCheckedAt" },
-  },
-  "tab.enhanced.export": {
-    action: { kind: "invoke", control: "匯出診斷", controlType: "Button", process: "Vellum" },
-    verify: { kind: "file-diff" },
-  },
 };
 
 const CONTROL_BY_ID = {
@@ -110,8 +102,7 @@ function verifyFor(item, kind) {
   if (item.id.includes("proxy-stop") || item.id === "tab.settings.exit" || item.id === "tray.exit") {
     return { kind: "process-stopped", name: "Vellum" };
   }
-  if (item.id === "enhanced.core.attestation-pin") return { kind: "attestation-pin" };
-  if (item.id.startsWith("enhanced.core.")) return { kind: "file-diff" };
+  if (item.id.startsWith("third-party.task.")) return { kind: "file-diff" };
   if (item.domain === "subagents" || item.domain === "guardian-review") {
     return { kind: "usage-source", source: "provider" };
   }

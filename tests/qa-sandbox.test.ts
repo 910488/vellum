@@ -228,7 +228,7 @@ describe("credential channel", () => {
 describe("models + budget expansion", () => {
   it("expands models arrays onto pinned ids", () => {
     const expanded = expandModels([
-      { id: "enhanced.core.read-file", models: ["opencode-mimo-2.5", "qwen"] },
+      { id: "third-party.task.read-file", models: ["opencode-mimo-2.5", "qwen"] },
     ]);
     expect(expanded.map((item) => item.model)).toEqual(["opencode-mimo-2.5", "qwen"]);
     expect(assertPinnedModel("some-mimo-2.5-chat", "opencode-mimo-2.5").ok).toBe(true);
@@ -256,7 +256,7 @@ describe("drivers", () => {
         expect(driver?.action?.control, item.id).not.toBe(tab);
       }
     }
-    expect(driverFor("enhanced.core.read-file")?.action.kind).toBe("live-session");
+    expect(driverFor("third-party.task.read-file")?.action.kind).toBe("live-session");
     expect(driverFor("subagent.spawn-two")?.action.kind).toBe("live-session");
     expect(driverFor("guardian.known-defect")?.action.kind).toBe("live-session");
     expect(driverFor("remote.deploy.clean-host")?.action.kind).toBe("remote-ui");
@@ -358,19 +358,19 @@ describe("drivers", () => {
   });
 
   it("dispatches distinct live runners and refuses a shared fileChanged blob", () => {
-    expect(liveRunnerFor("subagent.spawn-two")).not.toBe(liveRunnerFor("enhanced.core.edit-function"));
-    expect(liveRunnerFor("guardian.known-defect")).not.toBe(liveRunnerFor("enhanced.core.edit-function"));
-    expect(liveRunnerFor("enhanced.core.continue")).not.toBe(liveRunnerFor("enhanced.core.cancel"));
+    expect(liveRunnerFor("subagent.spawn-two")).not.toBe(liveRunnerFor("third-party.task.edit-function"));
+    expect(liveRunnerFor("guardian.known-defect")).not.toBe(liveRunnerFor("third-party.task.edit-function"));
+    expect(liveRunnerFor("third-party.task.continue")).not.toBe(liveRunnerFor("third-party.task.cancel"));
     const shared = {
-      caseId: "enhanced.core.edit-function",
-      runner: "enhanced-edit",
-      observationSource: "vellum-enhanced-session-events",
+      caseId: "third-party.task.edit-function",
+      runner: "task-edit",
+      observationSource: "codex-session-events",
       completed: true,
       execCode: 0,
       fileChanged: true,
       sessionId: "thread-1",
     };
-    const edit = scoreLiveCase("enhanced.core.edit-function", shared, { kind: "file-diff" });
+    const edit = scoreLiveCase("third-party.task.edit-function", shared, { kind: "file-diff" });
     const spawn = scoreLiveCase("subagent.spawn-two", shared, { kind: "file-diff" });
     expect(edit.ok).toBe(true);
     expect(spawn.ok).toBe(false);
@@ -380,7 +380,7 @@ describe("drivers", () => {
       {
         caseId: "subagent.spawn-two",
         runner: "subagent-spawn",
-        observationSource: "vellum-enhanced-session-events",
+        observationSource: "codex-session-events",
         completed: true,
         execCode: 0,
         fileChanged: true,
@@ -398,13 +398,13 @@ describe("drivers", () => {
     expect(src).toMatch(/case-driver-unavailable/);
     expect(src).toMatch(/pinned model/);
     expect(src).toMatch(/round budget/);
-    expect(src).not.toMatch(/function\s+Invoke-Codex|&\s+\$cli|Start-EnhancedTask/);
+    expect(src).not.toMatch(/function\s+Invoke-Codex|&\s+\$cli|Start-LiveTask/);
   });
 
-  it("rejects live output that lacks native Enhanced event provenance", () => {
+  it("rejects live output that lacks native session event provenance", () => {
     const result = scoreLiveCase(
-      "enhanced.core.edit-function",
-      { caseId: "enhanced.core.edit-function", runner: "enhanced-edit", fileChanged: true, sessionId: "stale" },
+      "third-party.task.edit-function",
+      { caseId: "third-party.task.edit-function", runner: "task-edit", fileChanged: true, sessionId: "stale" },
       { kind: "file-diff" },
     );
     expect(result).toMatchObject({ ok: false, verdict: "FAIL", reason: "outcome-not-verified" });
@@ -416,7 +416,7 @@ describe("drivers", () => {
       {
         caseId: "subagent.spawn-two",
         runner: "subagent-spawn",
-        observationSource: "vellum-enhanced-session-events",
+        observationSource: "codex-session-events",
         completed: true,
         execCode: 0,
         fileChanged: true,
@@ -455,15 +455,6 @@ describe("drivers", () => {
       verify: { kind: "usage-source", source: "provider" },
     });
     expect(result).toMatchObject({ ok: false, reason: "outcome-not-verified" });
-  });
-
-  it("requires the full attestation digest", () => {
-    const result = assertionAfterAction({
-      before: {},
-      after: { digest: `sha256:${"a".repeat(12)}${"b".repeat(52)}` },
-      verify: { kind: "attestation-pin", digest: `sha256:${"a".repeat(12)}${"c".repeat(52)}` },
-    });
-    expect(result).toMatchObject({ ok: false, reason: "attestation-mismatch" });
   });
 
   it("does not accept a claimed remote change when host state is identical", () => {

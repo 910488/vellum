@@ -3,16 +3,11 @@ import { assertionAfterAction } from "./assert-after-action.mjs";
 
 /** One runner id per live-session family. A blob from runner A cannot score case B. */
 export const LIVE_RUNNERS = Object.freeze({
-  "enhanced.core.read-file": "enhanced-read",
-  "enhanced.core.edit-function": "enhanced-edit",
-  "enhanced.core.run-tests": "enhanced-tests",
-  "enhanced.core.continue": "enhanced-continue",
-  "enhanced.core.cancel": "enhanced-cancel",
-  "enhanced.core.attestation-pin": "enhanced-attest",
-  "enhanced.trait.tool-repeat.live": "trait-tool-repeat",
-  "enhanced.trait.context-recovery.live": "trait-context-recovery",
-  "enhanced.trait.continuation.live": "trait-continuation",
-  "enhanced.trait.cancel-priority.live": "trait-cancel-priority",
+  "third-party.task.read-file": "task-read",
+  "third-party.task.edit-function": "task-edit",
+  "third-party.task.run-tests": "task-tests",
+  "third-party.task.continue": "task-continue",
+  "third-party.task.cancel": "task-cancel",
   "subagent.spawn-two": "subagent-spawn",
   "subagent.message": "subagent-message",
   "subagent.wait": "subagent-wait",
@@ -53,7 +48,7 @@ export function scoreLiveCase(caseId, evidence, verify) {
   }
   if (
     evidence.caseId !== caseId ||
-    evidence.observationSource !== "vellum-enhanced-session-events" ||
+    evidence.observationSource !== "codex-session-events" ||
     evidence.completed !== true ||
     evidence.execCode !== 0 ||
     !evidence.sessionId
@@ -62,7 +57,7 @@ export function scoreLiveCase(caseId, evidence, verify) {
       ok: false,
       verdict: "FAIL",
       reason: "outcome-not-verified",
-      detail: "live evidence must identify this exact case and a completed Enhanced session event stream",
+      detail: "live evidence must identify this exact case and a completed Codex session event stream",
     };
   }
   const after = {
@@ -71,8 +66,6 @@ export function scoreLiveCase(caseId, evidence, verify) {
     usageSource: evidence.usageSource ?? null,
     unit: evidence.unit ?? null,
     usage: evidence.usage ?? null,
-    digest: evidence.digest ?? null,
-    attestation: evidence.digest ? { digest: evidence.digest } : null,
     children: evidence.children ?? null,
     findings: evidence.findings ?? null,
   };

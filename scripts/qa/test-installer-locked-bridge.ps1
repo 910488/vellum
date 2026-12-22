@@ -52,8 +52,7 @@ OutFile "$installer"
 RequestExecutionLevel user
 ; Compile-time stand-ins for the isolated staged payload.
 !define VELLUM_INSTALL_BRIDGE 1
-!define VELLUM_INSTALL_CORE 1
-!define VELLUM_INSTALL_RELAY 0
+!define VELLUM_INSTALL_RELAY 1
 !include "$hook"
 Function CompileProductionHookOnly
   !insertmacro NSIS_HOOK_PREINSTALL
@@ -110,17 +109,17 @@ SectionEnd
     $partialBin = Join-Path $partialRoot 'binaries'
     New-Item -ItemType Directory -Path $partialBin | Out-Null
     $partialBridge = Join-Path $partialBin 'vellum-codex-app-server.exe'
-    $partialCore = Join-Path $partialBin 'vellum-enhanced-codex.exe'
+    $partialRelay = Join-Path $partialBin 'vellum-codex-relay.exe'
     Copy-Item -LiteralPath $bridge -Destination $partialBridge
     Copy-Item -LiteralPath $newImage -Destination (Join-Path $partialRoot 'vellum-proxy-desktop.exe')
-    [IO.File]::WriteAllBytes($partialCore, [byte[]](1, 2, 3))
-    $coreHash = (Get-FileHash -LiteralPath $partialCore).Hash
-    $locked = [IO.File]::Open($partialCore, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    [IO.File]::WriteAllBytes($partialRelay, [byte[]](1, 2, 3))
+    $relayHash = (Get-FileHash -LiteralPath $partialRelay).Hash
+    $locked = [IO.File]::Open($partialRelay, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     $setup = Start-Process -FilePath $installer -ArgumentList @('/S', ('/D=' + $partialRoot)) -WindowStyle Hidden -PassThru
     if (!$setup.WaitForExit(10000)) { throw 'partial-retirement installer did not exit' }
     if ($setup.ExitCode -eq 0) { throw 'second locked image should stop installation' }
     if ((Get-FileHash -LiteralPath $partialBridge).Hash -ne $oldHash) { throw 'first retired bridge was not restored' }
-    if ((Get-FileHash -LiteralPath $partialCore).Hash -ne $coreHash) { throw 'second original changed' }
+    if ((Get-FileHash -LiteralPath $partialRelay).Hash -ne $relayHash) { throw 'second original changed' }
     if (Get-ChildItem -LiteralPath $partialBin -Filter '*.old-*') { throw 'partial retirement left old images behind' }
     $pidFile = Join-Path $partialRoot 'relaunched-pid.txt'
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
@@ -134,41 +133,27 @@ SectionEnd
     $locked = $null
     Stop-Process -Id $relaunched.Id
     $relaunched.WaitForExit()
-    # The actual Desktop-only compile-time selection must leave both core
-    # locations intact, even when a core denies FILE_SHARE_DELETE.
-    $hotHook = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../src-tauri/windows/installer-hot-update-hooks.nsh'))
-    $hotInstaller = Join-Path $testRoot 'hot-setup.exe'
-    $hotScript = Join-Path $testRoot 'hot.nsi'
-    $hotNsis = $nsis.Replace($hook, $hotHook).Replace($installer, $hotInstaller).Replace('SectionEnd', '  !insertmacro NSIS_HOOK_POSTINSTALL' + "`nSectionEnd")
-    [IO.File]::WriteAllText($hotScript, $hotNsis, [Text.UTF8Encoding]::new($false))
-    & $Makensis /V2 $hotScript
-    if ($LASTEXITCODE -ne 0) { throw 'hot-update regression installer did not compile' }
-    $rootCore = Join-Path $partialRoot 'vellum-enhanced-codex.exe'
-    Copy-Item -LiteralPath $partialCore -Destination $rootCore
-    $locked = [IO.File]::Open($partialCore, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    $setup = Start-Process -FilePath $hotInstaller -ArgumentList @('/S', ('/D=' + $partialRoot)) -WindowStyle Hidden -Wait -PassThru
-    if ($setup.ExitCode -ne 0) { throw 'hot install incorrectly tried to retire locked core' }
-    foreach ($core in @($partialCore, $rootCore)) {
-        if (!(Test-Path -LiteralPath $core) -or (Get-FileHash -LiteralPath $core).Hash -ne $coreHash) { throw 'hot update lost existing core' }
-    }
-    if ((Get-FileHash -LiteralPath $partialBridge).Hash -ne $newHash) { throw 'hot update did not replace bridge' }
-    # Full payload safety net: if a retired image was not actually replaced,
-    # POSTINSTALL restores it rather than relying on later cleanup.
+    # Safety net: if a retired image was not actually replaced,
+    # POSTINSTALL restores it rather than relying on later cleanup. An image
+    # from an earlier version that this payload does not contain stays where it
+    # is, even when it denies FILE_SHARE_DELETE.
+    $leftover = Join-Path $partialBin 'vellum-enhanced-codex.exe'
+    Copy-Item -LiteralPath $partialRelay -Destination $leftover
     $restoreInstaller = Join-Path $testRoot 'restore-setup.exe'
     $restoreScript = Join-Path $testRoot 'restore.nsi'
     $restoreNsis = $nsis.Replace($installer, $restoreInstaller).Replace('SectionEnd', '  !insertmacro NSIS_HOOK_POSTINSTALL' + "`nSectionEnd")
     [IO.File]::WriteAllText($restoreScript, $restoreNsis, [Text.UTF8Encoding]::new($false))
     & $Makensis /V2 $restoreScript
     if ($LASTEXITCODE -ne 0) { throw 'postinstall regression installer did not compile' }
-    $locked.Dispose()
-    $locked = $null
+    $locked = [IO.File]::Open($leftover, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     $setup = Start-Process -FilePath $restoreInstaller -ArgumentList @('/S', ('/D=' + $partialRoot)) -WindowStyle Hidden -Wait -PassThru
     if ($setup.ExitCode -ne 0) { throw 'postinstall safety installer failed' }
-    foreach ($core in @($partialCore, $rootCore)) {
-        if (!(Test-Path -LiteralPath $core) -or (Get-FileHash -LiteralPath $core).Hash -ne $coreHash) { throw 'postinstall did not restore unreplaced core' }
-        if (Get-ChildItem -LiteralPath (Split-Path $core) -Filter ((Split-Path $core -Leaf) + '.old-*')) { throw 'unreplaced core remains retired' }
+    foreach ($image in @($partialRelay, $leftover)) {
+        if (!(Test-Path -LiteralPath $image) -or (Get-FileHash -LiteralPath $image).Hash -ne $relayHash) { throw 'install lost an image it did not replace' }
+        if (Get-ChildItem -LiteralPath (Split-Path $image) -Filter ((Split-Path $image -Leaf) + '.old-*')) { throw 'unreplaced image remains retired' }
     }
-    Write-Output "PASS: locked overwrite; rollback/relaunch; hot payload preserves core; postinstall restores unreplaced core. Artifacts: $testRoot"
+    if ((Get-FileHash -LiteralPath $partialBridge).Hash -ne $newHash) { throw 'postinstall installer did not replace bridge' }
+    Write-Output "PASS: locked overwrite; rollback/relaunch; postinstall restores an unreplaced relay; earlier leftovers are untouched. Artifacts: $testRoot"
 } finally {
     if ($locked) { $locked.Dispose() }
     if ($relaunched -and !$relaunched.HasExited) { Stop-Process -Id $relaunched.Id; $relaunched.WaitForExit() }

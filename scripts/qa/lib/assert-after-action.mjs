@@ -95,20 +95,6 @@ export function assertionAfterAction({ before, after, verify }) {
     }
     return pass(`${verify.field} changed`);
   }
-  if (verify.kind === "attestation-pin") {
-    const digest = after?.attestation?.digest || after?.digest;
-    const pin = verify.digest;
-    const normalize = (value) => String(value ?? "").trim().toLowerCase().replace(/^sha256:/, "");
-    if (!digest || !pin || normalize(digest) !== normalize(pin)) {
-      return {
-        ok: false,
-        verdict: "FAIL",
-        reason: "attestation-mismatch",
-        detail: `runtime digest ${digest ?? "(missing)"} does not match pin`,
-      };
-    }
-    return pass("runtime attestation matches the full pinned digest");
-  }
   if (verify.kind === "usage-source") {
     if (after?.usageSource !== verify.source) {
       return {

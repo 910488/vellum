@@ -26,7 +26,7 @@ function runQa(args: string[], env: NodeJS.ProcessEnv = process.env) {
 describe("offline inject coverage evidence", () => {
   it("writes JSON that the evidence gate accepts for .json aliases", () => {
     const dir = tmp();
-    const body = offlineInjectCoverageEvidence("PASS", "PASS", "enhanced.trait.tool-repeat.offline");
+    const body = offlineInjectCoverageEvidence("PASS", "PASS", "guardian.fault.429");
     expect(() => JSON.parse(body)).not.toThrow();
     writeFileSync(path.join(dir, "replay.json"), body);
     expect(applyEvidenceGate("PASS", ["replay.json"], dir)).toMatchObject({
@@ -39,7 +39,7 @@ describe("offline inject coverage evidence", () => {
     const dir = tmp();
     writeFileSync(
       path.join(dir, "replay.json"),
-      "cargo-proxy-runtime=PASS\nprotocol-replay=PASS\ncase=enhanced.trait.tool-repeat.offline\n",
+      "cargo-proxy-runtime=PASS\nprotocol-replay=PASS\ncase=guardian.fault.429\n",
     );
     expect(applyEvidenceGate("PASS", ["replay.json"], dir)).toMatchObject({
       verdict: "FAIL",
@@ -61,7 +61,7 @@ describe("shipped pnpm qa runner", () => {
     expect(result.stderr).toMatch(/unknown lane/);
   });
 
-  it("offline dry-run lists the real typecheck / vitest / cargo / replay / enhanced-gate commands", () => {
+  it("offline dry-run lists the real typecheck / vitest / cargo / replay commands", () => {
     const outDir = tmp();
     const result = runQa(["--lane", "offline", "--dry-run", "--out-dir", outDir]);
     expect(result.status).toBe(0);
@@ -75,7 +75,6 @@ describe("shipped pnpm qa runner", () => {
     expect(joined).toContain("pnpm test");
     expect(joined).toContain("cargo test -p vellum-proxy-runtime --lib");
     expect(joined).toContain("cargo run -p vellum-eval --bin vellum-eval -- protocol-replay");
-    expect(joined).toContain("scripts/enhanced-gate.mjs status");
     expect(existsSync(path.join(outDir, "report.json"))).toBe(true);
     expect(existsSync(path.join(outDir, "report.html"))).toBe(true);
   });

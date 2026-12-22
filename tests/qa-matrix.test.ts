@@ -59,8 +59,6 @@ describe("versioned acceptance matrix", () => {
     expect(REQUIRED_TABS).toEqual([
       "today",
       "models",
-      "context",
-      "enhanced",
       "remote",
       "log",
       "settings",
@@ -103,7 +101,7 @@ describe("versioned acceptance matrix", () => {
     }
   });
 
-  it("does not treat renderer-mock-only or Broker-as-authority as live Enhanced/Remote pass criteria", () => {
+  it("does not treat renderer-mock-only or Broker-as-authority as live or Remote pass criteria", () => {
     const live = CASES.filter((item) => item.lane === "live");
     for (const item of live) {
       expect(item.automation).not.toBe("vitest-jsdom");

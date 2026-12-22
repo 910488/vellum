@@ -1,5 +1,5 @@
 # Live acceptance is fail-closed until the sandbox can bind every expanded
-# matrix row to a pinned Vellum Enhanced model and export native session events.
+# matrix row to a pinned model and export native session events.
 # Do not call an arbitrary codex executable or spend provider tokens here.
 [CmdletBinding()]
 param(
@@ -26,7 +26,7 @@ foreach ($prop in $drivers.PSObject.Properties) {
         runner = $null
         verdict = "NOT_RUN"
         reason = "case-driver-unavailable"
-        detail = "sandbox live adapter is not implemented: it must select the pinned model, enforce the round budget before launch, and export native Enhanced session/subagent/review events"
+        detail = "sandbox live adapter is not implemented: it must select the pinned model, enforce the round budget before launch, and export native session/subagent/review events"
         assertionOk = $false
         sessionId = $null
         fileChanged = $false
@@ -37,6 +37,6 @@ foreach ($prop in $drivers.PSObject.Properties) {
 @{
     cases = $cases
     runners = @()
-    note = "No live provider call was made. Environment flags and arbitrary Codex CLI output cannot satisfy Enhanced acceptance."
+    note = "No live provider call was made. Environment flags and arbitrary Codex CLI output cannot satisfy live acceptance."
     at = (Get-Date).ToUniversalTime().ToString("o")
 } | ConvertTo-Json -Depth 6 | ForEach-Object { [System.IO.File]::WriteAllText($OutFile, $_) }

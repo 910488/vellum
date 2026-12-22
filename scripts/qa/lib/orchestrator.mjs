@@ -39,7 +39,7 @@ export function candidateLiveOutcome(caseId, route) {
   return {
     verdict: "NOT_RUN",
     reason: "case-driver-unavailable",
-    detail: `candidate provider gate passed for ${route}, but it does not drive ${caseId}; no case-specific Enhanced/Desktop/Remote/Subagent/Guardian evidence was produced`,
+    detail: `candidate provider gate passed for ${route}, but it does not drive ${caseId}; no case-specific Desktop/Remote/Subagent/Guardian evidence was produced`,
   };
 }
 
@@ -106,16 +106,6 @@ async function runShellCase(ctx, matrixCase, argv, logRel) {
         throw error;
       }
       if (result.code !== 0) {
-        const statusRead =
-          matrixCase.id === "offline.enhanced-gate-status" &&
-          /Enhanced Runtime is (not ready|ready)/i.test(log);
-        if (statusRead) {
-          return {
-            verdict: "PASS",
-            detail: `status command ran (exit ${result.code}); ${log.trim().split(/\r?\n/).at(-1)}`,
-            command: argv.join(" "),
-          };
-        }
         return {
           verdict: "FAIL",
           reason: "error",
@@ -176,15 +166,12 @@ async function runOffline(ctx) {
     records.push(record);
   }
 
-  const traitOffline = CASES.filter(
-    (item) =>
-      item.lane === "offline" &&
-      (item.domain === "enhanced-traits" ||
-        (item.domain === "guardian-review" && item.automation === "offline-inject")),
+  const injectOffline = CASES.filter(
+    (item) => item.lane === "offline" && item.automation === "offline-inject",
   );
   const runtime = byId["offline.cargo-proxy-runtime"];
   const replay = byId["offline.protocol-replay"];
-  for (const matrixCase of traitOffline) {
+  for (const matrixCase of injectOffline) {
     const record = await executePreparedCase(ctx, {
       ...matrixCase,
       evidence: matrixCase.evidence,
@@ -816,7 +803,6 @@ export async function runQa({
               expectedCommit: ctx.installerIdentity.expectedCommit,
               version: ctx.installerIdentity.version,
               sidecar: ctx.installerIdentity.sidecar,
-              enhancedCore: ctx.installerIdentity.enhancedCore,
               remoteManifestSha256: ctx.installerIdentity.remoteManifestSha256,
               developmentLabel: ctx.installerIdentity.developmentLabel,
             },
