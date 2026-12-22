@@ -87,7 +87,6 @@ impl RouteCatalog for FixedCatalog {
             .cloned()
             .map(|route| ResolvedRoute { route })
     }
-
 }
 
 /// A transport that records every upstream request and answers from a script

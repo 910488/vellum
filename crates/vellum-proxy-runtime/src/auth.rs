@@ -109,20 +109,16 @@ impl ResolvedAuth {
                     .await
                     .map_err(RuntimeError::AuthenticationFailed)?;
                 match decision {
-                    OfficialAuthDecision::PreserveIncoming => {
-                        Ok(Self::OfficialPreserveIncoming {
-                            authorization: request.incoming_auth.authorization.clone(),
-                            account: request.incoming_auth.openai_account.clone(),
-                        })
-                    }
-                    OfficialAuthDecision::Managed(auth) => {
-                        Ok(Self::OfficialManaged {
-                            token: auth.access_token,
-                            account_id: auth.account_id,
-                            selection_revision: auth.selection_revision,
-                            selection_verified: auth.selection_verified,
-                        })
-                    }
+                    OfficialAuthDecision::PreserveIncoming => Ok(Self::OfficialPreserveIncoming {
+                        authorization: request.incoming_auth.authorization.clone(),
+                        account: request.incoming_auth.openai_account.clone(),
+                    }),
+                    OfficialAuthDecision::Managed(auth) => Ok(Self::OfficialManaged {
+                        token: auth.access_token,
+                        account_id: auth.account_id,
+                        selection_revision: auth.selection_revision,
+                        selection_verified: auth.selection_verified,
+                    }),
                 }
             }
             RuntimeAuthKind::GrokSession => {
@@ -327,12 +323,12 @@ async fn resolve_bearer_secret(
 mod tests {
     use super::*;
     use crate::credentials::MemoryCredentialProvider;
-    use crate::route::RuntimeAccessMode;
     use crate::environment::{
         ExecutionEnvironment, ExecutorCapability, RuntimeAmpersandSemantics, RuntimePathStyle,
         RuntimePlatform, RuntimeShellKind,
     };
     use crate::request::{IncomingAuthContext, RequestMetadata, RuntimeEndpoint};
+    use crate::route::RuntimeAccessMode;
     use crate::route::{
         RuntimeCompactionCapabilities, RuntimeProviderKind, RuntimeReasoningCapabilities,
         RuntimeToolCapabilities, RuntimeWireFormat,

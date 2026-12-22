@@ -1,8 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::model::{
     CompactionLogEntry, ProviderUsage, RequestLog, RequestLogEntry, RequestLogRouteOption,
-    RouteTelemetry, SubagentLinkConfidence, SubagentLogEntry,
-    SubagentRun, SubagentRunState,
+    RouteTelemetry, SubagentLinkConfidence, SubagentLogEntry, SubagentRun, SubagentRunState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
@@ -3825,7 +3824,13 @@ mod tests {
         for (route_id, provider, model, status, written_by_old_reviewer) in [
             ("weikuwu", "weikuwu", "GLM-5.2", 200, false),
             ("grok-cli", "Grok Build", "grok-4.5", 500, false),
-            ("openai", crate::state::OFFICIAL_ROUTE_NAME, AUTO_REVIEW_MODEL, 200, false),
+            (
+                "openai",
+                crate::state::OFFICIAL_ROUTE_NAME,
+                AUTO_REVIEW_MODEL,
+                200,
+                false,
+            ),
             (
                 "openai",
                 crate::state::OFFICIAL_ROUTE_NAME,

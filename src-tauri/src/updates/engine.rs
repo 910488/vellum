@@ -149,7 +149,6 @@ impl ApplyExecutor for FsApplyExecutor {
         )
         .map(|_| ())
     }
-
 }
 
 type Flights = Mutex<HashMap<String, watch::Receiver<Flight>>>;
@@ -1808,7 +1807,6 @@ mod tests {
                 Ok(())
             }
         }
-
     }
 
     fn fixture_engine(
@@ -2005,10 +2003,7 @@ mod tests {
             .check(Some(UpdateComponent::Desktop), currents)
             .await
             .unwrap();
-        assert_eq!(
-            engine.snapshot("0.3.1").desktop.phase,
-            UpdatePhase::Failed
-        );
+        assert_eq!(engine.snapshot("0.3.1").desktop.phase, UpdatePhase::Failed);
         engine.prepare_cached_desktop_repair().unwrap();
         assert_eq!(
             engine.snapshot("0.3.1").desktop.phase,
@@ -2070,18 +2065,12 @@ mod tests {
                     assert_eq!(desktop.target_version.as_deref(), Some("0.3.2"));
                     assert!(desktop.failure_reason.is_none());
                     next.prepare_cached_desktop_repair().unwrap();
-                    assert_eq!(
-                        next.snapshot(running).desktop.phase,
-                        UpdatePhase::Available
-                    );
+                    assert_eq!(next.snapshot(running).desktop.phase, UpdatePhase::Available);
                     next.download(UpdateComponent::Desktop, current, Vec::new())
                         .await
                         .unwrap();
                     assert_eq!(
-                        next.snapshot(running)
-                            .desktop
-                            .staged_version
-                            .as_deref(),
+                        next.snapshot(running).desktop.staged_version.as_deref(),
                         Some("0.3.2")
                     );
                 }

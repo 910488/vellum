@@ -10232,7 +10232,6 @@ mod tests {
             fn resolve_model(&self, _catalog_id: &str) -> Option<ResolvedRoute> {
                 panic!("live catalog was consulted after snapshot capture")
             }
-
         }
 
         let mut route = sample_route(None);

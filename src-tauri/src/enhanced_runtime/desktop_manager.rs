@@ -511,7 +511,14 @@ fn write_settings(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    super::atomic::write_atomic(&path, &serde_json::to_vec_pretty(settings)?)?;
+    let mut stored = serde_json::to_value(settings)?;
+    // Versions that ran a second core refuse a file without these fields, and
+    // then cannot arm their bridge. These values keep a reinstalled older
+    // version working; this one never reads them.
+    stored["enabled"] = true.into();
+    stored["bridgeOnly"] = true.into();
+    stored["enhancedCodexExecutable"] = "".into();
+    super::atomic::write_atomic(&path, &serde_json::to_vec_pretty(&stored)?)?;
     Ok(())
 }
 
@@ -1223,7 +1230,8 @@ mod tests {
     }
 
     /// Settings written while Vellum still ran a second core name that core and
-    /// an on/off switch. They load, and neither reaches the launch.
+    /// an on/off switch. They load, and neither survives the next save, which
+    /// leaves only what an older version needs to arm an Official-only bridge.
     #[test]
     fn settings_saved_with_a_second_core_lead_to_an_official_launch() {
         let temp = tempfile::tempdir().unwrap();
@@ -1254,7 +1262,10 @@ mod tests {
             assert_eq!(
                 stored,
                 serde_json::json!({
+                    "bridgeOnly": true,
+                    "enabled": true,
                     "officialCodexExecutable": "official.exe",
+                    "enhancedCodexExecutable": "",
                     "bridgeExecutable": "bridge.exe",
                 })
             );

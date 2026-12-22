@@ -212,8 +212,7 @@ impl PrepareHost for DesktopPrepareHost<'_> {
     }
 
     fn discover_capability(&self) -> Result<(), String> {
-        crate::codex::ensure_vellum_provider_supported(&self.base_url)
-            .map_err(|e| e.to_string())
+        crate::codex::ensure_vellum_provider_supported(&self.base_url).map_err(|e| e.to_string())
     }
 
     fn precompute_catalog(&self) -> Result<(), String> {

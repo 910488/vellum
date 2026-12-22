@@ -377,12 +377,9 @@ async fn start_proxy_transaction_on(
     state.set_proxy_stage(generation, "readiness", ready_ms);
 
     let divert_started = Instant::now();
-    if let Err(error) = apply_proxy_config(
-        &paths,
-        &base_url,
-        boundary_key_value.as_str(),
-        bound_port,
-    ) {
+    if let Err(error) =
+        apply_proxy_config(&paths, &base_url, boundary_key_value.as_str(), bound_port)
+    {
         let _ = shutdown_tx.send(());
         let _ = tokio::time::timeout(Duration::from_millis(400), handle).await;
         let _ = restore_proxy_config(&paths);
@@ -508,7 +505,9 @@ pub(crate) fn arm_bridge_for_proxy(state: &AppState, generation: u64) {
         }
         Err(error) => {
             log::warn!("[Bridge] bridge not armed kind={error:?}");
-            if let Err(cleanup) = crate::enhanced_runtime::release_desktop_launch(&state.data_root()) {
+            if let Err(cleanup) =
+                crate::enhanced_runtime::release_desktop_launch(&state.data_root())
+            {
                 log::warn!("[Bridge] failed arming cleanup kind={cleanup:?}");
             }
             state.record_live_applied(

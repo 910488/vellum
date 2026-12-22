@@ -216,10 +216,9 @@ impl RuntimeError {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::ProviderProtocol(_) => StatusCode::BAD_GATEWAY,
-            Self::Continuation(_)
-            | Self::Compaction(_)
-            | Self::History(_)
-            | Self::Search(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Continuation(_) | Self::Compaction(_) | Self::History(_) | Self::Search(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Self::StreamOpenTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
         }
     }

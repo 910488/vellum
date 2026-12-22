@@ -472,7 +472,6 @@ mod tests {
                 .cloned()
                 .map(|route| ResolvedRoute { route })
         }
-
     }
 
     fn sample_route() -> RuntimeModelRoute {

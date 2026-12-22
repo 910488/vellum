@@ -153,7 +153,6 @@ impl RouteCatalog for FixedCatalog {
             .cloned()
             .map(|route| ResolvedRoute { route })
     }
-
 }
 
 struct RecordingTransport {
@@ -259,7 +258,10 @@ async fn zen_mimo_uses_the_api_key_and_redacted_identity_headers() {
         "MiMo must stay on Chat Completions, got {}",
         upstream.url
     );
-    assert_eq!(header(&upstream, "authorization"), Some("Bearer sk-zen-test"));
+    assert_eq!(
+        header(&upstream, "authorization"),
+        Some("Bearer sk-zen-test")
+    );
     assert_eq!(header(&upstream, "x-opencode-client"), Some("vellum"));
     let ua = header(&upstream, "user-agent").unwrap();
     assert!(ua.starts_with("opencode/vellum-"), "{ua}");
@@ -659,7 +661,10 @@ async fn free_tier_models_are_refused_without_reaching_opencode() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, RuntimeError::UnsupportedMode(_)), "{error:?}");
+    assert!(
+        matches!(error, RuntimeError::UnsupportedMode(_)),
+        "{error:?}"
+    );
     assert!(error.to_string().contains("free"), "{error}");
     assert_eq!(transport.call_count(), 0);
 }

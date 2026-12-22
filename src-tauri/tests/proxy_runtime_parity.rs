@@ -32,9 +32,7 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vellum_lib::model::{
-    AuthKind, CreateRouteInput, ProviderKind, WireFormat,
-};
+use vellum_lib::model::{AuthKind, CreateRouteInput, ProviderKind, WireFormat};
 use vellum_lib::state::AppState;
 use vellum_proxy_runtime::config::{ProxyRuntimeConfig, ProxyRuntimeIdentity, RuntimeRouteConfig};
 use vellum_proxy_runtime::environment::ExecutionEnvironment;

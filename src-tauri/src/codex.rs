@@ -2465,7 +2465,7 @@ mod tests {
             apply_proxy_config(
                 &paths,
                 "http://127.0.0.1:15721/v1",
-                    TEST_BOUNDARY_KEY,
+                TEST_BOUNDARY_KEY,
                 15721,
             )
             .unwrap();
@@ -3519,11 +3519,7 @@ default_subagent_model = \"vlm-beb60d2887-qwen\"
             "{\"timestamp\":\"2026-08-20T12:02:06.658Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"context_compacted\"}}\n",
         );
         let mut scan = RolloutScan::default();
-        parse_compaction_lines(
-            lines.as_bytes(),
-            Some("Fix Vellum".into()),
-            &mut scan,
-        );
+        parse_compaction_lines(lines.as_bytes(), Some("Fix Vellum".into()), &mut scan);
 
         assert_eq!(scan.events.len(), 1);
         assert_eq!(scan.events[0].tokens_before, Some(224_440));
