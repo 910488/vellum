@@ -11,7 +11,7 @@ import { OFFLINE_ALIASED, OFFLINE_COMMANDS, REPO_ROOT, runProcess } from "./comm
 import { artifactIdentity, gitIdentity } from "./git.mjs";
 import { executePreparedCase, writeLog } from "./execute.mjs";
 import { injectBudgetSeed, injectSpecs } from "./inject.mjs";
-import { probeDesktop, probeDocker, probeLiveCredentials, probeReleaseBuild } from "./probes.mjs";
+import { probeDesktop, probeLiveCredentials, probeReleaseBuild } from "./probes.mjs";
 import { buildReport, loadPriorFailures, writeReports } from "./report.mjs";
 import { laneExitCode } from "./verdict.mjs";
 import { expandModels } from "./models.mjs";
@@ -20,12 +20,7 @@ import { driverFor } from "../../../qa/matrix/drivers.mjs";
 import { runSandbox } from "./sandbox-lane.mjs";
 import { newRunId } from "./wsb.mjs";
 
-const LANE_ORDER = ["offline", "desktop", "remote", "live"];
-
-export function remoteProofPassed(fullLog, testName) {
-  const log = String(fullLog);
-  return log.includes(`test ${testName} ...`) && /test result: ok\./.test(log);
-}
+const LANE_ORDER = ["offline", "desktop", "live"];
 
 export function desktopDrivenOutcome(control) {
   return {
@@ -39,26 +34,13 @@ export function candidateLiveOutcome(caseId, route) {
   return {
     verdict: "NOT_RUN",
     reason: "case-driver-unavailable",
-    detail: `candidate provider gate passed for ${route}, but it does not drive ${caseId}; no case-specific Enhanced/Desktop/Remote/Subagent/Guardian evidence was produced`,
+    detail: `candidate provider gate passed for ${route}, but it does not drive ${caseId}; no case-specific Desktop/Subagent evidence was produced`,
   };
 }
 
 export function casesForLane(lane) {
   if (lane === "all") return CASES.filter((item) => LANE_ORDER.includes(item.lane));
   return CASES.filter((item) => item.lane === lane);
-}
-
-/** Coverage alias for offline inject cases. Must be JSON: evidence files end in .json. */
-export function offlineInjectCoverageEvidence(runtimeVerdict, replayVerdict, caseId) {
-  return `${JSON.stringify(
-    {
-      cargoProxyRuntime: runtimeVerdict ?? null,
-      protocolReplay: replayVerdict ?? null,
-      case: caseId,
-    },
-    null,
-    2,
-  )}\n`;
 }
 
 export function casesForLaneExpanded(lane) {
@@ -106,16 +88,6 @@ async function runShellCase(ctx, matrixCase, argv, logRel) {
         throw error;
       }
       if (result.code !== 0) {
-        const statusRead =
-          matrixCase.id === "offline.enhanced-gate-status" &&
-          /Enhanced Runtime is (not ready|ready)/i.test(log);
-        if (statusRead) {
-          return {
-            verdict: "PASS",
-            detail: `status command ran (exit ${result.code}); ${log.trim().split(/\r?\n/).at(-1)}`,
-            command: argv.join(" "),
-          };
-        }
         return {
           verdict: "FAIL",
           reason: "error",
@@ -171,41 +143,6 @@ async function runOffline(ctx) {
           };
         }
         return { verdict: "PASS", detail: `covered by ${sources.join(", ")}` };
-      },
-    });
-    records.push(record);
-  }
-
-  const traitOffline = CASES.filter(
-    (item) =>
-      item.lane === "offline" &&
-      (item.domain === "enhanced-traits" ||
-        (item.domain === "guardian-review" && item.automation === "offline-inject")),
-  );
-  const runtime = byId["offline.cargo-proxy-runtime"];
-  const replay = byId["offline.protocol-replay"];
-  for (const matrixCase of traitOffline) {
-    const record = await executePreparedCase(ctx, {
-      ...matrixCase,
-      evidence: matrixCase.evidence,
-      commandLog: "offline.cargo-proxy-runtime + offline.protocol-replay",
-      async run({ evidenceDir }) {
-        writeLog(
-          evidenceDir,
-          matrixCase.evidence[0],
-          offlineInjectCoverageEvidence(runtime?.verdict, replay?.verdict, matrixCase.id),
-        );
-        if (runtime?.verdict !== "PASS") {
-          return {
-            verdict: "FAIL",
-            reason: "error",
-            detail: "vellum-proxy-runtime lib tests failed; offline inject coverage missing",
-          };
-        }
-        return {
-          verdict: "PASS",
-          detail: "offline inject covered by vellum-proxy-runtime --lib (and protocol-replay when present)",
-        };
       },
     });
     records.push(record);
@@ -385,210 +322,6 @@ async function runDesktop(ctx) {
     records.push(record);
   }
   return records;
-}
-
-async function runRemote(ctx) {
-  const cases = casesForLane("remote");
-  const docker = await probeDocker(ctx.outDir);
-  if (!docker.ok) {
-    return blockedBatch(
-      ctx,
-      cases,
-      "launcher-unavailable",
-      `docker unavailable: ${docker.reason}. Independently named Docker resources were not driveable here.`,
-      { src: docker.logPath, dest: "launcher-remote.log" },
-    );
-  }
-
-  const e2e = path.join(REPO_ROOT, "scripts", "remote-e2e.ps1");
-  const collect = path.join(REPO_ROOT, "scripts", "qa", "remote", "collect-host.ps1");
-  const hostDir = path.join(ctx.outDir, "host-collect");
-  mkdirSync(hostDir, { recursive: true });
-
-  const result = await runProcess(
-    [
-      "pwsh",
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      e2e,
-      "-Lane",
-      "full",
-      "-KeepHost",
-    ],
-    { timeoutMs: 60 * 60 * 1000, shell: false },
-  );
-  writeFileSync(path.join(ctx.outDir, "remote-e2e.log"), `${result.stdout}\n${result.stderr}`);
-
-  let collected = false;
-  if (result.code === 0 && !result.timedOut) {
-    const harvest = await runProcess(
-      [
-        "pwsh",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        collect,
-        "-OutDir",
-        hostDir,
-      ],
-      { timeoutMs: 60_000, shell: false },
-    );
-    writeFileSync(path.join(ctx.outDir, "host-collect.log"), `${harvest.stdout}\n${harvest.stderr}`);
-    collected = harvest.code === 0;
-  }
-
-  const down = await runProcess(
-    [
-      "pwsh",
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      path.join(REPO_ROOT, "scripts", "dev-host.ps1"),
-      "down",
-    ],
-    { timeoutMs: 120_000, shell: false },
-  );
-  writeFileSync(path.join(ctx.outDir, "cleanup.log"), `${down.stdout}\n${down.stderr}`);
-
-  const fullLog = `${result.stdout}\n${result.stderr}`;
-  const passedTest = (name) => remoteProofPassed(fullLog, name);
-  const proofByCase = new Map([
-    ["remote.deploy.clean-host", "bootstrap_converges_a_pristine_dev_host"],
-    ["tab.remote.bootstrap-confirm", "bootstrap_converges_a_pristine_dev_host"],
-    ["tab.remote.install-codex", "pinned_codex_install_lands_the_manifest_version"],
-    ["remote.deploy.config-consistency", "remote_deployment_converges_and_a_second_apply_changes_nothing"],
-    ["remote.deploy.reapply-noop", "remote_deployment_converges_and_a_second_apply_changes_nothing"],
-    ["tab.remote.apply", "remote_deployment_converges_and_a_second_apply_changes_nothing"],
-    ["tab.remote.reapply-noop", "remote_deployment_converges_and_a_second_apply_changes_nothing"],
-  ]);
-  const coveredByFull = new Set([...proofByCase.keys(), "remote.deploy.health", "remote.deploy.stop-cleanup"]);
-
-  function copyIfPresent(srcName, destRel, evidenceDir) {
-    const src = path.join(hostDir, srcName);
-    if (!existsSync(src)) return false;
-    copyEvidence(src, destRel, evidenceDir);
-    return true;
-  }
-
-  return Promise.all(
-    cases.map((matrixCase) =>
-      executePreparedCase(ctx, {
-        ...matrixCase,
-        cleanupHooks:
-          matrixCase.id === "remote.deploy.stop-cleanup" && down.code !== 0
-            ? [
-                async () => {
-                  throw new Error(`dev-host down exit ${down.code}`);
-                },
-              ]
-            : [],
-        async run({ evidenceDir }) {
-          writeLog(evidenceDir, "deploy-log.txt", `${result.stdout}\n${result.stderr}`);
-          writeLog(
-            evidenceDir,
-            "events.json",
-            JSON.stringify(
-              {
-                caseId: matrixCase.id,
-                lane: "full",
-                e2eExit: result.code,
-                timedOut: result.timedOut,
-                collected,
-                cleanupExit: down.code,
-              },
-              null,
-              2,
-            ),
-          );
-          copyIfPresent("readyz.json", "readyz.json", evidenceDir);
-          copyIfPresent("agent-status.json", "agent-status.json", evidenceDir);
-          copyIfPresent("health.json", "health.json", evidenceDir);
-          copyIfPresent("config-hash.json", "config-hash.json", evidenceDir);
-          copyEvidence(path.join(ctx.outDir, "cleanup.log"), "cleanup.log", evidenceDir);
-          copyEvidence(path.join(ctx.outDir, "remote-e2e.log"), "remote-e2e.log", evidenceDir);
-
-          const proofTest = proofByCase.get(matrixCase.id);
-          if (matrixCase.evidence?.includes("reapply.json")) {
-            const idempotent = Boolean(proofTest && passedTest(proofTest));
-            writeLog(
-              evidenceDir,
-              "reapply.json",
-              JSON.stringify(
-                {
-                  test: proofTest,
-                  passed: idempotent,
-                  source: "remote-e2e -Lane full",
-                },
-                null,
-                2,
-              ),
-            );
-          }
-
-          if (matrixCase.evidence?.includes("config-hash.json")) {
-            writeLog(
-              evidenceDir,
-              "config-hash.json",
-              JSON.stringify(
-                {
-                  sourceTest: proofTest,
-                  passed: Boolean(proofTest && passedTest(proofTest)),
-                  assertion: "remote config hash equals Desktop desired config hash after re-plan",
-                },
-                null,
-                2,
-              ),
-            );
-          }
-
-          if (result.timedOut) {
-            const error = new Error("remote e2e full timed out");
-            error.code = "TIMEOUT";
-            throw error;
-          }
-          if (result.code !== 0) {
-            return {
-              verdict: "FAIL",
-              reason: "error",
-              detail: `remote-e2e -Lane full exit ${result.code}`,
-            };
-          }
-          if (!coveredByFull.has(matrixCase.id)) {
-            return {
-              verdict: "NOT_RUN",
-              reason: "unobserved",
-              detail: "remote-e2e full did not exercise this control; not counted as PASS",
-            };
-          }
-          if ((matrixCase.id === "remote.deploy.clean-host" || matrixCase.id === "remote.deploy.health") && !collected) {
-            return {
-              verdict: "FAIL",
-              reason: "semantic-evidence-failed",
-              detail: "host collection did not satisfy ready=true and native Codex daemon ownership invariants",
-            };
-          }
-          if (proofTest && !passedTest(proofTest)) {
-            return {
-              verdict: "FAIL",
-              reason: "semantic-evidence-failed",
-              detail: `remote-e2e exited 0 but did not report ${proofTest} as passed`,
-            };
-          }
-          if (matrixCase.id === "remote.deploy.stop-cleanup" && down.code !== 0) {
-            return { verdict: "FAIL", reason: "cleanup-failure", detail: `dev-host down exit ${down.code}` };
-          }
-          return {
-            verdict: "PASS",
-            detail: "remote-e2e -Lane full (staged payload + pinned Codex) plus host collect",
-          };
-        },
-      }),
-    ),
-  );
 }
 
 async function runLive(ctx) {
@@ -784,8 +517,6 @@ export async function runQa({
     commandsRan = offline.commandsRan;
   } else if (lane === "desktop") {
     records = await runDesktop(ctx);
-  } else if (lane === "remote") {
-    records = await runRemote(ctx);
   } else if (lane === "live") {
     records = await runLive(ctx);
   } else if (lane === "sandbox") {
@@ -795,7 +526,6 @@ export async function runQa({
     records.push(...offline.records);
     commandsRan = offline.commandsRan;
     records.push(...(await runDesktop(ctx)));
-    records.push(...(await runRemote(ctx)));
     records.push(...(await runLive(ctx)));
   }
 
@@ -816,8 +546,6 @@ export async function runQa({
               expectedCommit: ctx.installerIdentity.expectedCommit,
               version: ctx.installerIdentity.version,
               sidecar: ctx.installerIdentity.sidecar,
-              enhancedCore: ctx.installerIdentity.enhancedCore,
-              remoteManifestSha256: ctx.installerIdentity.remoteManifestSha256,
               developmentLabel: ctx.installerIdentity.developmentLabel,
             },
           }

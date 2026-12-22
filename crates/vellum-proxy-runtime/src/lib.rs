@@ -127,9 +127,9 @@ pub use diagnostics::{
     LinkConfidence, NoopSink, OfficialAccountSelected, OfficialAuthMode,
     OfficialReasoningSummaryAction, OfficialRequestPrepared, OfficialRequestTransport,
     QuotaPoolCandidateDiagnostic, QuotaPoolDecision, RuntimeDiagnostics, SpawnCompleted,
-    SpawnRequested, SubagentGraphLinked,
-    SubagentLinkComparison, SubagentLinkMethod, T3CaptureSession, WebSocketClosed, WebSocketOpened,
-    WebSocketTransport, T3_MAX_AGE, T3_MAX_BYTES,
+    SpawnRequested, SubagentGraphLinked, SubagentLinkComparison, SubagentLinkMethod,
+    T3CaptureSession, WebSocketClosed, WebSocketOpened, WebSocketTransport, T3_MAX_AGE,
+    T3_MAX_BYTES,
 };
 pub use environment::{
     ExecutionEnvironment, ExecutorCapability, RuntimeAmpersandSemantics, RuntimePathStyle,
@@ -154,7 +154,7 @@ pub use history::{
 pub use identity::{sha256_file_streaming, ArtifactIdentity};
 pub use inbound::{
     BoundaryKey, InboundAccessPolicy, BOUNDARY_CREDENTIAL_ID, BOUNDARY_KEY_BYTES,
-    BOUNDARY_KEY_ENV_VAR, BOUNDARY_KEY_HEADER,
+    BOUNDARY_KEY_HEADER,
 };
 pub use lifecycle::{
     CountingRequestLifecycle, GenerationController, ProxyGeneration, RequestGuard, RequestLifecycle,
@@ -217,14 +217,7 @@ pub use resource::{
     DEFAULT_THIRD_PARTY_STREAMS,
 };
 pub use response::normalize_non_streaming_response;
-pub use review::{
-    build_review_prompt, default_review_settings_source, effective_review_policy, findings_schema,
-    guardian_assessment, guardian_assessment_from_chat_body, has_guardian_assessment,
-    is_guardian_request, is_guardian_request_with_upstream_model, parse_findings, parse_severity,
-    prepare_guardian_request, resolve_guardian_route_plan, severity_rank, sort_and_dedupe_findings,
-    Finding, ReviewModelRoute, ReviewPolicy, ReviewRoutePlan, ReviewSettings, ReviewSettingsSource,
-    Severity, StaticReviewSettingsSource, AUTO_REVIEW_MODEL,
-};
+pub use review::{is_guardian_request, AUTO_REVIEW_MODEL};
 pub use route::{
     grok_responses_readiness, projected_wire, rewrite_grok_chat_routes, ContinuationTail,
     GrokWireRoute, ReasoningReplay, ResolvedRoute, RouteCatalog, RuntimeAccessMode,
@@ -233,7 +226,7 @@ pub use route::{
     RuntimeReasoningEffortTransport, RuntimeToolCapabilities, RuntimeWireFormat,
     CHAT_CAPABILITY_PROBE_VERSION, CHAT_REASONING_BUDGET_FIELD,
 };
-pub use runtime::{bind_and_serve_static, serve_proxy, serve_proxy_with_router, ProxyServeOptions};
+pub use runtime::serve_proxy;
 pub use search::{
     parse_brave_web_results, BraveBackend, DisabledSearchEngine, HttpSearchEngine, RawResult,
     RefStore, SearchBackend, SearchEngine, SearchRequest, SearchResponse, SearchResult,
@@ -243,8 +236,8 @@ pub use server::{
     version_payload,
 };
 pub use snapshot::{
-    CompactionPolicySnapshot, ReviewPolicySnapshot, RuntimePolicySnapshot, RuntimeRouteSnapshot,
-    RuntimeSnapshot, ShellContractSnapshot, WebSearchPolicySnapshot,
+    CompactionPolicySnapshot, RuntimePolicySnapshot, RuntimeRouteSnapshot, RuntimeSnapshot,
+    ShellContractSnapshot, WebSearchPolicySnapshot,
 };
 pub use sse::{
     append_utf8_safe, strip_sse_field, take_limited_sse_block, take_sse_block, SseLimitError,

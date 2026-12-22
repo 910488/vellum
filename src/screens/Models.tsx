@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { operationalErrorKey } from "@/lib/operationalError";
 import { Notice } from "@/components/ui";
 import { ClaudeCodeCard } from "@/components/ClaudeCodeCard";
+import { GateMeter, useGateDraft } from "@/components/GateMeter";
 /**
  * 模型 —— 換 Codex 用的模型，以及加供應商。
  *
@@ -181,19 +182,60 @@ function effortProbeCanRetry(capability: ModelCapability | null | undefined): bo
  * 時整列會自己對調，每次看都要重讀一次。剩不到一成五再換成 coral，但話
  * 一直都寫在旁邊，不靠顏色單獨表意。
  */
-/** 額度池的閘門。掛在週視窗那一條量條上，不自己畫一條 —— 閘門要回答的是
+/** 每週窗上的閘門。掛在那一條量條上，不自己畫一條 —— 閘門要回答的是
  *  「離現在的餘量還差多遠」，那個對照只有畫在同一條量條上才成立。 */
 interface AccountQuotaGate {
+  /** 已經存起來的閘門。拖曳中的值由量條自己留著。 */
   floor: number;
-  /** 接在視窗說明後面的那一小段讀數（閘門在哪、還能燒多少）。 */
-  read: string;
   label: string;
-  valueText: string;
+  /** 接在視窗說明後面的那一小段讀數（閘門在哪、還能燒多少）。 */
+  read: (floor: number, left: number) => string;
+  valueText: (floor: number, left: number) => string;
   disabled: boolean;
-  /** 拖曳途中。只更新畫面，不存檔。 */
-  onInput: (floor: number) => void;
-  /** 放開、離開或按完鍵。這時候才存。 */
-  onCommit: (floor: number) => void;
+  onSave: (floor: number) => Promise<void>;
+}
+
+function AccountQuotaWindow({
+  window,
+  lead,
+  t,
+  resetLabel,
+  gate,
+}: {
+  window: AccountQuotaPresentation;
+  lead: boolean;
+  t: Translate;
+  resetLabel: (iso: string | null) => string;
+  gate: AccountQuotaGate | null;
+}) {
+  const { floor, onInput, onCommit } = useGateDraft(gate?.floor ?? 0, gate?.onSave);
+  const tone = window.remaining <= 15 ? "coral" : "honey";
+  return (
+    <span className={`acct__quota-window${lead ? " acct__quota-window--lead" : ""}`}>
+      <span className="acct__quota-line">
+        <strong>{window.remaining}%</strong>
+        {gate ? (
+          <GateMeter
+            percent={window.remaining}
+            tone={tone}
+            floor={floor}
+            label={gate.label}
+            valueText={gate.valueText(floor, window.remaining)}
+            disabled={gate.disabled}
+            onInput={onInput}
+            onCommit={onCommit}
+          />
+        ) : (
+          <Meter percent={window.remaining} tone={tone} />
+        )}
+      </span>
+      <small>
+        {accountQuotaWindowLabel(window, t)}
+        {window.resetAt ? ` · ${resetLabel(window.resetAt)}` : ""}
+      </small>
+      {gate ? <small>{gate.read(floor, window.remaining)}</small> : null}
+    </span>
+  );
 }
 
 function AccountQuota({
@@ -215,63 +257,18 @@ function AccountQuota({
   return (
     <span className="acct__quota">
       {/* 順序由 accountQuotaWindows 決定：短的在上，5 小時窗在每週窗上面。 */}
-      {windows.map((window) => {
-        // 閘門只設在每週窗。5 小時窗與每週窗的換算會改，拿它當設定值等於把
-        // 一個會變的比例寫進使用者的設定裡；每週窗才是硬標準。
-        const gated = gate && isWeeklyQuota(window) ? gate : null;
-        const meter = (
-          <Meter
-            percent={window.remaining}
-            tone={window.remaining <= 15 ? "coral" : "honey"}
-            markAt={gated ? gated.floor : undefined}
-            markLabel={gated ? gated.valueText : undefined}
-          />
-        );
-        return (
-          <span
-            className={`acct__quota-window${window === binding ? " acct__quota-window--lead" : ""}`}
-            key={`${window.period.unit}-${window.period.amount ?? 0}`}
-          >
-            <span className="acct__quota-line">
-              <strong>{window.remaining}%</strong>
-              {gated ? (
-                <span
-                  className={`acct__gate${gated.floor > window.remaining ? " acct__gate--over" : ""}`}
-                >
-                  {meter}
-                  <span
-                    className="acct__gate-keep"
-                    style={{ width: `${Math.min(100, Math.max(0, gated.floor))}%` }}
-                  />
-                  <input
-                    className="acct__gate-input"
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    value={gated.floor}
-                    disabled={gated.disabled}
-                    aria-label={gated.label}
-                    aria-valuetext={gated.valueText}
-                    onChange={(event) => gated.onInput(Number(event.currentTarget.value))}
-                    onPointerUp={(event) => gated.onCommit(Number(event.currentTarget.value))}
-                    onKeyUp={(event) => gated.onCommit(Number(event.currentTarget.value))}
-                    onBlur={(event) => gated.onCommit(Number(event.currentTarget.value))}
-                  />
-                  <span className="acct__gate-focus" />
-                </span>
-              ) : (
-                meter
-              )}
-            </span>
-            <small>
-              {accountQuotaWindowLabel(window, t)}
-              {window.resetAt ? ` · ${resetLabel(window.resetAt)}` : ""}
-            </small>
-            {gated ? <small>{gated.read}</small> : null}
-          </span>
-        );
-      })}
+      {windows.map((window) => (
+        <AccountQuotaWindow
+          key={`${window.period.unit}-${window.period.amount ?? 0}`}
+          window={window}
+          lead={window === binding}
+          t={t}
+          resetLabel={resetLabel}
+          // 閘門只設在每週窗。5 小時窗與每週窗的換算會改，拿它當設定值等於把
+          // 一個會變的比例寫進使用者的設定裡；每週窗才是硬標準。
+          gate={isWeeklyQuota(window) ? gate : null}
+        />
+      ))}
     </span>
   );
 }
@@ -368,6 +365,11 @@ function ResetLedger({
   );
 }
 
+/** Which accounts exist and which one is selected, ignoring everything else. */
+function accountSelection(status: CodexOAuthStatus | null): string {
+  return JSON.stringify(status?.accounts.map((account) => [account.accountId, account.isDefault]) ?? null);
+}
+
 export function Models({
   active = true,
   onChanged,
@@ -426,10 +428,9 @@ export function Models({
   const [accountQuotaErrors, setAccountQuotaErrors] = useState<Record<string, string>>({});
   const [quotaPool, setQuotaPool] = useState<QuotaPoolStatus | null>(null);
   const [quotaPoolBusy, setQuotaPoolBusy] = useState(false);
+  const wasActive = useRef(active);
   const [poolRulesOpen, setPoolRulesOpen] = useState(false);
-  /* 拖曳中的閘門。一次只拖得動一道，所以整頁只記一筆：哪個帳號、拉到多少。
-     放開之前不寫回設定 —— 每動一格就存一次會讓一次拖曳送出上百趟往返。 */
-  const [gateDraft, setGateDraft] = useState<{ accountId: string; floor: number } | null>(null);
+  const poolWrites = useRef({ last: Promise.resolve(), pending: 0 });
   const [grokAccounts, setGrokAccounts] = useState<GrokAccountStatus | null>(null);
   const [grokLogin, setGrokLogin] = useState<GrokLoginStatus | null>(null);
   const [grokBusy, setGrokBusy] = useState<string | null>(null);
@@ -517,6 +518,29 @@ export function Models({
       grokPollGeneration.current += 1;
     };
   }, [refreshVersion]);
+
+  /* 「現況」頁也能換帳號、開關輪替，而這一頁切走之後仍然掛著。回到這頁時
+     重讀一次本機狀態，否則這裡會繼續標示換之前的那個帳號。只有帳號或選取
+     真的變了才換掉 oauth：它一換就會重查每個帳號的額度與 Reset 券。 */
+  useEffect(() => {
+    const returned = active && !wasActive.current;
+    wasActive.current = active;
+    if (!returned) return;
+    let alive = true;
+    void Promise.allSettled([api.getCodexOAuthStatus(), api.getCodexQuotaPool()]).then(
+      ([nextOauth, nextPool]) => {
+        if (!alive) return;
+        if (nextOauth.status === "fulfilled") {
+          setOauth((current) =>
+            accountSelection(current) === accountSelection(nextOauth.value) ? current : nextOauth.value);
+        }
+        if (nextPool.status === "fulfilled") setQuotaPool(nextPool.value);
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [active]);
 
   const grokRoute = routes.find((route) => route.providerKind === "grokCli");
   const opencodePresetBaseUrl = providerPresetDraft(opencodePreset).baseUrl;
@@ -657,44 +681,84 @@ export function Models({
     return () => { alive = false; window.clearInterval(timer); };
   }, [normalizedQuotaPool.enabled, quotaPoolBusy]);
 
-  async function saveQuotaPool(settings: QuotaPoolSettings) {
-    const previous = quotaPool;
-    setQuotaPool({ ...settings, activeAccountId: quotaPool?.activeAccountId ?? null });
+  /* 一筆一筆存，而且每一筆都先讀再寫：連著拖兩道閘門，或「現況」頁剛改過
+     時，後面那一筆才不會把前面那一筆蓋回去。畫面先照改完的樣子走，存不成
+     就退回真正存著的那一份。 */
+  function changeQuotaPool(
+    change: (settings: QuotaPoolSettings) => QuotaPoolSettings,
+  ): Promise<void> {
+    const changed = ({ activeAccountId, ...settings }: QuotaPoolStatus) => ({
+      ...change(normalizeQuotaPool(settings, oauth?.accounts ?? [])),
+      activeAccountId,
+    });
+    setQuotaPool((current) => (current ? changed(current) : current));
     setQuotaPoolBusy(true);
-    try {
-      setQuotaPool(await api.setCodexQuotaPool(settings));
-      onChanged();
-    } catch (cause) {
-      setQuotaPool(previous);
-      setError(t("models.ui.pool.saveFailed", { detail: String(cause) }));
-    } finally {
-      setQuotaPoolBusy(false);
-    }
+    setError(null);
+    poolWrites.current.pending += 1;
+    const write = poolWrites.current.last.then(async () => {
+      try {
+        const { activeAccountId: _, ...settings } = changed(await api.getCodexQuotaPool());
+        setQuotaPool(await api.setCodexQuotaPool(settings));
+        onChanged();
+      } catch (cause) {
+        setError(t("models.ui.pool.saveFailed", { detail: String(cause) }));
+        const stored = await api.getCodexQuotaPool().catch(() => quotaPool);
+        setQuotaPool(stored);
+      } finally {
+        poolWrites.current.pending -= 1;
+        if (!poolWrites.current.pending) setQuotaPoolBusy(false);
+      }
+    });
+    poolWrites.current.last = write;
+    return write;
   }
 
   function updatePoolMember(
     accountId: string,
     update: (member: QuotaPoolSettings["members"][number]) => QuotaPoolSettings["members"][number],
-  ) {
-    const settings = normalizeQuotaPool(normalizedQuotaPool, oauth?.accounts ?? []);
-    void saveQuotaPool({
+  ): Promise<void> {
+    return changeQuotaPool((settings) => ({
       ...settings,
       members: settings.members.map((member) => member.accountId === accountId ? update(member) : member),
-    });
+    }));
   }
 
   function movePoolMember(accountId: string, direction: -1 | 1) {
-    const settings = normalizeQuotaPool(normalizedQuotaPool, oauth?.accounts ?? []);
-    const from = settings.members.findIndex((member) => member.accountId === accountId);
-    if (from < 0) return;
-    let to = from + direction;
-    while (to >= 0 && to < settings.members.length && !settings.members[to]!.inPool) to += direction;
-    if (to < 0 || to >= settings.members.length) return;
-    const members = [...settings.members];
-    const moving = members[from]!;
-    members[from] = members[to]!;
-    members[to] = moving;
-    void saveQuotaPool({ ...settings, members });
+    void changeQuotaPool((settings) => {
+      const from = settings.members.findIndex((member) => member.accountId === accountId);
+      if (from < 0) return settings;
+      let to = from + direction;
+      while (to >= 0 && to < settings.members.length && !settings.members[to]!.inPool) to += direction;
+      if (to < 0 || to >= settings.members.length) return settings;
+      const members = [...settings.members];
+      const moving = members[from]!;
+      members[from] = members[to]!;
+      members[to] = moving;
+      return { ...settings, members };
+    });
+  }
+
+  /** 額度池關著時一樣能設：先把每個帳號要留多少拖好，再打開額度池。 */
+  function accountGate(
+    account: { accountId: string; label: string },
+    member: QuotaPoolSettings["members"][number] | undefined,
+  ): AccountQuotaGate {
+    return {
+      floor: member?.weeklyFloor ?? 0,
+      label: t("models.ui.pool.gateLabel", { account: account.label }),
+      read: (floor, left) => {
+        if (!floor) return t("models.ui.pool.noGate");
+        const read = t("models.ui.pool.gateRead", { floor });
+        if (!normalizedQuotaPool.enabled) return read;
+        return `${read} · ${floor < left
+          ? t("models.ui.pool.burnable", { value: left - floor })
+          : t("models.ui.pool.atGate")}`;
+      },
+      valueText: (floor, left) => t("models.ui.pool.gateValue", { floor, left }),
+      disabled: member?.paused ?? false,
+      onSave: (weeklyFloor) =>
+        updatePoolMember(account.accountId, (current) => ({ ...current, weeklyFloor })),
+    };
   }
 
   useEffect(() => {
@@ -1174,8 +1238,7 @@ export function Models({
    * 存下這個模型的最大上下文長度。
    *
    * 空字串＝交回自動判定，不是 0 —— 所以 null 與 0 一定要分開處理。
-   * 這個值是模型的屬性（視窗多大），不是某個對話的狀態，所以它住在這一頁；
-   * 「上下文」頁只負責讀，不再有設定區。
+   * 這個值是模型的屬性（視窗多大），不是某個對話的狀態，所以它住在這一頁。
    */
   async function saveModelWindow(route: Route, catalogId: string) {
     const raw = windowDraft.trim();
@@ -1384,7 +1447,7 @@ export function Models({
     // protocol-unsupported) model.
     const [primary] = offered;
     if (!primary || !primary.wire) {
-      throw new Error(t("onboarding.connect.codexToolProtocolUnavailable"));
+      throw new Error(t("models.ui.errors.toolProtocolUnavailable"));
     }
     setRoutes(
       await api.createRoute(
@@ -1466,7 +1529,7 @@ export function Models({
             checked={normalizedQuotaPool.enabled}
             disabled={quotaPoolBusy}
             label={t("models.ui.pool.title")}
-            onChange={(next) => void saveQuotaPool({ ...normalizedQuotaPool, enabled: next })}
+            onChange={(enabled) => void changeQuotaPool((settings) => ({ ...settings, enabled }))}
           />
         </div>
 
@@ -1478,8 +1541,10 @@ export function Models({
                 className="input"
                 value={normalizedQuotaPool.strategy}
                 disabled={quotaPoolBusy}
-                onChange={(event) => void saveQuotaPool({ ...normalizedQuotaPool,
-                  strategy: event.target.value === "balanced" ? "balanced" : "rank" })}
+                onChange={(event) => {
+                  const strategy = event.target.value === "balanced" ? "balanced" : "rank";
+                  void changeQuotaPool((settings) => ({ ...settings, strategy }));
+                }}
               >
                 <option value="rank">{t("models.ui.pool.strategyRank")}</option>
                 <option value="balanced">{t("models.ui.pool.strategyBalanced")}</option>
@@ -1603,14 +1668,6 @@ export function Models({
                 );
                 const rank = memberRank + 1;
                 const lastSelected = lastPoolSelection?.account.accountId === account.accountId;
-                // 拖曳中的閘門值只存在畫面上，放開才寫回設定。一次只拖得動
-                // 一道閘門，所以這裡只要記住是哪一個帳號、拉到多少。
-                const floor =
-                  gateDraft?.accountId === account.accountId
-                    ? gateDraft.floor
-                    : entry.member.weeklyFloor;
-                const weeklyLeft = entry.weeklyRemaining ?? 0;
-                const burnable = Math.max(0, weeklyLeft - floor);
                 const reason = entry.member.inPool
                   ? entry.reason
                     ? t(`models.ui.pool.reason.${entry.reason}`)
@@ -1674,35 +1731,9 @@ export function Models({
                             windows={quotaWindows}
                             t={t}
                             resetLabel={resetLabel}
-                            gate={
-                              entry.member.inPool
-                                ? {
-                                    floor,
-                                    read: `${t("models.ui.pool.gateRead", { floor })} · ${
-                                      burnable > 0
-                                        ? t("models.ui.pool.burnable", { value: burnable })
-                                        : t("models.ui.pool.atGate")
-                                    }`,
-                                    label: t("models.ui.pool.gateLabel", { account: accountLabel }),
-                                    valueText: t("models.ui.pool.gateValue", {
-                                      floor,
-                                      left: weeklyLeft,
-                                    }),
-                                    disabled: quotaPoolBusy || entry.member.paused,
-                                    onInput: (next: number) =>
-                                      setGateDraft({ accountId: account.accountId, floor: next }),
-                                    onCommit: (next: number) => {
-                                      setGateDraft(null);
-                                      if (next !== entry.member.weeklyFloor) {
-                                        updatePoolMember(account.accountId, (member) => ({
-                                          ...member,
-                                          weeklyFloor: next,
-                                        }));
-                                      }
-                                    },
-                                  }
-                                : null
-                            }
+                            gate={entry.member.inPool
+                              ? accountGate({ accountId: account.accountId, label: accountLabel }, entry.member)
+                              : null}
                           />
                         ) : (
                           <Pill tone={quotaError ? "warn" : "quiet"}>
@@ -1717,9 +1748,9 @@ export function Models({
                             disabled={quotaPoolBusy || oauthBusy}
                             title={t("quotaActions.fiveHourHint")}
                             onClick={() =>
-                              updatePoolMember(account.accountId, (member) => ({
+                              void updatePoolMember(account.accountId, (member) => ({
                                 ...member,
-                                maintainFiveHourWindow: !member.maintainFiveHourWindow,
+                                maintainFiveHourWindow: !entry.member.maintainFiveHourWindow,
                               }))
                             }
                           >
@@ -1771,9 +1802,9 @@ export function Models({
                               mini
                               disabled={quotaPoolBusy}
                               onClick={() =>
-                                updatePoolMember(account.accountId, (member) => ({
+                                void updatePoolMember(account.accountId, (member) => ({
                                   ...member,
-                                  paused: !member.paused,
+                                  paused: !entry.member.paused,
                                 }))
                               }
                             >
@@ -1784,7 +1815,7 @@ export function Models({
                               mini
                               disabled={quotaPoolBusy}
                               onClick={() =>
-                                updatePoolMember(account.accountId, (member) => ({
+                                void updatePoolMember(account.accountId, (member) => ({
                                   ...member,
                                   inPool: false,
                                   paused: false,
@@ -1801,7 +1832,7 @@ export function Models({
                             mini
                             disabled={quotaPoolBusy}
                             onClick={() =>
-                              updatePoolMember(account.accountId, (member) => ({
+                              void updatePoolMember(account.accountId, (member) => ({
                                 ...member,
                                 inPool: true,
                               }))
@@ -1829,7 +1860,7 @@ export function Models({
               })}
             </Rows>
           ) : (
-          <Rows>
+          <Rows className="official-account-list">
             {oauth.accounts.map((account) => {
               const accountLabel = codexAccountLabel(account);
               const credits = resetCredits[account.accountId];
@@ -1857,7 +1888,12 @@ export function Models({
                     />
                     <span className="acct__actions">
                       {quotaWindows.length ? (
-                        <AccountQuota windows={quotaWindows} t={t} resetLabel={resetLabel} />
+                        <AccountQuota
+                          windows={quotaWindows}
+                          t={t}
+                          resetLabel={resetLabel}
+                          gate={accountGate({ accountId: account.accountId, label: accountLabel }, cadenceMember)}
+                        />
                       ) : (
                         <Pill tone={quotaError ? "warn" : "quiet"}>
                           {quotaError ? t("models.ui.quota.failed") : t("models.ui.quota.loading")}
@@ -1876,9 +1912,9 @@ export function Models({
                           disabled={quotaPoolBusy || oauthBusy}
                           title={t("quotaActions.fiveHourHint")}
                           onClick={() =>
-                            updatePoolMember(account.accountId, (member) => ({
+                            void updatePoolMember(account.accountId, (member) => ({
                               ...member,
-                              maintainFiveHourWindow: !member.maintainFiveHourWindow,
+                              maintainFiveHourWindow: !cadenceMember?.maintainFiveHourWindow,
                             }))
                           }
                         >
@@ -1936,22 +1972,24 @@ export function Models({
                           </Btn>
                         ) : null}
                       </span>
-                      <Btn
-                        soft
-                        mini
-                        disabled={isVerifiedCurrent || oauthBusy}
-                        onClick={() => void setDefaultAccount(account.accountId)}
-                      >
-                        {isVerifiedCurrent ? t("models.ui.account.current") : t("models.ui.account.useThis")}
-                      </Btn>
-                      <Btn
-                        soft
-                        mini
-                        disabled={oauthBusy}
-                        onClick={() => setPendingConfirm({ kind: "removeAccount", accountId: account.accountId, label: accountLabel })}
-                      >
-                        {t("common.remove")}
-                      </Btn>
+                      <span className="acct__manage">
+                        <Btn
+                          soft
+                          mini
+                          disabled={isVerifiedCurrent || oauthBusy}
+                          onClick={() => void setDefaultAccount(account.accountId)}
+                        >
+                          {isVerifiedCurrent ? t("models.ui.account.current") : t("models.ui.account.useThis")}
+                        </Btn>
+                        <Btn
+                          soft
+                          mini
+                          disabled={oauthBusy}
+                          onClick={() => setPendingConfirm({ kind: "removeAccount", accountId: account.accountId, label: accountLabel })}
+                        >
+                          {t("common.remove")}
+                        </Btn>
+                      </span>
                     </span>
                     {resetsOpen && credits && credits.credits.length ? (
                       <ResetLedger
@@ -2027,7 +2065,7 @@ export function Models({
           ) : null}
 
           {grokAccounts?.accounts.length ? (
-            <Rows>
+            <Rows className="official-account-list">
               {grokAccounts.accounts.map((account) => {
                 const label =
                   account.email ??
@@ -2051,33 +2089,37 @@ export function Models({
                             {quotaError ? t("models.ui.quota.failed") : t("models.ui.quota.loading")}
                           </Pill>
                         )}
-                        <Pill tone="quiet">
-                          {account.source === "external" ? t("models.ui.grok.externalCli") : t("models.ui.grok.managed")}
-                        </Pill>
-                        <Btn
-                          soft
-                          mini
-                          disabled={grokBusy !== null}
-                          onClick={() => void refreshGrokAccount(account.accountId)}
-                        >
-                          {grokBusy === account.accountId ? t("common.processing") : t("models.ui.grok.reauthenticate")}
-                        </Btn>
-                        <Btn
-                          soft
-                          mini
-                          disabled={account.isDefault || grokBusy !== null}
-                          onClick={() => void setDefaultGrokAccount(account.accountId)}
-                        >
-                          {account.isDefault ? t("models.ui.account.current") : t("models.ui.account.useThis")}
-                        </Btn>
-                        <Btn
-                          soft
-                          mini
-                          disabled={grokBusy !== null}
-                          onClick={() => setPendingConfirm({ kind: "removeGrokAccount", accountId: account.accountId, label })}
-                        >
-                          {account.source === "external" ? t("models.ui.grok.unlink") : t("common.remove")}
-                        </Btn>
+                        <span className="acct__resets">
+                          <Pill tone="quiet">
+                            {account.source === "external" ? t("models.ui.grok.externalCli") : t("models.ui.grok.managed")}
+                          </Pill>
+                          <Btn
+                            soft
+                            mini
+                            disabled={grokBusy !== null}
+                            onClick={() => void refreshGrokAccount(account.accountId)}
+                          >
+                            {grokBusy === account.accountId ? t("common.processing") : t("models.ui.grok.reauthenticate")}
+                          </Btn>
+                        </span>
+                        <span className="acct__manage">
+                          <Btn
+                            soft
+                            mini
+                            disabled={account.isDefault || grokBusy !== null}
+                            onClick={() => void setDefaultGrokAccount(account.accountId)}
+                          >
+                            {account.isDefault ? t("models.ui.account.current") : t("models.ui.account.useThis")}
+                          </Btn>
+                          <Btn
+                            soft
+                            mini
+                            disabled={grokBusy !== null}
+                            onClick={() => setPendingConfirm({ kind: "removeGrokAccount", accountId: account.accountId, label })}
+                          >
+                            {account.source === "external" ? t("models.ui.grok.unlink") : t("common.remove")}
+                          </Btn>
+                        </span>
                       </span>
                     </span>
                   </Row>

@@ -416,8 +416,7 @@ impl RuntimeModelRoute {
 
 /// A route resolved for one request. Kept as its own type (rather than reusing
 /// `RuntimeModelRoute` directly) so later milestones can attach per-request
-/// resolution context (e.g. review fallback chain) without widening the
-/// catalog-wide route shape.
+/// resolution context without widening the catalog-wide route shape.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResolvedRoute {
     pub route: RuntimeModelRoute,
@@ -428,9 +427,6 @@ pub struct ResolvedRoute {
 pub trait RouteCatalog: Send + Sync {
     fn active_models(&self) -> Vec<RuntimeModelRoute>;
     fn resolve_model(&self, catalog_id: &str) -> Option<ResolvedRoute>;
-    /// Resolves the model an auto-review turn should run against, which may
-    /// differ from the conversation's primary route (plan §9, M9).
-    fn resolve_review_model(&self, catalog_id: &str) -> Option<ResolvedRoute>;
     /// The model-visible catalog entry for a route — the exact entry Codex
     /// will read for this model, including `base_instructions`. This is the
     /// request-time authority the adapter verifies against and replaces the
@@ -475,10 +471,6 @@ mod tests {
                 .find(|route| route.catalog_id == catalog_id)
                 .cloned()
                 .map(|route| ResolvedRoute { route })
-        }
-
-        fn resolve_review_model(&self, catalog_id: &str) -> Option<ResolvedRoute> {
-            self.resolve_model(catalog_id)
         }
     }
 

@@ -5,13 +5,12 @@
 //! route/policy an in-flight turn resolves against. `RuntimeSnapshot::capture`
 //! is the only place that view is built, at the start of a request.
 //!
-//! The policy sub-snapshots (`review`, `compaction`, `shell_contract`,
+//! The policy sub-snapshots (`compaction`, `shell_contract`,
 //! `runtime_policy`) are still placeholders: their real shape is extraction
-//! work for M6 (compaction) and M9 (review) — inventing detailed fields for
-//! them now, before that extraction defines what each stage actually reads,
-//! would just be guessing. They exist here so `RuntimeSnapshot`'s shape is
-//! fixed today and later milestones fill them in rather than reshaping the
-//! struct.
+//! work for M6 (compaction) — inventing detailed fields for them now, before
+//! that extraction defines what each stage actually reads, would just be
+//! guessing. They exist here so `RuntimeSnapshot`'s shape is fixed today and
+//! later milestones fill them in rather than reshaping the struct.
 //!
 //! `web_search` (M8) is no longer a placeholder: it carries whether the local
 //! `web_search` compatibility wrapper should be offered to third-party routes
@@ -27,18 +26,7 @@
 
 use serde_json::Value;
 
-use crate::review::ReviewSettings;
 use crate::route::{ResolvedRoute, RouteCatalog, RuntimeModelRoute};
-
-/// The Auto Review / Guardian policy captured for one request (M9 real fix).
-/// Captured once per request from the runtime's
-/// [`crate::review::ReviewSettingsSource`] so a settings change mid-request
-/// can never retroactively change which route a Guardian dispatch already
-/// resolved against, while the *next* request always sees the latest value.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReviewPolicySnapshot {
-    pub settings: ReviewSettings,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompactionPolicySnapshot {
@@ -106,7 +94,6 @@ pub(crate) fn route_projection(route: &RuntimeModelRoute) -> Value {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeSnapshot {
     pub routes: Vec<RuntimeRouteSnapshot>,
-    pub review: ReviewPolicySnapshot,
     pub compaction: CompactionPolicySnapshot,
     pub web_search: WebSearchPolicySnapshot,
     pub shell_contract: ShellContractSnapshot,
@@ -163,19 +150,6 @@ impl RuntimeSnapshot {
         self.web_search.enabled = enabled;
         self
     }
-
-    /// Attach the Auto Review policy this request must use. Resolved once at
-    /// capture time from [`crate::review::ReviewSettingsSource::current`] —
-    /// never re-read later, so guardian routing and the usage record it
-    /// produces always agree on the same policy for one request.
-    pub fn with_review_settings(mut self, settings: ReviewSettings) -> Self {
-        self.review.settings = settings;
-        self
-    }
-
-    pub fn review_settings(&self) -> &ReviewSettings {
-        &self.review.settings
-    }
 }
 
 impl RouteCatalog for RuntimeSnapshot {
@@ -191,12 +165,6 @@ impl RouteCatalog for RuntimeSnapshot {
             .map(|snapshot| ResolvedRoute {
                 route: snapshot.route.clone(),
             })
-    }
-
-    fn resolve_review_model(&self, catalog_id: &str) -> Option<ResolvedRoute> {
-        // M1: review resolution is identical to primary resolution. A
-        // distinct guardian/review route selection is M9's job.
-        self.resolve_model(catalog_id)
     }
 
     fn catalog_entry(&self, catalog_id: &str) -> Option<Value> {
@@ -272,12 +240,6 @@ mod tests {
                     .cloned()
                     .map(|route| crate::route::ResolvedRoute { route })
             }
-            fn resolve_review_model(
-                &self,
-                catalog_id: &str,
-            ) -> Option<crate::route::ResolvedRoute> {
-                self.resolve_model(catalog_id)
-            }
             fn catalog_entry(&self, _catalog_id: &str) -> Option<Value> {
                 self.entry_calls.fetch_add(1, Ordering::SeqCst);
                 None
@@ -331,12 +293,6 @@ mod tests {
             fn resolve_model(&self, _catalog_id: &str) -> Option<crate::route::ResolvedRoute> {
                 None
             }
-            fn resolve_review_model(
-                &self,
-                catalog_id: &str,
-            ) -> Option<crate::route::ResolvedRoute> {
-                self.resolve_model(catalog_id)
-            }
             fn catalog_entry(&self, _catalog_id: &str) -> Option<Value> {
                 None
             }
@@ -385,9 +341,5 @@ mod tests {
         let resolved = snapshot.resolve_model("vlm-sample").expect("route present");
         assert_eq!(resolved.route.upstream_model, "sample-model");
         assert!(snapshot.resolve_model("missing").is_none());
-        assert_eq!(
-            snapshot.resolve_review_model("vlm-sample"),
-            snapshot.resolve_model("vlm-sample")
-        );
     }
 }

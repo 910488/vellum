@@ -34,7 +34,7 @@ Proxy 的 `/healthz`、`/readyz`、`/diagnostics/usage` 要 boundary key，**本
 
 - **Claude** 寫工作單、送訊息、等完成、判定、回報。不點 UI（除了第 6 節的手動檢查點）。
 - **Codex Desktop** 執行回合。`bridge new` 的第一輪（「就緒」）是 bridge 自己開的 app-server 跑的；
-  之後排入佇列的訊息才由 Desktop 跑（Enhanced 開著時就是 Enhanced core）。判定只看第二輪以後。
+  之後排入佇列的訊息才由 Desktop 跑。判定只看第二輪以後。
 - **Vellum** 是受測物。測試期間不改它的設定；需要改的情境（換帳號、重啟）在第 6 節，逐次問使用者。
 - 不用 `danger-full-access`；thread 一律是 bridge 的「代我核准」（on-request + auto_review + `:workspace`）。
 - **thread 必須掛在 Desktop 專案「Vellum QA」底下**（root `E:\code_E\vellum-qa\workspace`）。

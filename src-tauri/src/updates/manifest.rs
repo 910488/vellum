@@ -1,8 +1,7 @@
 //! Signed update manifest. Signature is over the raw JSON bytes; SHA-256 of
 //! each asset is checked only after the signature verifies.
 
-use std::collections::HashSet;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use ed25519_dalek::{Signature, Verifier};
 use serde::{Deserialize, Serialize};
@@ -29,12 +28,9 @@ pub struct UpdateManifest {
     pub release_notes: Option<String>,
     pub min_desktop_version: String,
     pub bridge_api_compat: CompatRange,
-    pub remote_protocol_compat: CompatRange,
     #[serde(default)]
     pub data_format: DataFormat,
     pub assets: Vec<AssetRef>,
-    #[serde(default)]
-    pub core: Option<CoreManifest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -60,141 +56,6 @@ pub struct AssetRef {
     pub name: String,
     pub size: u64,
     pub sha256: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CoreManifest {
-    pub upstream_commit: String,
-    pub enhanced_commit: String,
-    pub feature_profile: String,
-    pub protocol_schema_sha256: String,
-    pub protocol_compat: CompatRange,
-    pub targets: Vec<CoreTarget>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CoreTarget {
-    pub platform: String,
-    pub arch: String,
-    pub asset: String,
-    pub executable: String,
-    pub helpers: Vec<String>,
-    pub uncompressed_size: u64,
-    /// Probed from this target's published `codex` binary. Empty on schema-2
-    /// manifests written before per-target probing; then the core-level hash
-    /// is used only as a compatibility fallback.
-    #[serde(default)]
-    pub protocol_schema_sha256: String,
-    pub files: Vec<CoreFile>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CoreFile {
-    pub path: String,
-    pub size: u64,
-    pub sha256: String,
-    #[serde(default)]
-    pub executable: bool,
-}
-
-impl CoreManifest {
-    pub fn target(&self, platform: &str, arch: &str) -> Option<&CoreTarget> {
-        self.targets
-            .iter()
-            .find(|target| target.platform == platform && target.arch == arch)
-    }
-
-    fn validate(&self, assets: &[AssetRef]) -> Result<(), ManifestError> {
-        if self.upstream_commit.trim().is_empty()
-            || self.enhanced_commit.trim().is_empty()
-            || !valid_git_sha(&self.upstream_commit)
-            || !valid_git_sha(&self.enhanced_commit)
-            || self.feature_profile.trim().is_empty()
-            || !valid_sha256(&self.protocol_schema_sha256)
-            || self.protocol_compat.0.trim().is_empty()
-            || self.targets.is_empty()
-        {
-            return Err(ManifestError::IncompleteCore);
-        }
-        let mut target_keys = HashSet::new();
-        for target in &self.targets {
-            let key = (target.platform.as_str(), target.arch.as_str());
-            if !target_keys.insert(key)
-                || target.uncompressed_size == 0
-                || target.files.is_empty()
-                || target.helpers.is_empty()
-                || target.asset.trim().is_empty()
-                || !safe_relative_path(&target.executable)
-                || target.helpers.iter().any(|path| !safe_relative_path(path))
-                || (!target.protocol_schema_sha256.is_empty()
-                    && !valid_sha256(&target.protocol_schema_sha256))
-            {
-                return Err(ManifestError::InvalidCoreTree);
-            }
-            let mut paths = HashSet::new();
-            let mut total_size = 0u64;
-            for file in &target.files {
-                let identity = if target.platform == "windows" {
-                    file.path.to_ascii_lowercase()
-                } else {
-                    file.path.clone()
-                };
-                if file.size == 0
-                    || !safe_relative_path(&file.path)
-                    || !valid_sha256(&file.sha256)
-                    || !paths.insert(identity)
-                {
-                    return Err(ManifestError::InvalidCoreTree);
-                }
-                total_size = total_size
-                    .checked_add(file.size)
-                    .ok_or(ManifestError::InvalidCoreTree)?;
-            }
-            let path_key = |path: &str| {
-                if target.platform == "windows" {
-                    path.to_ascii_lowercase()
-                } else {
-                    path.to_string()
-                }
-            };
-            if total_size != target.uncompressed_size
-                || !paths.contains(&path_key(&target.executable))
-                || target
-                    .helpers
-                    .iter()
-                    .any(|helper| !paths.contains(&path_key(helper)))
-                || !target
-                    .files
-                    .iter()
-                    .find(|file| file.path == target.executable)
-                    .is_some_and(|file| file.executable)
-                || target.helpers.iter().any(|helper| {
-                    !target
-                        .files
-                        .iter()
-                        .find(|file| path_key(&file.path) == path_key(helper))
-                        .is_some_and(|file| file.executable)
-                })
-                || !assets.iter().any(|asset| {
-                    asset.name == target.asset
-                        && asset.platform == target.platform
-                        && asset.arch == target.arch
-                })
-            {
-                return Err(ManifestError::InvalidCoreTree);
-            }
-        }
-        if assets
-            .iter()
-            .any(|asset| self.target(&asset.platform, &asset.arch).is_none())
-        {
-            return Err(ManifestError::InvalidCoreTree);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,10 +90,6 @@ pub enum ManifestError {
     BadHash(String),
     #[error("asset {0} is missing")]
     MissingAsset(String),
-    #[error("core update manifest is missing signed runtime metadata")]
-    IncompleteCore,
-    #[error("core update runnable tree is invalid")]
-    InvalidCoreTree,
 }
 
 /// Verify Ed25519 over `raw` then parse. Hashing the JSON is not trust.
@@ -256,16 +113,6 @@ pub fn verify_signed_manifest(
     {
         return Err(ManifestError::Incomplete);
     }
-    if parsed.component == UpdateComponent::Core {
-        if parsed.schema_version != MANIFEST_SCHEMA_VERSION {
-            return Err(ManifestError::Schema(parsed.schema_version));
-        }
-        parsed
-            .core
-            .as_ref()
-            .ok_or(ManifestError::IncompleteCore)?
-            .validate(&parsed.assets)?;
-    }
     let Some(key) = trust.key_for(&parsed.key_id) else {
         return Err(ManifestError::UnknownKey(parsed.key_id));
     };
@@ -276,25 +123,6 @@ pub fn verify_signed_manifest(
     key.verify(raw, &signature)
         .map_err(|_| ManifestError::BadSignature)?;
     Ok(parsed)
-}
-
-fn valid_sha256(value: &str) -> bool {
-    let value = value.strip_prefix("sha256:").unwrap_or(value);
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn valid_git_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn safe_relative_path(value: &str) -> bool {
-    let path = Path::new(value);
-    !value.is_empty()
-        && !value.contains('\\')
-        && !path.is_absolute()
-        && path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
 }
 
 /// Asset integrity after a signed manifest has already been accepted.
@@ -336,8 +164,7 @@ pub fn current_arch() -> &'static str {
     }
 }
 
-/// The machine an asset will run on: this one for Desktop and Core, the SSH
-/// host for Remote. Values use the manifest vocabulary (`windows`/`macos`/
+/// The machine an asset will run on. Values use the manifest vocabulary (`windows`/`macos`/
 /// `linux`, `x64`/`arm64`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -356,7 +183,7 @@ impl AssetTarget {
 }
 
 /// One release carries every platform's files, and a bundled release also
-/// carries other layers' files (a Desktop manifest has listed the core
+/// carries other files (a Desktop manifest has listed the Codex core
 /// archives and the `.dmg`). Matching OS/arch alone picked the first of those,
 /// so each layer only accepts the one kind of file it can install.
 pub fn select_asset<'a>(
@@ -364,33 +191,13 @@ pub fn select_asset<'a>(
     component: UpdateComponent,
     target: &AssetTarget,
 ) -> Option<&'a AssetRef> {
-    let core_asset = manifest
-        .core
-        .as_ref()
-        .filter(|_| component == UpdateComponent::Core)
-        .and_then(|core| core.target(&target.platform, &target.arch))
-        .map(|core_target| core_target.asset.as_str());
     manifest.assets.iter().find(|asset| {
         asset.platform == target.platform
             && asset.arch == target.arch
             && match component {
                 UpdateComponent::Desktop => is_desktop_installer(&asset.name, &asset.platform),
-                UpdateComponent::Remote => is_remote_package(&asset.name),
-                UpdateComponent::Core => match core_asset {
-                    Some(name) => asset.name == name,
-                    None => is_core_archive(&asset.name),
-                },
             }
     })
-}
-
-/// Remote releases hold one package per host platform; the host is chosen
-/// only at download time, so a release qualifies if it has any package.
-pub fn has_remote_package(manifest: &UpdateManifest) -> bool {
-    manifest
-        .assets
-        .iter()
-        .any(|asset| is_remote_package(&asset.name))
 }
 
 fn is_desktop_installer(name: &str, platform: &str) -> bool {
@@ -400,16 +207,6 @@ fn is_desktop_installer(name: &str, platform: &str) -> bool {
         "macos" => name.ends_with(".app.tar.gz"),
         _ => false,
     }
-}
-
-fn is_remote_package(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with("vellum-remote-") && name.ends_with(".tar.gz")
-}
-
-fn is_core_archive(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".tgz")
 }
 
 pub fn sign_raw(raw: &[u8], signing: &ed25519_dalek::SigningKey) -> [u8; 64] {
@@ -507,7 +304,6 @@ mod asset_selection_tests {
             release_notes: None,
             min_desktop_version: "0.2.0".into(),
             bridge_api_compat: CompatRange::new("*"),
-            remote_protocol_compat: CompatRange::new("*"),
             data_format: DataFormat::default(),
             assets: vec![
                 asset(
@@ -524,7 +320,6 @@ mod asset_selection_tests {
                 asset("windows", "x64", "Vellum_0.2.10_x64-setup.exe"),
                 asset("macos", "arm64", "Vellum-macos-arm64.app.tar.gz"),
             ],
-            core: None,
         }
     }
 
@@ -542,44 +337,6 @@ mod asset_selection_tests {
         );
         assert_eq!(pick("macos", "x64"), None);
         assert_eq!(pick("linux", "x64"), None);
-    }
-
-    #[test]
-    fn core_picks_the_archive_its_manifest_names() {
-        let mut manifest = bundled_desktop_manifest();
-        manifest.component = UpdateComponent::Core;
-        assert_eq!(
-            select_asset(&manifest, UpdateComponent::Core, &target("windows", "x64"))
-                .map(|asset| asset.name.as_str()),
-            Some("enhanced-codex-core-x86_64-pc-windows-msvc.zip")
-        );
-    }
-
-    #[test]
-    fn remote_picks_the_package_for_the_host_not_this_machine() {
-        let mut manifest = bundled_desktop_manifest();
-        manifest.component = UpdateComponent::Remote;
-        manifest.assets = vec![
-            asset("linux", "arm64", "vellum-remote-linux-arm64.tar.gz"),
-            asset("linux", "x64", "vellum-remote-linux-x64.tar.gz"),
-            asset("macos", "arm64", "vellum-remote-darwin-arm64.tar.gz"),
-        ];
-        let pick = |platform, arch| {
-            select_asset(&manifest, UpdateComponent::Remote, &target(platform, arch))
-                .map(|asset| asset.name.as_str())
-        };
-        assert_eq!(pick("linux", "x64"), Some("vellum-remote-linux-x64.tar.gz"));
-        assert_eq!(
-            pick("linux", "arm64"),
-            Some("vellum-remote-linux-arm64.tar.gz")
-        );
-        assert_eq!(
-            pick("macos", "arm64"),
-            Some("vellum-remote-darwin-arm64.tar.gz")
-        );
-        assert_eq!(pick("windows", "x64"), None);
-        assert!(has_remote_package(&manifest));
-        assert!(!has_remote_package(&bundled_desktop_manifest()));
     }
 }
 
@@ -602,7 +359,6 @@ mod tests {
             release_notes: Some("notes".into()),
             min_desktop_version: "0.2.0".into(),
             bridge_api_compat: CompatRange::new(">=1.0.0 <2.0.0"),
-            remote_protocol_compat: CompatRange::new(">=3 <5"),
             data_format: DataFormat::default(),
             assets: vec![AssetRef {
                 platform: "windows".into(),
@@ -611,7 +367,6 @@ mod tests {
                 size: 4,
                 sha256: hex::encode(Sha256::digest(b"nsis")),
             }],
-            core: None,
         };
         let raw = serde_json::to_vec(&manifest).unwrap();
         (raw, manifest)

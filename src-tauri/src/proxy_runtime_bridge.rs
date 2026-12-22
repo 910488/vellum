@@ -1,6 +1,6 @@
 //! Desktop authority adapters for the shared proxy runtime.
 
-use crate::model::{AuthKind, ProviderKind, ReviewPolicy};
+use crate::model::{AuthKind, ProviderKind};
 use crate::state::AppState;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -48,7 +48,7 @@ impl DesktopCatalog {
 
 struct DesktopCatalogSnapshot {
     routes: Vec<RuntimeModelRoute>,
-    review_ids: HashSet<String>,
+    deselected_ids: HashSet<String>,
     entries: HashMap<String, Value>,
 }
 impl RouteCatalog for DesktopCatalog {
@@ -63,16 +63,6 @@ impl RouteCatalog for DesktopCatalog {
             .into_iter()
             .find(|r| r.catalog_id == id)
             .map(|route| ResolvedRoute { route })
-    }
-    fn resolve_review_model(&self, id: &str) -> Option<ResolvedRoute> {
-        let snapshot = self.snapshot()?;
-        snapshot
-            .routes
-            .iter()
-            .find(|r| r.catalog_id == id && snapshot.review_ids.contains(id))
-            .cloned()
-            .map(|route| ResolvedRoute { route })
-            .or_else(|| self.resolve_model(id))
     }
     fn catalog_entry(&self, id: &str) -> Option<Value> {
         self.snapshot()?.entries.get(id).cloned()
@@ -179,13 +169,9 @@ impl OfficialAuthProvider for DesktopOfficialAuth {
     }
     async fn authorize_with_context(
         &self,
-        route_id: &str,
-        account_id: Option<&str>,
+        _route_id: &str,
         context: &vellum_proxy_runtime::official_auth::OfficialRoutingContext,
     ) -> Result<OfficialAuthDecision, String> {
-        if account_id.is_some() {
-            return self.authorize_as(route_id, account_id).await;
-        }
         self.state
             .codex_oauth()
             .valid_routing_auth_with_context(context)
@@ -214,41 +200,6 @@ impl OfficialAuthProvider for DesktopOfficialAuth {
                     selection_verified: auth.selection_verified,
                 }),
                 None => OfficialAuthDecision::PreserveIncoming,
-            })
-            .map_err(|e| e.to_string())
-    }
-    /// Desktop is the only host that can actually hold several managed
-    /// ChatGPT accounts at once, so it is the only implementor that
-    /// overrides this. `valid_auth_for` fails loudly when the named account
-    /// is gone (removed, or signed out) rather than quietly falling back to
-    /// the default -- the caller checks the returned identity anyway, but
-    /// failing here gives the user the account id in the message.
-    ///
-    /// The selection revision and verification bit are passed through as the
-    /// account manager reports them. They describe the *selection pointer*,
-    /// which this path deliberately bypasses; they are carried only so a
-    /// mid-turn refresh can prove it did not drift (see
-    /// `official_refresh_matches_snapshot`), and `refresh_after_rejection`
-    /// already refreshes by `rejected.account_id`, which is this account.
-    async fn authorize_as(
-        &self,
-        route_id: &str,
-        account_id: Option<&str>,
-    ) -> Result<OfficialAuthDecision, String> {
-        let Some(account_id) = account_id else {
-            return self.authorize(route_id).await;
-        };
-        self.state
-            .codex_oauth()
-            .valid_auth_for(account_id)
-            .await
-            .map(|auth| {
-                OfficialAuthDecision::Managed(OfficialAuthorization {
-                    access_token: auth.access_token,
-                    account_id: Some(auth.account_id),
-                    selection_revision: Some(auth.selection_revision),
-                    selection_verified: auth.selection_verified,
-                })
             })
             .map_err(|e| e.to_string())
     }
@@ -684,16 +635,14 @@ impl RuntimeUsageStore for DesktopUsage {
                     input_tokens: value.input_tokens,
                     output_tokens: value.output_tokens,
                     cached_input_tokens: value.cached_input_tokens,
+                    cache_write_tokens: 0,
                     reasoning_tokens: value.reasoning_tokens,
                     tool_calls: value.tool_calls,
                     compaction_tokens: value.compaction_tokens,
-                    review_tokens: value.review_tokens,
                     status: value.status,
                     error: value.error.clone(),
                     duration_ms: value.duration_ms,
                     first_byte_ms: value.first_byte_ms,
-                    review_run_id: value.review_run_id.clone(),
-                    review_role: value.review_role.clone(),
                     review_reason: value.review_reason.clone(),
                     request_id: value.request_id.clone(),
                     connection_id: value.connection_id.clone(),
@@ -824,23 +773,6 @@ impl RuntimeSearchEngine for DesktopSearch {
     }
 }
 
-/// Reads `AppState`'s Auto Review settings fresh on every call. This is the
-/// fix for the bug where the shared proxy agent copied `ReviewSettings` once
-/// at `DesktopProxyRuntimeState::new()` and never looked again: a policy
-/// edit in the UI had no effect on an already-running local proxy until it
-/// restarted. `AppState::review_settings()` already reads through to the
-/// persisted store on every call, so this is a thin typed adapter, not a
-/// cache.
-struct DesktopReviewSettingsSource {
-    state: AppState,
-}
-
-impl vellum_proxy_runtime::ReviewSettingsSource for DesktopReviewSettingsSource {
-    fn current(&self) -> vellum_proxy_runtime::ReviewSettings {
-        runtime_review_settings(self.state.review_settings())
-    }
-}
-
 #[derive(Clone)]
 pub struct DesktopProxyRuntimeState {
     identity: ProxyRuntimeIdentity,
@@ -919,9 +851,6 @@ impl DesktopProxyRuntimeState {
                 .map_err(|e| e.to_string())?,
         }))
         .with_web_search_wrapper_enabled(web_search_wrapper_enabled)
-        .with_review_settings_source(Arc::new(DesktopReviewSettingsSource {
-            state: state.clone(),
-        }))
         .with_diagnostic_config_hash(config_hash.clone())
         .with_harness_environment(
             crate::harness::harness_options_from_env(),
@@ -1044,13 +973,13 @@ fn desktop_catalog_snapshot(state: &AppState) -> Result<DesktopCatalogSnapshot, 
         .iter()
         .map(|model| model.catalog_id.clone())
         .collect::<HashSet<_>>();
-    let review = state.active_review_model_routes();
-    let review_ids = review
+    let with_deselected = state.active_model_routes_including_deselected();
+    let deselected_ids = with_deselected
         .iter()
         .filter(|model| !main_ids.contains(&model.catalog_id))
         .map(|m| m.catalog_id.clone())
         .collect::<HashSet<_>>();
-    all.extend(review);
+    all.extend(with_deselected);
     let mut seen = HashSet::new();
     all.retain(|m| seen.insert(m.catalog_id.clone()));
     // Resolve each model's route exactly once from the same active-route
@@ -1077,13 +1006,9 @@ fn desktop_catalog_snapshot(state: &AppState) -> Result<DesktopCatalogSnapshot, 
     let paths = crate::codex::CodexPaths::discover(&state.data_root());
     let official = crate::catalog::read_official_catalog(&paths.models_cache);
     // Same projection start_proxy writes: publish context capacity for the
-    // Desktop meter and Enhanced native local compaction, but no legacy
+    // Desktop meter and Codex's native local compaction, but no legacy
     // Vellum-authored compact threshold.
-    let json = crate::catalog::catalog_json_with_official_and_compaction(
-        &desktop_routes,
-        official.as_ref(),
-        None,
-    );
+    let json = crate::catalog::catalog_json_with_official(&desktop_routes, official.as_ref());
     let entries = json
         .get("models")
         .and_then(Value::as_array)
@@ -1107,7 +1032,7 @@ fn desktop_catalog_snapshot(state: &AppState) -> Result<DesktopCatalogSnapshot, 
         .collect();
     Ok(DesktopCatalogSnapshot {
         routes,
-        review_ids,
+        deselected_ids,
         entries,
     })
 }
@@ -1119,8 +1044,8 @@ fn desktop_runtime_config_hash(snapshot: &DesktopCatalogSnapshot) -> String {
             .cmp(&right.catalog_id)
             .then(left.route_id.cmp(&right.route_id))
     });
-    let mut review_ids = snapshot.review_ids.iter().cloned().collect::<Vec<_>>();
-    review_ids.sort();
+    let mut deselected_ids = snapshot.deselected_ids.iter().cloned().collect::<Vec<_>>();
+    deselected_ids.sort();
     let mut entries = snapshot
         .entries
         .iter()
@@ -1129,7 +1054,7 @@ fn desktop_runtime_config_hash(snapshot: &DesktopCatalogSnapshot) -> String {
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     let canonical = serde_json::json!({
         "routes": routes,
-        "reviewIds": review_ids,
+        "deselectedIds": deselected_ids,
         "entries": entries,
     });
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
@@ -1141,7 +1066,7 @@ fn desktop_model_views(state: &AppState) -> Result<Vec<ModelRouteView>, String> 
     Ok(catalog
         .routes
         .iter()
-        .filter(|route| !catalog.review_ids.contains(&route.catalog_id))
+        .filter(|route| !catalog.deselected_ids.contains(&route.catalog_id))
         .map(|route| ModelRouteView {
             catalog_id: route.catalog_id.clone(),
             route_id: route.route_id.clone(),
@@ -1180,7 +1105,7 @@ pub(crate) fn runtime_route(
         cap,
         model.context_window,
     );
-    let policy = state.resolve_compaction_policy(route, &model.upstream_model, false);
+    let policy = state.resolve_compaction_policy(route, &model.upstream_model);
     let provider_profile = (route.provider_kind == ProviderKind::OpenAiCompatible)
         .then(|| vellum_proxy_runtime::infer_provider_profile(&route.base_url))
         .flatten();
@@ -1243,23 +1168,6 @@ pub(crate) fn runtime_route(
                     None,
                 )
             }),
-    }
-}
-pub(crate) fn runtime_review_settings(
-    s: crate::model::ReviewSettings,
-) -> vellum_proxy_runtime::ReviewSettings {
-    vellum_proxy_runtime::ReviewSettings {
-        on_edit: s.on_edit,
-        before_send: s.before_send,
-        before_compact: s.before_compact,
-        route_id: s.route_id,
-        model: s.model,
-        policy: s.policy.map(|p| match p {
-            ReviewPolicy::Always => vellum_proxy_runtime::ReviewPolicy::Always,
-            ReviewPolicy::Failover => vellum_proxy_runtime::ReviewPolicy::Failover,
-        }),
-        fallback_catalog_id: s.fallback_catalog_id,
-        official_account_id: s.official_account_id,
     }
 }
 
@@ -1875,9 +1783,6 @@ mod tests {
             metadata: vellum_proxy_runtime::RequestMetadata {
                 request_id: format!("req_live_{model}"),
                 received_at_ms: 0,
-                review_run_id: None,
-                review_role: None,
-                primary_failure_reason: None,
                 connection_id: None,
                 ..Default::default()
             },
@@ -2008,11 +1913,6 @@ mod tests {
             return;
         }
         let (_temp, state) = stage_live_desktop_state();
-        let mut review = state.review_settings();
-        review.before_send = false;
-        review.on_edit = false;
-        review.before_compact = false;
-        state.set_review_settings(review).unwrap();
         let desktop = DesktopProxyRuntimeState::new(state.clone()).unwrap();
         let routes = desktop.active_model_routes();
         let grok = routes

@@ -23,27 +23,12 @@ use crate::error::RuntimeError;
 /// The header Codex and every first-party caller present the boundary key in.
 pub const BOUNDARY_KEY_HEADER: &str = "x-vellum-boundary-key";
 
-/// The reserved credential ID the boundary key is stored under. Local installs
-/// keep it in the Vellum credential store; Remote mounts it under
-/// `/run/secrets`.
+/// The reserved credential ID the boundary key is stored under in the Vellum
+/// credential store.
 pub const BOUNDARY_CREDENTIAL_ID: &str = "__vellum_proxy_boundary__";
 
 /// Key length before encoding. 32 bytes of CSPRNG output.
 pub const BOUNDARY_KEY_BYTES: usize = 32;
-
-/// Environment variable a remote-managed Codex reads the boundary key from.
-///
-/// Remote Codex's `config.toml` cannot carry the raw secret the way Desktop's
-/// `http_headers` does: that file is diffed into the deployment plan and the
-/// per-injection lease (see `vellum-remote-agent`'s `desired_values`/lease
-/// JSON), both of which are inspectable outside the trust boundary that holds
-/// the secret itself. `env_http_headers` instead takes an *environment
-/// variable name* as its TOML value — never the secret — and Codex resolves
-/// the header value from that variable in its own process environment at
-/// request time. The remote agent is the one that both provisions this value
-/// (`vellum-remote-agent::configuration::read_boundary_key`) and sets it on
-/// the environment of the process that starts Codex's daemon.
-pub const BOUNDARY_KEY_ENV_VAR: &str = "VELLUM_BOUNDARY_KEY";
 
 /// A 32-byte boundary key, held as its lowercase hex encoding.
 ///

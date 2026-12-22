@@ -1,9 +1,8 @@
 //! Who owns compaction for a request, and which pipeline the local proxy runs.
 //!
 //! Vellum has no compaction strategy of its own any more. Compaction belongs to
-//! whichever Codex runtime executes the thread: Official Codex compacts the
-//! official path natively, and Enhanced Codex owns local compaction and context
-//! recovery for third-party Providers. The local proxy is a gateway on that
+//! the Codex runtime that executes the thread: remotely for Official models, and
+//! with its own local compaction for third-party Providers. The local proxy is a gateway on that
 //! path — it injects auth, maps endpoints, translates Responses/Chat, normalizes
 //! SSE, maps provider errors and accounts usage, and nothing else.
 //!
@@ -74,8 +73,6 @@ pub enum RequestPipeline {
     /// is executing the thread owns its own compaction.
     #[serde(rename = "third_party_gateway")]
     ThirdPartyGateway,
-    #[serde(rename = "review")]
-    Review,
 }
 
 /// Session-level override for compaction behavior.
@@ -103,8 +100,6 @@ pub struct PolicyResolutionInput {
     /// eval mode, so in production this is always `None` and resolution falls
     /// straight through to [`built_in_default`].
     pub route_default: Option<SessionCompactionPolicy>,
-    /// True when this request is an isolated Auto Review execution.
-    pub is_review: bool,
 }
 
 /// Fully resolved policy for a single request.
@@ -240,52 +235,6 @@ pub fn resolve_session_policy(
     session_model: &str,
     input: &PolicyResolutionInput,
 ) -> ResolvedCompactionPolicy {
-    if input.is_review {
-        let (raw, _) = pick_raw_policy(provider, input);
-        let threshold = raw
-            .threshold_percent
-            .unwrap_or(DEFAULT_CANONICAL_THRESHOLD_PERCENT)
-            .clamp(1, 100);
-        let (route, model, _) = match &raw.strategy {
-            CompactionStrategy::VellumCanonical { compactor } => {
-                resolve_compactor_endpoint(compactor, session_route_id, session_model)
-            }
-            _ => (
-                Some(session_route_id.to_string()),
-                Some(session_model.to_string()),
-                None,
-            ),
-        };
-        return ResolvedCompactionPolicy {
-            strategy: CompactionStrategy::VellumCanonical {
-                compactor: CompactorSelector::SessionModel,
-            },
-            pipeline: RequestPipeline::Review,
-            continuity_kind: ContinuityKind::Semantic,
-            threshold_percent: threshold,
-            output_reserve_tokens: raw
-                .output_reserve_tokens
-                .unwrap_or(DEFAULT_OUTPUT_RESERVE_TOKENS),
-            tool_reserve_tokens: raw
-                .tool_reserve_tokens
-                .unwrap_or(DEFAULT_TOOL_RESERVE_TOKENS),
-            allow_emergency_truncation: raw.allow_emergency_truncation,
-            resolved_reasoning_effort: raw.reasoning_effort.clone(),
-            reasoning_effort_source: if raw.reasoning_effort.is_some() {
-                "policy".into()
-            } else {
-                "provider_default".into()
-            },
-            reasoning_effort_fallback_reason: None,
-            resolved_compactor_route_id: route,
-            resolved_compactor_model: model,
-            coercion_reason: Some(
-                "Auto Review always runs on an isolated Review pipeline with semantic continuity"
-                    .into(),
-            ),
-        };
-    }
-
     let (raw, _layer) = pick_raw_policy(provider, input);
     let (strategy, coercion) = validate_strategy_for_provider(provider, raw.strategy.clone());
     let threshold = raw
@@ -480,7 +429,6 @@ mod tests {
                     strategy: requested,
                     ..Default::default()
                 }),
-                ..Default::default()
             };
             let resolved = resolve_route_policy(
                 &route(ProviderKind::Official, "official", "gpt-5.6"),
@@ -526,7 +474,6 @@ mod tests {
                 strategy: CompactionStrategy::ProviderNative,
                 ..Default::default()
             }),
-            ..Default::default()
         };
         let resolved = resolve_route_policy(
             &route(ProviderKind::OpenAiCompatible, "third-party", "some-model"),
@@ -551,7 +498,6 @@ mod tests {
                 threshold_percent: Some(70),
                 ..Default::default()
             }),
-            ..Default::default()
         };
         let resolved = resolve_route_policy(
             &route(ProviderKind::OpenAiCompatible, "third-party", "some-model"),
@@ -565,21 +511,6 @@ mod tests {
             resolved.resolved_compactor_route_id.as_deref(),
             Some("third-party")
         );
-    }
-
-    #[test]
-    fn review_pipeline_is_isolated_semantic() {
-        let input = PolicyResolutionInput {
-            is_review: true,
-            ..Default::default()
-        };
-        let resolved = resolve_route_policy(
-            &route(ProviderKind::Official, "official", "gpt-5.6"),
-            "gpt-5.6",
-            &input,
-        );
-        assert_eq!(resolved.pipeline, RequestPipeline::Review);
-        assert_eq!(resolved.continuity_kind, ContinuityKind::Semantic);
     }
 
     /// The public control plane is gone and must not grow back. A command

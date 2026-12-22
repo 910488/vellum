@@ -55,7 +55,6 @@ const overview = (patch: Partial<Overview> = {}): Overview => ({
   },
   usage: { usedTokens: 0, windowTokens: 1, turns: 0, providerTotalTokens: 0, trend: [], compacted: false },
   health: { pooled: true, connections: 1, firstByteMs: null, reasoningVisible: true, historyRetentionDays: 30 },
-  findings: [],
   ...patch,
 });
 
@@ -104,13 +103,14 @@ describe("headline", () => {
     expect(h.restartRequired).toBe(true);
   });
 
-  it("Enhanced 待重啟保留右側提醒，但不取代左側狀態", () => {
+  it("Desktop 連線要求重啟時保留右側提醒，但不取代左側狀態", () => {
     const h = headline(status({
-      enhancedRuntime: { restartRequired: true } as SystemStatus["enhancedRuntime"],
+      bridge: { restartRequired: true } as SystemStatus["bridge"],
     }));
     expect(h.labelKey).toBe("status.live");
     expect(h.modelIsLive).toBe(true);
     expect(h.restartRequired).toBe(true);
+    expect(h.bridgeRestart).toBe(true);
   });
 
   it("右側待重啟提示使用琥珀色警示，而不是紅色故障", () => {
@@ -178,18 +178,6 @@ describe("attention", () => {
     expect(attention(status())).toEqual({});
   });
 
-  it("待處理事項數量掛在現況", () => {
-    const withFindings = status({
-      overview: overview({
-        findings: [
-          { id: "a", severity: "warning", title: "t", location: "l" },
-          { id: "b", severity: "info", title: "t", location: "l" },
-        ],
-      }),
-    });
-    expect(attention(withFindings).today).toBe(2);
-  });
-
   it("待重啟掛在模型 —— 那裡才有解決它的按鈕", () => {
     const needsRestart = status({
       runtime: runtime({ restartRequired: true, restartReasons: [{ code: "routesAndCatalogUpdated", params: {} }] }),
@@ -197,7 +185,7 @@ describe("attention", () => {
     expect(attention(needsRestart).models).toBe(1);
   });
 
-  it("本體或 Remote 更新不增加模型頁 badge", () => {
+  it("本體更新不增加模型頁 badge", () => {
     const updateReady = status({
       runtime: runtime({
         restartRequired: true,

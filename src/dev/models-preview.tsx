@@ -101,9 +101,9 @@ claudeCodeApi.status = async () => {
    帳號：一個週額度很鬆、一個 5 小時見底但週還有、一個已經到閘門。
    單帳號的場景保留原樣 —— 它驗的是另一件事（視窗排序與讀數）。 */
 const POOL_ACCOUNTS = [
-  { accountId: "acct_pool_a", email: "joe84@gmail.com", weekly: 41, fiveHour: 62, floor: 30 },
-  { accountId: "acct_pool_b", email: "joe.work@lumenworks.io", weekly: 78, fiveHour: 0, floor: 20 },
-  { accountId: "acct_pool_c", email: "joe.demo@lumenworks.io", weekly: 24, fiveHour: 88, floor: 24 },
+  { accountId: "acct_pool_a", email: "personal@example.com", weekly: 41, fiveHour: 62, floor: 30 },
+  { accountId: "acct_pool_b", email: "work@example.com", weekly: 78, fiveHour: 0, floor: 20 },
+  { accountId: "acct_pool_c", email: "shared.demo@example.com", weekly: 24, fiveHour: 88, floor: 24 },
 ] as const;
 
 const SCENES = {

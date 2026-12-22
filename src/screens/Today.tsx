@@ -19,11 +19,11 @@ import {
   quotaUnavailableReason,
   supportsQuota,
 } from "@/lib/vocabulary";
+import { AccountSwitcher } from "@/components/AccountSwitcher";
 import { Sparkline } from "@/components/Sparkline";
-import { Btn, Cap, Card, Empty, FindingCard, Meter, Metric, Notice, Row, Rows, State, Tray } from "@/components/ui";
+import { Btn, Cap, Card, Empty, Meter, Metric, Row, Rows, State, Tray } from "@/components/ui";
 import type {
   ContextBudget,
-  EnhancedDesktopRuntimeStatus,
   Overview,
   ProviderOverview,
   ProxyStatus,
@@ -38,7 +38,6 @@ import type { ScreenId } from "./registry";
 const SESSIONS_SHOWN = 10;
 
 export function Today({
-  enhancedRuntime,
   proxy,
   overview,
   onNavigate,
@@ -48,7 +47,6 @@ export function Today({
   onRefreshComplete,
   active = true,
 }: {
-  enhancedRuntime?: EnhancedDesktopRuntimeStatus | null;
   proxy: ProxyStatus | null;
   overview: Overview | null;
   onNavigate: (id: ScreenId) => void;
@@ -72,6 +70,16 @@ export function Today({
   const [askedAt, setAskedAt] = useState<Record<string, number>>({});
   const [sessions, setSessions] = useState<SessionStatus[]>([]);
   const loadGeneration = useRef(0);
+  /* 重新整理要等兩邊都回來：這頁自己的資料，和帳號卡片的額度。 */
+  const refreshParts = useRef<{ version: number; done: Set<string> }>({ version: 0, done: new Set() });
+  const markRefreshed = useCallback((part: "page" | "accounts") => {
+    if (refreshVersion <= 0) return;
+    if (refreshParts.current.version !== refreshVersion) {
+      refreshParts.current = { version: refreshVersion, done: new Set() };
+    }
+    refreshParts.current.done.add(part);
+    if (refreshParts.current.done.size === 2) onRefreshComplete(refreshVersion);
+  }, [onRefreshComplete, refreshVersion]);
 
   useEffect(() => {
     let cancelled = false;
@@ -131,8 +139,8 @@ export function Today({
           ? t("today.errors.partialRefresh", { detail: failures.map((failure) => String(failure.reason)).join(t("common.listSeparator")) })
           : null,
       );
-      if (forceRefresh && refreshVersion > 0) onRefreshComplete(refreshVersion);
-  }, [onRefreshComplete, refreshVersion, t]);
+      if (forceRefresh) markRefreshed("page");
+  }, [markRefreshed, t]);
 
   useEffect(() => {
     void load(refreshVersion > 0);
@@ -170,12 +178,27 @@ export function Today({
     };
   }, [routeId, routeModel, refreshVersion]);
 
+  /* 換帳號是最常來這頁做的事，所以放最上面，也不等總覽問完上游。
+     key 讓它在總覽到了、整頁換版面時留在原地，不會重新掛載。 */
+  const accounts = (
+    <AccountSwitcher
+      key="accounts"
+      active={active}
+      proxyRunning={proxy?.running ?? false}
+      refreshVersion={refreshVersion}
+      onRefreshed={() => markRefreshed("accounts")}
+      onChanged={onChanged}
+      onManage={() => onNavigate("models")}
+    />
+  );
+
   if (!overview) {
     return (
       <>
         <div className="canvas__head">
           <h2 className="canvas__title">{t("today.title")}</h2>
         </div>
+        {accounts}
         <Card>
           <Empty>{t("today.loading")}</Empty>
         </Card>
@@ -183,7 +206,7 @@ export function Today({
     );
   }
 
-  const { route, lastSuccessfulRoute, quota, usage, health, findings } = overview;
+  const { route, lastSuccessfulRoute, quota, usage } = overview;
   const ctxPercent = percent(usage.usedTokens, usage.windowTokens);
 
   async function refreshProviderQuota(routeId: string) {
@@ -246,7 +269,7 @@ export function Today({
       <div className="watch__row" key={session.id} data-serving={isLive(session, nowSeconds)}>
         <div className="watch__who">
           <span className="watch__name">
-            {sessionLabel(session, t("context.sessions.untitled"))}
+            {sessionLabel(session, t("today.sessions.untitled"))}
           </span>
           <span className="rows__hint">{session.provider}</span>
         </div>
@@ -291,7 +314,6 @@ export function Today({
 
   return (
     <>
-      {enhancedRuntime?.enhancedCore === "missing" ? <Notice tone="warn" raw={enhancedRuntime.blockers.join("\n")}>{t(enhancedRuntime.bridgeProtectionActive ? "bridgeFallback.active" : enhancedRuntime.bridgePrepared ? "bridgeFallback.prepared" : "bridgeFallback.failed")}</Notice> : null}
       <div className="canvas__head">
         <div>
           <p className="eyebrow">{t("today.title")}</p>
@@ -319,6 +341,8 @@ export function Today({
       ) : null}
 
       {error ? <p className="note">{error}</p> : null}
+
+      {accounts}
 
       {/* 階段 2：三個數字移到第一屏。
           它們是這頁存在的理由 —— 以前被 Provider 卡推到第二屏，等於要捲動
@@ -418,23 +442,6 @@ export function Today({
           <p className="card__sub">{t("today.requests", { count: usage.turns })}</p>
         </Card>
       </div>
-
-      {/* 有事才出現。沒事的時候一張寫著「目前沒有需要處理的事」的卡，
-          只是佔掉第一屏的位置。 */}
-      {findings.length ? (
-        <Card>
-          <div className="rowline">
-            <Cap>{t("today.findings.title")}</Cap>
-            <span className="rows__hint">{t("today.findings.count", { count: findings.length })}</span>
-          </div>
-          {findings.map((f) => (
-            <FindingCard key={f.id} severity={f.severity} title={f.title} meta={f.location} />
-          ))}
-          <div className="rowline" style={{ marginTop: 16 }}>
-            <Btn onClick={() => onNavigate("context")}>{t("today.findings.adjustContext")}</Btn>
-          </div>
-        </Card>
-      ) : null}
 
       {/* 工作階段。
           同時開好幾個 Codex 視窗時，每個視窗是**獨立的對話、獨立的上下文視窗**。
@@ -570,20 +577,6 @@ export function Today({
         ) : (
           <Empty>{t(providersLoaded ? "today.providers.empty" : "common.loading")}</Empty>
         )}
-      </Card>
-
-      <Card quiet>
-        <Cap>{t("today.health.title")}</Cap>
-        <Rows>
-          <Row label={t("today.health.connectionReuse")}>
-            {health.pooled ? t("today.health.reusing", { count: health.connections }) : t("today.health.notReusing")}
-          </Row>
-          <Row label={t("today.health.firstByte")}>
-            {health.firstByteMs === null ? NONE : `${health.firstByteMs} ms`}
-          </Row>
-          <Row label={t("today.health.reasoning")}>{health.reasoningVisible ? t("common.visible") : t("common.hidden")}</Row>
-          <Row label={t("today.health.history")}>{t("today.health.historyValue", { days: health.historyRetentionDays, count: health.historyRetentionDays })}</Row>
-        </Rows>
       </Card>
     </>
   );

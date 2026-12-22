@@ -31,9 +31,6 @@ impl RouteCatalog for FixedCatalog {
     fn resolve_model(&self, id: &str) -> Option<ResolvedRoute> {
         (id == "child-model").then(|| ResolvedRoute { route: route() })
     }
-    fn resolve_review_model(&self, id: &str) -> Option<ResolvedRoute> {
-        self.resolve_model(id)
-    }
     fn catalog_entry(&self, _id: &str) -> Option<Value> {
         None
     }
@@ -141,9 +138,6 @@ fn request(id: &str, body: Value) -> RuntimeRequest {
         metadata: RequestMetadata {
             request_id: id.into(),
             received_at_ms: 0,
-            review_run_id: None,
-            review_role: None,
-            primary_failure_reason: None,
             connection_id: None,
             ..Default::default()
         },

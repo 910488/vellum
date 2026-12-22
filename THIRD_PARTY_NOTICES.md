@@ -17,12 +17,3 @@ every file are recorded in `third_party/codex-0.150/PROVENANCE.md`.
 
 The Apache-2.0 license text and upstream NOTICE are reproduced at
 `third_party/codex-0.150/LICENSE` and `third_party/codex-0.150/NOTICE`.
-
-## Qwen Code and DeepSeek Harness
-
-- Qwen Code: <https://github.com/QwenLM/qwen-code> — Apache License 2.0
-- DeepSeek Harness: <https://github.com/deepseek-ai/deepseek-harness> — MIT License
-
-`crates/vellum-enhanced-codex` contains modified Rust ports of mechanisms from
-these projects. The source commit, source paths, and statement of modification
-for each port are recorded in `crates/vellum-enhanced-codex/THIRD_PARTY_NOTICES.md`.

@@ -95,20 +95,6 @@ export function assertionAfterAction({ before, after, verify }) {
     }
     return pass(`${verify.field} changed`);
   }
-  if (verify.kind === "attestation-pin") {
-    const digest = after?.attestation?.digest || after?.digest;
-    const pin = verify.digest;
-    const normalize = (value) => String(value ?? "").trim().toLowerCase().replace(/^sha256:/, "");
-    if (!digest || !pin || normalize(digest) !== normalize(pin)) {
-      return {
-        ok: false,
-        verdict: "FAIL",
-        reason: "attestation-mismatch",
-        detail: `runtime digest ${digest ?? "(missing)"} does not match pin`,
-      };
-    }
-    return pass("runtime attestation matches the full pinned digest");
-  }
   if (verify.kind === "usage-source") {
     if (after?.usageSource !== verify.source) {
       return {
@@ -169,49 +155,6 @@ export function assertionAfterAction({ before, after, verify }) {
       return { ok: false, verdict: "FAIL", reason: "usage-unit-missing", detail: "usage value is missing its unit" };
     }
     return pass(`UI matches backend source ${sources.join(",")}`);
-  }
-  if (verify.kind === "host-state") {
-    if (!after?.clicked) {
-      return {
-        ok: false,
-        verdict: after?.vellumRunning ? "FAIL" : "BLOCKED",
-        reason: after?.vellumRunning ? "control-not-driven" : "launcher-unavailable",
-        detail: after?.detail || "Remote Manager control was not driven",
-      };
-    }
-    if (!hasOwn(before, "hostState") || !hasOwn(after, "hostState") || !before.hostState || !after.hostState) {
-      return {
-        ok: false,
-        verdict: "FAIL",
-        reason: "outcome-not-verified",
-        detail: "remote hostState before/after observation is missing",
-      };
-    }
-    if (after.hostState === before.hostState) {
-      return {
-        ok: false,
-        verdict: "FAIL",
-        reason: "state-unchanged",
-        detail: `button succeeded but hostState did not change; readyz=${after?.readyz ?? "missing"} daemonOwner=${after?.daemonOwner ?? "missing"}`,
-      };
-    }
-    if (verify.requireReadyz && after?.readyz !== true) {
-      return {
-        ok: false,
-        verdict: "FAIL",
-        reason: "outcome-not-verified",
-        detail: "authenticated readyz is not true after the UI action",
-      };
-    }
-    if (verify.requireDaemonOwner && after?.daemonOwner !== verify.requireDaemonOwner) {
-      return {
-        ok: false,
-        verdict: "FAIL",
-        reason: "outcome-not-verified",
-        detail: `native daemon owner ${after?.daemonOwner ?? "(missing)"} != ${verify.requireDaemonOwner}`,
-      };
-    }
-    return pass(`remote host state changed from ${before.hostState} to ${after.hostState}`);
   }
   if (verify.kind === "manual-checkpoint") {
     return {

@@ -2,9 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::manifest::{
-    has_remote_package, parse_version, select_asset, AssetTarget, UpdateManifest,
-};
+use super::manifest::{parse_version, select_asset, AssetTarget, UpdateManifest};
 use super::UpdateComponent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +53,6 @@ pub struct SelectContext<'a> {
     pub arch: &'a str,
     pub installed_desktop: &'a str,
     pub bridge_api: &'a str,
-    pub remote_protocol: &'a str,
 }
 
 pub fn select_compatible(
@@ -83,26 +80,14 @@ pub fn select_compatible(
         if !candidate.manifest.bridge_api_compat.matches(ctx.bridge_api) {
             continue;
         }
-        if !candidate
-            .manifest
-            .remote_protocol_compat
-            .matches(ctx.remote_protocol)
-        {
-            continue;
-        }
         if candidate.manifest.data_format.irreversible_migration {
             continue;
         }
-        let installable = if ctx.component == UpdateComponent::Remote {
-            has_remote_package(&candidate.manifest)
-        } else {
-            let target = AssetTarget {
-                platform: ctx.platform.into(),
-                arch: ctx.arch.into(),
-            };
-            select_asset(&candidate.manifest, ctx.component, &target).is_some()
+        let target = AssetTarget {
+            platform: ctx.platform.into(),
+            arch: ctx.arch.into(),
         };
-        if !installable {
+        if select_asset(&candidate.manifest, ctx.component, &target).is_none() {
             continue;
         }
         let Some(version) = parse_version(&candidate.manifest.version) else {
@@ -147,7 +132,6 @@ mod tests {
             release_notes: None,
             min_desktop_version: "0.1.0".into(),
             bridge_api_compat: CompatRange::new("*"),
-            remote_protocol_compat: CompatRange::new("*"),
             data_format: DataFormat::default(),
             assets: vec![AssetRef {
                 platform: "windows".into(),
@@ -156,7 +140,6 @@ mod tests {
                 size: 1,
                 sha256: "aa".into(),
             }],
-            core: None,
         }
     }
 
@@ -169,7 +152,6 @@ mod tests {
             arch: "x64",
             installed_desktop: "0.2.9",
             bridge_api: "1.0.0",
-            remote_protocol: "3",
         }
     }
 
@@ -240,31 +222,6 @@ mod tests {
             published_at: None,
         }];
         assert!(select_compatible(&candidates, &ctx(Channel::Stable, "0.2.9")).is_none());
-    }
-
-    #[test]
-    fn remote_is_selected_for_any_host_platform_package() {
-        let mut m = manifest(UpdateComponent::Remote, "1.0.0", false);
-        m.assets[0] = AssetRef {
-            platform: "linux".into(),
-            arch: "arm64".into(),
-            name: "vellum-remote-linux-arm64.tar.gz".into(),
-            size: 1,
-            sha256: "aa".into(),
-        };
-        let candidates = [ReleaseCandidate {
-            manifest: m,
-            github_prerelease: false,
-            published_at: None,
-        }];
-        let ctx = SelectContext {
-            component: UpdateComponent::Remote,
-            ..ctx(Channel::Stable, "0.2.9")
-        };
-        assert_eq!(
-            select_compatible(&candidates, &ctx).unwrap().version,
-            "1.0.0"
-        );
     }
 
     #[test]

@@ -311,10 +311,6 @@ pub struct ProxyRuntimeConfig {
     pub require_secrets: bool,
     #[serde(default)]
     pub strict_upstream: bool,
-    /// Auto Review / Guardian policy (plan M9). The Desktop UI configures
-    /// policy; the runtime executes it.
-    #[serde(default)]
-    pub review: crate::review::ReviewSettings,
     /// The explicit executor contract for the host that will actually run
     /// this proxy's Codex tools (plan §25.2/§23.6). The headless daemon must
     /// never guess it from the container it happens to live in, so there is no
@@ -352,7 +348,6 @@ impl Default for ProxyRuntimeConfig {
             models: Vec::new(),
             require_secrets: false,
             strict_upstream: false,
-            review: crate::review::ReviewSettings::default(),
             execution_environment: ExecutionEnvironment::posix_reference(),
             inbound_access: InboundAccessConfig::default(),
             resource: ResourceLimitsConfig::default(),
@@ -689,6 +684,35 @@ ampersandSemantics = \"posix-background\"\n",
             "the explicit Linux/Bash table is the reference contract, not a guess"
         );
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a_review_table_from_an_older_config_is_ignored_on_load() {
+        let current = config_toml(
+            "\n\
+[execution_environment]\n\
+platform = \"linux\"\n\
+shell = \"bash\"\n\
+supportsAndAnd = true\n\
+hasUnixUtilities = true\n\
+pathStyle = \"posix\"\n\
+ampersandSemantics = \"posix-background\"\n",
+        );
+        let older = format!(
+            "{current}\n\
+[review]\n\
+on_edit = false\n\
+before_send = true\n\
+before_compact = false\n\
+route_id = \"mock\"\n\
+model = \"mock-1\"\n\
+policy = \"always\"\n"
+        );
+        let loaded = ProxyRuntimeConfig::from_toml_str(&older).expect("older config must load");
+        assert_eq!(
+            toml::to_string(&loaded).unwrap(),
+            toml::to_string(&ProxyRuntimeConfig::from_toml_str(&current).unwrap()).unwrap()
+        );
     }
 
     #[test]

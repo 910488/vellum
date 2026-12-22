@@ -2,11 +2,10 @@
  * 視覺原語。刻意保持小而笨 —— 它們只負責把 token 變成畫面，
  * 不碰資料、不碰狀態。任何一個開始需要 useEffect，就代表它放錯地方了。
  */
-import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useId, useRef, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { tokens } from "@/lib/format";
 import type { HeatColumn, HeatMode } from "@/lib/heatmap";
-import type { Severity } from "@/types";
 
 /* ---------- 卡片 ---------- */
 
@@ -64,16 +63,6 @@ export function Metric({
     >
       <span className="metric__value">{value}</span>
       {unit ? <span className="metric__unit">{unit}</span> : null}
-    </div>
-  );
-}
-
-/* ---------- 裝飾式分隔 ---------- */
-
-export function Ruler({ style }: { style?: CSSProperties }) {
-  return (
-    <div className="ruler" style={style}>
-      <i className="ruler__dot" />
     </div>
   );
 }
@@ -222,7 +211,7 @@ export function Btn({
  * 三級：說明／注意／失敗。
  *
  * 這個語彙原本不存在 —— `.notice` 在三個樣式表裡一條規則都沒有，所以
- * 「正在讀取 SSH 設定」跟一段 Rust panic 字串長得一模一樣，兩者都是裸段落。
+ * 「正在讀取設定」跟一段 Rust panic 字串長得一模一樣，兩者都是裸段落。
  * 要分辨哪個是壞消息，得先把整句話讀完。
  *
  * 三件事寫進結構裡，而不是交給呼叫端自己拼：
@@ -268,8 +257,7 @@ export function Notice({
  * 內容是固定三格的事實，不是一段話 —— 一段話的確認視窗沒人讀完，讀完
  * 也記不住哪一句是「不會動到」。
  *
- * danger 的差別不只有顏色：預設焦點給取消，而且要打出主機名稱才解鎖。
- * 這一顆的後果比整頁其他動作加起來還大，多一道摩擦順便逼你確認選對了哪一台。
+ * danger 的差別不只有顏色：預設焦點給取消。
  */
 
 export function Confirm({
@@ -278,7 +266,6 @@ export function Confirm({
   facts,
   confirmLabel,
   danger = false,
-  gate = null,
   onConfirm,
   onCancel,
 }: {
@@ -287,14 +274,12 @@ export function Confirm({
   facts: { key: string; value: ReactNode }[];
   confirmLabel: string;
   danger?: boolean;
-  gate?: { label: string; phrase: string } | null;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
-  const [typed, setTyped] = useState("");
 
   useEffect(() => {
     const node = ref.current;
@@ -302,11 +287,6 @@ export function Confirm({
     if (open && !node.open) node.showModal();
     if (!open && node.open) node.close();
   }, [open]);
-
-  // 每次開啟都從空白開始。留著上一次打的字等於白做一道摩擦。
-  useEffect(() => { if (open) setTyped(""); }, [open]);
-
-  const unlocked = !gate || typed.trim() === gate.phrase;
 
   return (
     <dialog
@@ -319,9 +299,8 @@ export function Confirm({
       <form
         className="dialog__form"
         method="dialog"
-        // 只服務 gate 輸入框裡按 Enter。確認鈕刻意是 type="button" 直接接
-        // onClick —— 讓它送出表單的話，click 與 submit 會各觸發一次 onConfirm。
-        onSubmit={(event) => { event.preventDefault(); if (unlocked) onConfirm(); }}
+        // 確認鈕是 type="button" 直接接 onClick，表單本身不送出。
+        onSubmit={(event) => event.preventDefault()}
       >
         <h2 className="dialog__title" id={titleId}>{title}</h2>
         <div className="dialog__facts">
@@ -332,20 +311,9 @@ export function Confirm({
             </div>
           ))}
         </div>
-        {gate ? (
-          <label className="dialog__gate">
-            <span>{gate.label}</span>
-            <input
-              value={typed}
-              onChange={(event) => setTyped(event.target.value)}
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </label>
-        ) : null}
         <div className="dialog__acts">
           <Btn soft onClick={onCancel} autoFocus={danger}>{t("common.cancel")}</Btn>
-          <Btn danger={danger} disabled={!unlocked} onClick={onConfirm}>{confirmLabel}</Btn>
+          <Btn danger={danger} onClick={onConfirm}>{confirmLabel}</Btn>
         </div>
       </form>
     </dialog>
@@ -407,34 +375,6 @@ export function Segment<T extends string>({
   );
 }
 
-/* ---------- 審查發現 ---------- */
-
-const SEVERITY_CLASS: Record<Severity, string> = {
-  critical: "finding--crit",
-  warning: "",
-  info: "finding--low",
-};
-
-export function FindingCard({
-  severity,
-  title,
-  meta,
-}: {
-  severity: Severity;
-  title: string;
-  meta: string;
-}) {
-  return (
-    <div className={`finding ${SEVERITY_CLASS[severity]}`.trim()}>
-      <span className="finding__stripe" />
-      <div className="finding__body">
-        <div className="finding__title">{title}</div>
-        <div className="finding__meta">{meta}</div>
-      </div>
-    </div>
-  );
-}
-
 /* ---------- 托盤 ----------
  * 用原生 <details>：展開／收合的可及性、鍵盤操作與 aria-expanded
  * 都由瀏覽器處理，不需要自己接 state，也不會做錯。
@@ -444,19 +384,16 @@ export function Tray({
   label,
   count,
   defaultOpen = false,
-  tone,
   children,
 }: {
   label: ReactNode;
   /** 收起來時仍然要看得到數量 —— 不然使用者不知道裡面有沒有東西 */
   count?: ReactNode;
   defaultOpen?: boolean;
-  /** 裡面的東西正在動。收起來的時候，標題列是唯一還說得出這件事的地方。 */
-  tone?: "running";
   children: ReactNode;
 }) {
   return (
-    <details className={`tray${tone ? ` tray--${tone}` : ""}`} open={defaultOpen}>
+    <details className="tray" open={defaultOpen}>
       <summary className="tray__head">
         <i className="tray__chev" aria-hidden="true" />
         <span className="tray__label">{label}</span>
@@ -490,54 +427,6 @@ export function KV({
       <span className="kv__label">{label}</span>
       <span className="kv__value">{value}</span>
     </div>
-  );
-}
-
-/* ---------- 交接鏈 ----------
- * 有些東西只有在前一件事成立時才可能成立：Enhanced 的成品先驗證，才輪得到
- * 環境變數持有租約；租約先在，Codex Desktop 才可能認養那支 bridge；認養了，
- * 兩個子行程才會在正確的 digest 上就位。這種結構原本被畫成一份平的清單，
- * 於是「哪一步沒過」要自己從五個 boolean 反推。
- *
- * 這裡把它畫成一筆連續的墨線，而不是 stepper —— 沒有編號、沒有圓圈、沒有
- * 箭頭方塊。狀態由**筆觸**帶：完成的是濕的實筆，停住的那一節斷成乾筆，
- * 還沒輪到的收成快沒有的細線。這跟 `State` 的三態是同一套語彙，只是轉了
- * 九十度 —— 它們講的本來就是同一件事。
- *
- * 語意上仍然是 <ol>：順序是這個結構的全部意義，讀屏軟體該聽得到「第 3 項，
- * 共 4 項」。視覺上的編號才是範本家具，語意上的不是。
- */
-
-export type SeamState = "done" | "open" | "pending";
-
-export function Seam({ children, tight = false }: { children: ReactNode; tight?: boolean }) {
-  /** 每一節都只有標題與結論、沒有證據時收緊行高 —— 五個布林值撐開五格
-   *  一般節距，看起來像五件大事，實際上是一條線上的五個刻度。 */
-  return <ol className={`seam${tight ? " seam--tight" : ""}`}>{children}</ol>;
-}
-
-export function SeamLink({
-  state,
-  label,
-  mark,
-  children,
-}: {
-  state: SeamState;
-  label: ReactNode;
-  /** 這一節的結論。跟 `Row` 一樣靠右 —— 靠右對齊不吃內容寬度，
-   *  所以四個語言下都不會逐列各歪各的。 */
-  mark?: ReactNode;
-  /** 證據與阻擋原因。掛在它們所屬的那一節下面，不是全部倒在頁尾。 */
-  children?: ReactNode;
-}) {
-  return (
-    <li className={`seam__link seam__link--${state}`}>
-      <span className="seam__head">
-        <span className="seam__label">{label}</span>
-        {mark ? <span className="seam__mark">{mark}</span> : null}
-      </span>
-      {children ? <span className="seam__body">{children}</span> : null}
-    </li>
   );
 }
 

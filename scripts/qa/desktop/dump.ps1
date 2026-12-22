@@ -19,8 +19,6 @@ $dump = [ordered]@{
     fileChanged = $false
     unit = $null
     usageSource = $null
-    attestation = $null
-    digest = $null
     backendSources = @()
     window = $null
 }
@@ -75,14 +73,6 @@ if ($procs) {
 
 foreach ($root in @("$env:APPDATA\com.vellum.desktop", "$env:LOCALAPPDATA\com.vellum.desktop")) {
     if (-not (Test-Path $root)) { continue }
-    $att = Get-ChildItem $root -Recurse -Filter "attestation.json" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($att) {
-        try {
-            $dump.attestation = Get-Content -LiteralPath $att.FullName -Raw | ConvertFrom-Json
-            $dump.digest = $dump.attestation.digest
-            $dump.backendSources += "attestation.json"
-        } catch {}
-    }
     $quota = Get-ChildItem $root -Recurse -Filter "*quota*" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($quota -and -not $dump.backendValue) {
         try {

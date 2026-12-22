@@ -273,15 +273,6 @@ pub fn reduce_task_stall_observation(
     }
 }
 
-/// Back-compat alias: observation fold only, no recovery side effect.
-pub fn reduce_task_stall(
-    state: &mut TaskStallState,
-    observation: CompletedToolObservation<'_>,
-    policy: &TaskStallPolicy,
-) -> TaskStallTransition {
-    reduce_task_stall_observation(state, observation, policy)
-}
-
 fn post_recovery_eligible(state: &TaskStallState, source_index: usize) -> bool {
     if state.epoch_recovery_level == 0 {
         return false;
@@ -349,10 +340,6 @@ pub fn stall_recovery_markers(items: &[serde_json::Value]) -> (u32, Option<usize
         }
     }
     (max, index)
-}
-
-pub fn stall_recovery_marker_count(items: &[serde_json::Value]) -> u32 {
-    stall_recovery_markers(items).0
 }
 
 /// Apply durable marker identity before observation fold / recovery decision.
@@ -571,7 +558,7 @@ mod tests {
     ) {
         let mut obs = empty.clone();
         obs.source_index = i as usize;
-        reduce_task_stall(
+        reduce_task_stall_observation(
             state,
             CompletedToolObservation {
                 operation: &obs,
@@ -592,7 +579,7 @@ mod tests {
             "_extract_session.py",
             1,
         );
-        let t = reduce_task_stall(
+        let t = reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &write,
@@ -603,7 +590,7 @@ mod tests {
         );
         assert!(t.genuine_progress);
         assert_eq!(state.tool_results_since_progress, 0);
-        reduce_task_stall(
+        reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &write,
@@ -625,7 +612,7 @@ mod tests {
         for i in 0..policy.recovery_after_tool_results {
             let mut r = read.clone();
             r.source_index = 10 + i as usize;
-            reduce_task_stall(
+            reduce_task_stall_observation(
                 &mut state,
                 CompletedToolObservation {
                     operation: &r,
@@ -664,7 +651,7 @@ mod tests {
             provenance: FactProvenance::Independent,
             fact: Some("echo".into()),
         }];
-        reduce_task_stall(
+        reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &found,
@@ -690,7 +677,7 @@ mod tests {
         fail.result = crate::evidence_operation::EvidenceResult::Error {
             family: crate::tool_output_normalizer::ErrorFamily::Other,
         };
-        reduce_task_stall(
+        reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &fail,
@@ -700,7 +687,7 @@ mod tests {
             &policy,
         );
         let after_first = state.tool_results_since_progress;
-        reduce_task_stall(
+        reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &fail,
@@ -713,7 +700,7 @@ mod tests {
         let mut pass = fail.clone();
         pass.result = EvidenceResult::Completed;
         pass.source_index = 3;
-        let t = reduce_task_stall(
+        let t = reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &pass,
@@ -744,7 +731,7 @@ mod tests {
         for i in 0..policy.recovery_after_tool_results + 4 {
             let mut p = poll.clone();
             p.source_index = i as usize;
-            reduce_task_stall(
+            reduce_task_stall_observation(
                 &mut state,
                 CompletedToolObservation {
                     operation: &p,
@@ -777,7 +764,7 @@ mod tests {
         for i in 0..policy.recovery_after_tool_results + 2 {
             let mut w = wait.clone();
             w.source_index = i as usize;
-            reduce_task_stall(
+            reduce_task_stall_observation(
                 &mut state,
                 CompletedToolObservation {
                     operation: &w,
@@ -809,7 +796,7 @@ mod tests {
         for i in 0..policy.recovery_after_tool_results {
             let mut operation = search.clone();
             operation.source_index = i as usize;
-            reduce_task_stall(
+            reduce_task_stall_observation(
                 &mut state,
                 CompletedToolObservation {
                     operation: &operation,
@@ -844,7 +831,7 @@ mod tests {
         for i in 0..20 {
             let mut g = git_status.clone();
             g.source_index = i;
-            reduce_task_stall(
+            reduce_task_stall_observation(
                 &mut state,
                 CompletedToolObservation {
                     operation: &g,
@@ -873,7 +860,7 @@ mod tests {
             let mut k = kill.clone();
             k.source_index = i as usize;
             k.descriptor = format!("Execute/Process [] pkill -f worker-{i}");
-            reduce_task_stall(
+            reduce_task_stall_observation(
                 &mut kill_state,
                 CompletedToolObservation {
                     operation: &k,
@@ -904,7 +891,7 @@ mod tests {
         for i in 0..policy.recovery_after_tool_results {
             let mut r = read.clone();
             r.source_index = i as usize;
-            reduce_task_stall(
+            reduce_task_stall_observation(
                 &mut state,
                 CompletedToolObservation {
                     operation: &r,
@@ -923,7 +910,7 @@ mod tests {
         for i in 0..policy.post_recovery_patience {
             let mut r = read.clone();
             r.source_index = 100 + i as usize;
-            reduce_task_stall(
+            reduce_task_stall_observation(
                 &mut state,
                 CompletedToolObservation {
                     operation: &r,
@@ -955,7 +942,7 @@ mod tests {
         for i in 0..policy.recovery_after_tool_results {
             let mut r = read.clone();
             r.source_index = i as usize;
-            reduce_task_stall(
+            reduce_task_stall_observation(
                 &mut state,
                 CompletedToolObservation {
                     operation: &r,
@@ -973,7 +960,7 @@ mod tests {
             "src/a.rs",
             30,
         );
-        let t = reduce_task_stall(
+        let t = reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &write,
@@ -988,7 +975,7 @@ mod tests {
         for i in 0..policy.recovery_after_tool_results {
             let mut r = read.clone();
             r.source_index = 40 + i as usize;
-            reduce_task_stall(
+            reduce_task_stall_observation(
                 &mut state,
                 CompletedToolObservation {
                     operation: &r,
@@ -1026,7 +1013,7 @@ mod tests {
             "c.rs",
             3,
         );
-        reduce_task_stall(
+        reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &a,
@@ -1035,7 +1022,7 @@ mod tests {
             },
             &policy,
         );
-        reduce_task_stall(
+        reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &b,
@@ -1044,7 +1031,7 @@ mod tests {
             },
             &policy,
         );
-        reduce_task_stall(
+        reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &c,
@@ -1054,7 +1041,7 @@ mod tests {
             &policy,
         );
         assert_eq!(state.recent_progress.capacity(), 2);
-        let again_a = reduce_task_stall(
+        let again_a = reduce_task_stall_observation(
             &mut state,
             CompletedToolObservation {
                 operation: &a,

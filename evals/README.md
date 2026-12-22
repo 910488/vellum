@@ -141,50 +141,12 @@ Additional reliability suites:
   portable tool events through the shared reducer (cross-tool aggregation,
   envelope-empty output, self-transcript, channel coverage, false-merge guards).
   It does not call a model and does not depend on `rollout.jsonl` literals.
-- `enhanced-mvp` is the Enhanced Codex ablation corpus. In-process fixtures
-  (`vellum-eval enhanced-mvp-fixtures` and `cargo test -p vellum-enhanced-codex`)
-  cover tool-call dedup, context prune/overflow retry, and bounded
-  continuation without provider quota. Live manifests under
-  `evals/manifests/enhanced-mvp-e*.json` must be run with an explicit
-  `--ablation-profile E0..E5` and `--compaction-engine codex-local`. Model
-  names never select a profile. Enhanced MVP runs must keep
-  `legacy_harness_mutation_count == 0`.
-- `enhanced-quick-e1`, `enhanced-quick-e2`, and `enhanced-quick-e3` are the
-  mechanism-attributed tuning rounds. Each manifest has one target scenario,
-  one short control, and one multi-file control. Run the paired campaign driver
-  from the repository root; one round is exactly 12 real executions (three
-  tasks, two models, E0 plus one candidate profile) and rounds alternate arm
-  order:
-
-  ```powershell
-  python evals/tools/enhanced_quick_campaign.py --module E1 --round 1 `
-    --binary C:\path\to\verified\enhanced-codex.exe
-  ```
-
-  The authoritative agent runs inside a fresh Windows Sandbox. The hidden
-  grader remains a second `--network none` Docker container. The Enhanced
-  process writes the same redacted identity and mechanism notifications used by
-  App Server to an evaluator-only JSONL path; a requested profile is never
-  accepted as observed evidence. Every case must match the pinned commit,
-  runtime digest, and profile. The target additionally must emit its expected
-  event (`duplicate_suppressed`, `overflow_retry`, or `continuation.allowed`).
-  Missing attribution, missing mechanism evidence, incomplete termination,
-  protocol or resource disqualification, or a fully-qualified control
-  regression fails the round. Token (+10%) and duration (+20%) control limits
-  are calculated separately for each model and only from pairs where both
-  arms succeeded. Use at most three rounds per module. The script fixes the seed from module and round, records the
-  manifest and binary hashes, uses round-robin scheduling, caps each arm at
-  500k tokens, and writes a paired JSON report under the candidate run.
-  After freezing the implementation, add `--phase holdout`; this selects three
-  unseen tasks from the six-task holdout pool, runs three repeats, and produces
-  the 36-execution promotion sample.
-  E2 uses the optional fault field
-  `whileTotalEstimatedTokensAbove: 10000`. Starting at `atRequest`, the
-  gateway repeatedly returns `context_length_exceeded` while its total input
-  estimate (instructions + tool schema + messages) is above the threshold.
-  Ordinary one-shot fault injection remains unchanged when this field is
-  absent. Gateway traces and task results preserve every HTTP error and label
-  expected, recovered, unrecovered, and unexpected observations separately.
+- Fault injection rules fire once at `atRequest` by default. With the optional
+  field `whileTotalEstimatedTokensAbove`, the gateway instead repeats
+  `context_length_exceeded` from `atRequest` on while its total input estimate
+  (instructions + tool schema + messages) is above that threshold. Gateway
+  traces and task results preserve every HTTP error and label expected,
+  recovered, unrecovered, and unexpected observations separately.
 - `evals/harness-lab` is a non-product Node sidecar for testing pinned upstream
   harness modules without rebuilding Rust. It replays recorded Codex rollouts
   through Qwen's original loop detector and can proxy live Responses traffic in

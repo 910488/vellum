@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildActivityHeatmap,
   buildHeatmap,
+  splitUsage,
   streaks,
   sumRecentDays,
   toColumns,
@@ -34,8 +35,22 @@ describe("buildHeatmap", () => {
   it("Codex 官方 lifetime total 不會被可見 buckets 截斷", () => {
     const heat = buildActivityHeatmap(
       [
-        { date: "2026-07-19", tokens: 324_455_603, requests: 0 },
-        { date: "2026-07-20", tokens: 23_619_995, requests: 2 },
+        {
+          date: "2026-07-19",
+          tokens: 324_455_603,
+          outputTokens: 0,
+          cacheTokens: 0,
+          profileTokens: 324_455_603,
+          requests: 0,
+        },
+        {
+          date: "2026-07-20",
+          tokens: 23_619_995,
+          outputTokens: 0,
+          cacheTokens: 0,
+          profileTokens: 23_619_995,
+          requests: 2,
+        },
       ],
       4_085_209_723,
       365,
@@ -100,6 +115,38 @@ describe("buildHeatmap", () => {
     const heat = buildHeatmap([at(900), at(0)], 30);
     expect(heat.totalRequests).toBe(2);
     expect(heat.totalInputTokens).toBe(2_000);
+  });
+});
+
+describe("splitUsage", () => {
+  const day = {
+    date: "2026-07-20",
+    tokens: 1_000,
+    outputTokens: 20,
+    cacheTokens: 930,
+    profileTokens: 0,
+    requests: 1,
+  };
+  const split = (...days: (typeof day | (Omit<typeof day, "cacheTokens"> & { cacheTokens: null }))[]) =>
+    splitUsage(buildActivityHeatmap(days, 0, 3650).days);
+
+  it("總數等於各項相加，Codex 個人檔案的量不混進輸入", () => {
+    expect(split(day, { ...day, tokens: 500, outputTokens: 0, cacheTokens: 0, profileTokens: 500 })).toEqual({
+      total: 1_500,
+      output: 20,
+      input: 980,
+      cache: 930,
+      profile: 500,
+    });
+  });
+
+  it("有一天沒記到快取，整段就是不知道，不是少算", () => {
+    expect(split(day, { ...day, date: "2026-07-21", cacheTokens: null })).toMatchObject({
+      total: 2_000,
+      output: 40,
+      input: 1_960,
+      cache: null,
+    });
   });
 });
 

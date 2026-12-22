@@ -1,4 +1,3 @@
-export function remoteProofPassed(fullLog: string, testName: string): boolean;
 export function desktopDrivenOutcome(control: string): {
   verdict: string;
   reason: string;

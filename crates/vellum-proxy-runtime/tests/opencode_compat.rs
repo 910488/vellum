@@ -153,10 +153,6 @@ impl RouteCatalog for FixedCatalog {
             .cloned()
             .map(|route| ResolvedRoute { route })
     }
-
-    fn resolve_review_model(&self, catalog_id: &str) -> Option<ResolvedRoute> {
-        self.resolve_model(catalog_id)
-    }
 }
 
 struct RecordingTransport {
@@ -209,9 +205,6 @@ fn request(body: Value) -> RuntimeRequest {
         metadata: RequestMetadata {
             request_id: "req-opencode-test".into(),
             received_at_ms: 0,
-            review_run_id: None,
-            review_role: None,
-            primary_failure_reason: None,
             connection_id: None,
             ..Default::default()
         },
@@ -265,7 +258,10 @@ async fn zen_mimo_uses_the_api_key_and_redacted_identity_headers() {
         "MiMo must stay on Chat Completions, got {}",
         upstream.url
     );
-    assert_eq!(header(&upstream, "authorization"), Some("Bearer sk-zen-test"));
+    assert_eq!(
+        header(&upstream, "authorization"),
+        Some("Bearer sk-zen-test")
+    );
     assert_eq!(header(&upstream, "x-opencode-client"), Some("vellum"));
     let ua = header(&upstream, "user-agent").unwrap();
     assert!(ua.starts_with("opencode/vellum-"), "{ua}");
@@ -511,12 +507,7 @@ async fn live_zen_mimo_accepts_a_codex_streaming_request() {
 
 /// Provider-routing live gate: proves the shared runtime's tool-call
 /// continuation contract (function_call round-trip, historical prompt
-/// dedupe, tail-role placement) against a real OpenCode Zen upstream. Not an
-/// Auto Review test -- no Guardian is ever invoked here; GLM is only the
-/// provider under test. See
-/// `live_guardian_provider_routing_gate_follow_origin_and_exact_assessment`
-/// for the Guardian routing/accounting live gate (also not a Codex task
-/// E2E -- see its own doc comment for what a real E2E still needs).
+/// dedupe, tail-role placement) against a real OpenCode Zen upstream.
 #[tokio::test]
 #[ignore = "live OpenCode Zen; needs VELLUM_OPENCODE_API_KEY; provider-routing gate (two-turn tool continuation)"]
 async fn live_provider_routing_gate_two_turn_tool_continuation() {
@@ -670,7 +661,10 @@ async fn free_tier_models_are_refused_without_reaching_opencode() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, RuntimeError::UnsupportedMode(_)), "{error:?}");
+    assert!(
+        matches!(error, RuntimeError::UnsupportedMode(_)),
+        "{error:?}"
+    );
     assert!(error.to_string().contains("free"), "{error}");
     assert_eq!(transport.call_count(), 0);
 }

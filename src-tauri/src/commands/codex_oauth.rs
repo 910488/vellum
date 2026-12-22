@@ -220,14 +220,6 @@ pub async fn set_default_codex_oauth_account(
             },
         ),
     );
-    if crate::enhanced_runtime::desktop_runtime_status(&state.data_root()).active {
-        state.record_live_applied(crate::model::RuntimeNotice::new(
-            "officialAccountSwitchNativePlane",
-        ));
-    }
-    // Remote Control identity is a per-host role binding. Changing the local
-    // model-routing default must not silently change a remote daemon's login;
-    // Remote Manager exposes that choice explicitly.
     Ok(selected)
 }
 

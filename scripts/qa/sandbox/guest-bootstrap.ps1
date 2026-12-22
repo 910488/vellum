@@ -172,7 +172,7 @@ try {
         Start-Process -FilePath $vellumExe
         Start-Sleep -Seconds 8
     }
-    Write-Utf8Json (Join-Path $out "onboarding-launch.json") @{
+    Write-Utf8Json (Join-Path $out "first-launch.json") @{
         exe = $vellumExe
         processes = @(Get-ProcessSnapshot)
         isolatedCodexHome = $codexHome
@@ -180,7 +180,7 @@ try {
     }
 
     if (Test-Path "C:\SandboxKit\desktop\screenshot.ps1") {
-        & "C:\SandboxKit\desktop\screenshot.ps1" -OutFile (Join-Path $out "onboarding.png") -ErrorAction SilentlyContinue
+        & "C:\SandboxKit\desktop\screenshot.ps1" -OutFile (Join-Path $out "first-launch.png") -ErrorAction SilentlyContinue
     }
 
     Write-Heartbeat "store-credentials"
@@ -231,9 +231,6 @@ try {
     if (Test-Path "C:\SandboxKit\guest-drive.ps1") {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\SandboxKit\guest-drive.ps1" -ErrorAction SilentlyContinue
     }
-    if (Test-Path "C:\SandboxKit\guest-remote.ps1") {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\SandboxKit\guest-remote.ps1" -ErrorAction SilentlyContinue
-    }
     if (Test-Path "C:\SandboxKit\guest-live.ps1") {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\SandboxKit\guest-live.ps1" -ErrorAction SilentlyContinue
     }
@@ -280,11 +277,6 @@ catch {
     Write-Utf8Json (Join-Path $out "guest-live.json") @{
         cases = @()
         note = "install failed; live sessions were not started; env flags are not PASS"
-        error = $_.ToString()
-    }
-    Write-Utf8Json (Join-Path $out "remote-ui.json") @{
-        buttons = @()
-        note = "install failed; Remote Manager was not driven"
         error = $_.ToString()
     }
     Write-Utf8Json (Join-Path $out "DONE.json") @{ ok = $false; error = $_.ToString() }

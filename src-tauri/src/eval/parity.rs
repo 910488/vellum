@@ -889,7 +889,7 @@ pub async fn write_report(
             .into_iter()
             .map(|difference| format!("{difference:?}"))
             .collect::<Vec<_>>();
-        let policy = state.resolve_compaction_policy(route, &model.upstream_model, false);
+        let policy = state.resolve_compaction_policy(route, &model.upstream_model);
         let first_equal = desktop_first == evaluator_first;
         let multi_equal = desktop_multi == evaluator_multi;
         let snapshot_equal = desktop_snapshot.hash() == evaluator_snapshot.hash();

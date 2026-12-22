@@ -74,7 +74,7 @@ export async function closeOwnedSandboxUi() {
 
 function sandboxLaneCases() {
   return expandModels(
-    CASES.filter((item) => ["sandbox", "desktop", "remote", "live"].includes(item.lane)),
+    CASES.filter((item) => ["sandbox", "desktop", "live"].includes(item.lane)),
   );
 }
 
@@ -100,7 +100,6 @@ function stageKit(kitHost) {
     ["scripts/qa/sandbox/guest-bootstrap.ps1", "guest-bootstrap.ps1"],
     ["scripts/qa/sandbox/guest-start.cmd", "guest-start.cmd"],
     ["scripts/qa/sandbox/guest-drive.ps1", "guest-drive.ps1"],
-    ["scripts/qa/sandbox/guest-remote.ps1", "guest-remote.ps1"],
     ["scripts/qa/sandbox/guest-live.ps1", "guest-live.ps1"],
     ["scripts/qa/sandbox/open-credentials.mjs", "open-credentials.mjs"],
     ["scripts/qa/lib/assert-after-action.mjs", "assert-after-action.mjs"],
@@ -120,16 +119,6 @@ function stageKit(kitHost) {
     copyFileSync(src, target);
   }
   writeFileSync(path.join(kitHost, "drivers.json"), `${JSON.stringify(DRIVERS, null, 2)}\n`);
-  writeFileSync(
-    path.join(kitHost, "remote-buttons.json"),
-    `${JSON.stringify(
-      Object.entries(DRIVERS)
-        .filter(([, spec]) => spec.action?.kind === "remote-ui")
-        .map(([id, spec]) => ({ id, control: spec.action.control, process: spec.action.process })),
-      null,
-      2,
-    )}\n`,
-  );
   try {
     copyFileSync(process.execPath, path.join(kitHost, "node.exe"));
   } catch {
@@ -251,62 +240,6 @@ async function archiveAndClose(vm) {
   return { closed: false, names };
 }
 
-async function dedicatedHostLifecycle(runId, runRoot, outputHost) {
-  const script = path.join(REPO_ROOT, "scripts", "qa", "remote", "dedicated-host.ps1");
-  const stateRoot = path.join(runRoot, "dev-host");
-  mkdirSync(stateRoot, { recursive: true });
-  const up = await runProcess(
-    [
-      "powershell",
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      script,
-      "-Command",
-      "up",
-      "-RunId",
-      runId,
-      "-StateRoot",
-      stateRoot,
-    ],
-    { timeoutMs: 15 * 60 * 1000, shell: false, inherit: false },
-  );
-  const hostJson = path.join(stateRoot, "host.json");
-  if (existsSync(hostJson) && outputHost) {
-    copyFileSync(hostJson, path.join(outputHost, "dedicated-host.json"));
-  }
-  return {
-    ok: up.code === 0 && existsSync(hostJson),
-    code: up.code,
-    stdout: up.stdout,
-    stderr: up.stderr,
-    stateRoot,
-    host: readJson(hostJson),
-  };
-}
-
-async function dedicatedHostDown(runId, stateRoot) {
-  const script = path.join(REPO_ROOT, "scripts", "qa", "remote", "dedicated-host.ps1");
-  return runProcess(
-    [
-      "powershell",
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      script,
-      "-Command",
-      "down",
-      "-RunId",
-      runId,
-      "-StateRoot",
-      stateRoot,
-    ],
-    { timeoutMs: 120_000, shell: false, inherit: false },
-  );
-}
-
 export function destroyOnceChannel(onceHost, ...outputHosts) {
   if (onceHost && existsSync(onceHost)) {
     try {
@@ -331,25 +264,6 @@ export function destroyOnceChannel(onceHost, ...outputHosts) {
       }
     }
   }
-}
-
-export function remoteCaseVerdict(matrixCase, remoteUi, host) {
-  const rows = remoteUi?.buttons ?? [];
-  const row = rows.find((item) => item.id === matrixCase.id || item.id === matrixCase.parentId);
-  if (!row) {
-    return {
-      verdict: "BLOCKED",
-      reason: host?.ok ? "unobserved" : "launcher-unavailable",
-      detail: host?.ok
-        ? "dedicated Docker host is up, but this Remote Manager control was not driven; backend success is not a substitute"
-        : `dedicated host not started: ${host?.error || host?.stderr || host?.stdout || "docker unavailable"}`,
-    };
-  }
-  return {
-    verdict: row.verdict,
-    reason: row.reason,
-    detail: row.detail,
-  };
 }
 
 function guestCaseMap(outputHost) {
@@ -489,7 +403,6 @@ export async function runSandbox(ctx) {
     return batchOutcome(ctx, cases, "BLOCKED", "launcher-unavailable", "Windows Sandbox is not enabled on this host");
   }
 
-  let host = { ok: false, skipped: true };
   try {
     const firstAlive = await listSandboxProcessNames();
     logState({ processesBefore: firstAlive });
@@ -509,18 +422,6 @@ export async function runSandbox(ctx) {
 
     const vellumOut = path.join(runRoot, "output", "vellum-first");
     mkdirSync(vellumOut, { recursive: true });
-    host = await dedicatedHostLifecycle(runId, runRoot, vellumOut).catch((error) => ({
-      ok: false,
-      error: error.message,
-    }));
-    if (host.ok && host.host?.keyPath && existsSync(host.host.keyPath)) {
-      copyFileSync(host.host.keyPath, path.join(secretsHost, "remote-id_ed25519"));
-      if (existsSync(`${host.host.keyPath}.pub`)) {
-        copyFileSync(`${host.host.keyPath}.pub`, path.join(secretsHost, "remote-id_ed25519.pub"));
-      }
-    }
-    logState({ dedicatedHost: { ok: host.ok, error: host.error, code: host.code, container: host.host?.container } });
-
     const vellumFirst = await runOneVm({
       scenario: "vellum-first",
       uninstall: false,
@@ -563,10 +464,6 @@ export async function runSandbox(ctx) {
       };
     }
 
-    if (host.ok) {
-      await dedicatedHostDown(runId, host.stateRoot).catch(() => {});
-    }
-
     await archiveAndClose(codexFirst.sawOurHeartbeat ? codexFirst : vellumFirst);
     destroyCredentialChannel(secretsHost);
     destroyOnceChannel(onceHost, vellumFirst.outputHost, codexFirst.outputHost);
@@ -575,7 +472,6 @@ export async function runSandbox(ctx) {
     const guestById = {
       ...guestCaseMap(vellumFirst.outputHost || ""),
     };
-    const remoteUi = readJson(path.join(vellumFirst.outputHost || "", "remote-ui.json"));
     const uninstallLog = readJson(path.join(codexFirst.outputHost || "", "uninstall-log.json"));
 
     return Promise.all(
@@ -601,16 +497,13 @@ export async function runSandbox(ctx) {
               vellumFirst,
               codexFirst,
               guestById,
-              remoteUi,
               uninstallLog,
-              host,
               identity,
             }),
         });
       }),
     );
   } catch (error) {
-    if (host?.ok) await dedicatedHostDown(runId, host.stateRoot).catch(() => {});
     try {
       destroyCredentialChannel(secretsHost);
     } catch {
@@ -627,7 +520,7 @@ export async function runSandbox(ctx) {
 }
 
 function verdictForChainedCase(matrixCase, ctx) {
-  const { evidenceDir, vellumFirst, codexFirst, guestById, remoteUi, uninstallLog, host, identity } = ctx;
+  const { evidenceDir, vellumFirst, codexFirst, guestById, uninstallLog, identity } = ctx;
   writeLog(
     evidenceDir,
     "events.json",
@@ -636,7 +529,6 @@ function verdictForChainedCase(matrixCase, ctx) {
         id: matrixCase.id,
         vellumFirst: { heartbeat: vellumFirst.heartbeat, done: vellumFirst.done, alreadyRunning: vellumFirst.alreadyRunning },
         codexFirst: { heartbeat: codexFirst.heartbeat, done: codexFirst.done, skipped: codexFirst.skipped },
-        dedicatedHost: { ok: host.ok, container: host.host?.container },
         identity: { sha: identity.installerSha256, commit: identity.commit },
       },
       null,
@@ -729,24 +621,6 @@ function verdictForChainedCase(matrixCase, ctx) {
       };
     }
     return { verdict: row.verdict, reason: row.reason, detail: row.detail };
-  }
-
-  if (matrixCase.lane === "remote") {
-    const mapped = remoteCaseVerdict(matrixCase, remoteUi, host);
-    writeLog(
-      evidenceDir,
-      "deploy-log.txt",
-      `dedicated-host ok=${host.ok} container=${host.host?.container ?? ""} verdict=${mapped.verdict} ${mapped.detail}\n`,
-    );
-    const row = (remoteUi?.buttons ?? []).find((item) => item.id === matrixCase.id);
-    if (row?.readyz != null) {
-      writeLog(
-        evidenceDir,
-        "readyz.json",
-        JSON.stringify({ ready: row.readyz, daemonOwner: row.daemonOwner, hostState: row.hostStateAfter }, null, 2),
-      );
-    }
-    return mapped;
   }
 
   return { verdict: "NOT_RUN", reason: "unobserved", detail: `sandbox lane did not handle ${matrixCase.id}` };

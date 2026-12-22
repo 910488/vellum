@@ -22,14 +22,7 @@ Use the authority order below when documents overlap.
 - [Acceptance matrix (v1)](qa-acceptance-matrix.md)
 - [Windows Sandbox QA lane](qa-sandbox.md)
 
-These are operational. They do not override the protocol contract. `pnpm qa -- --lane offline` is the free CI lane; desktop / remote / live are operator-started.
-
-## Remote Manager
-
-- [Current architecture and operations](remote-proxy-manager.md)
-- [Development loop](remote-dev-loop.md)
-- [Acceptance matrix](remote-acceptance.md)
-- [Clean-host acceptance](remote-clean-host-acceptance.md)
+These are operational. They do not override the protocol contract. `pnpm qa -- --lane offline` is the free CI lane; desktop / live are operator-started.
 
 Acceptance documents define reproducible commands and pass criteria. Store run
 artifacts outside the repository; an older result is not a current qualification.
@@ -37,15 +30,10 @@ artifacts outside the repository; an older result is not a current qualification
 ## Active ADRs
 
 - [ADR-001: Codex stays host-native](adr/ADR-001-codex-host-native.md)
-- [ADR-002: Proxy may be containerized](adr/ADR-002-proxy-containerized.md)
-- [ADR-005: Managed Profile is default](adr/ADR-005-managed-profile-default.md)
-- [ADR-006: Adopt Existing uses three-way lease restoration](adr/ADR-006-three-way-lease.md)
-- [ADR-007: Proxy must be ready before injection](adr/ADR-007-proxy-health-before-injection.md)
-- [ADR-008: Mutations are idempotent operations](adr/ADR-008-idempotent-mutations.md)
+- [ADR-006: Managed Codex config uses three-way lease restoration](adr/ADR-006-three-way-lease.md)
 - [ADR-009: Native Harness Manager](adr/ADR-009-native-harness-manager.md)
 
-The Codex native app-server daemon is the sole thread/session authority. The
-Broker is diagnostic-only and is not in the production data path.
+The Codex native app-server is the sole thread/session authority.
 
 ## Harness Manager
 
@@ -60,12 +48,13 @@ that fakes runtime headers. Attach is
 (`vellum-zcode-desktop` control channel). Desktop UI promotion still needs
 a per-release `cjsSha256` pin.
 
-## Enhanced Codex Runtime
+## Codex Desktop bridge
 
-Third-party Desktop threads bind to a pinned Enhanced Codex execution plane.
-See [Enhanced Codex Runtime MVP](enhanced-runtime-mvp.md). Official OpenAI /
-GPT traffic stays on unmodified Codex. Do not fold these ports into
-`vellum-proxy-runtime`.
+Codex Desktop runs the unmodified Official Codex behind Vellum's App Server
+bridge. The bridge carries Remote Control, backend relay handling and the send
+repair; the provider work for third-party models happens in
+`vellum-proxy-runtime`. See the lifecycle section of
+[protocol-source-of-truth.md](protocol-source-of-truth.md).
 
 Eval reports and qualification runs are kept with their run artifacts, outside
 the repository. They are evidence for the recorded commit and sample only.

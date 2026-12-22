@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Btn, Cap, Card, Confirm, Meter, Notice, Row, Rows, Segment, State } from "@/components/ui";
+import { GateMeter, useGateDraft } from "@/components/GateMeter";
 import { useLocaleFormat } from "@/i18n/useLocaleFormat";
 import { claudeCodeApi, type ClaudeCodeRecentProject, type ClaudeCodeScope, type ClaudeCodeStatus, type ClaudeCodeWindow } from "@/lib/claudeCode";
+import { claudeWindowRemaining } from "@/lib/quota";
 import { startVisiblePoll } from "@/lib/visiblePoll";
 
 type Phase = "loading" | "repair" | "stopped" | "resume" | "connected" | "waiting";
@@ -24,13 +26,42 @@ function lastInference(status: ClaudeCodeStatus) {
 }
 
 type GateKey = "fiveHour" | "sevenDay";
+type ClaudeCodeAccount = ClaudeCodeStatus["accounts"]["accounts"][number];
+
+/** One gated window. The gate is saved on release; the other window keeps its own. */
+function GatedWindow({ account, window, name, onSave }: {
+  account: ClaudeCodeAccount;
+  window: ClaudeCodeWindow;
+  name: GateKey;
+  onSave: (floor: number) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const { resetLabel } = useLocaleFormat();
+  const { floor, onInput, onCommit } = useGateDraft(account.gate?.[name] ?? 0, onSave);
+  const remaining = claudeWindowRemaining(window);
+  return <span className="acct__quota-window">
+    <span className="acct__quota-line">
+      <strong>{remaining}%</strong>
+      <GateMeter percent={remaining} tone={remaining <= 10 ? "coral" : "default"} floor={floor}
+        label={t("claudeCode.gateLabel", { account: account.label, window: t(`claudeCode.${name}Name`) })}
+        valueText={t("claudeCode.gateValue", { floor, left: remaining })}
+        disabled={account.reauthorizeRequired} onInput={onInput} onCommit={onCommit} />
+    </span>
+    <small>{t(`claudeCode.${name}`)}{window.resetsAt ? ` · ${resetLabel(window.resetsAt)}` : ""}</small>
+    <small>{floor > 0
+      ? `${t("claudeCode.gateRead", { floor })} · ${floor < remaining ? t("claudeCode.burnable", { value: remaining - floor }) : t("claudeCode.atGate")}`
+      : t("claudeCode.noGate")}</small>
+    {name === "fiveHour" && account.maintainFiveHour && account.fiveHourError
+      && <small className="acct__cadence-error" title={account.fiveHourError}>{t("claudeCode.fiveHourFailed")}</small>}
+  </span>;
+}
 
 /** Fable's included weekly share: shown, never gated. Whether credits are on
  *  decides what happens past it, so that sits right under the bar. */
 function FableWindow({ window, credits }: { window: ClaudeCodeWindow; credits: boolean | null }) {
   const { t } = useTranslation();
   const { resetLabel } = useLocaleFormat();
-  const remaining = Math.round(windowRemaining(window));
+  const remaining = claudeWindowRemaining(window);
   return <span className="acct__quota-window acct__quota-window--fable">
     <span className="acct__quota-line">
       <strong>{remaining}%</strong>
@@ -41,12 +72,6 @@ function FableWindow({ window, credits }: { window: ClaudeCodeWindow; credits: b
       {credits === null ? t("claudeCode.fableShown") : t(credits ? "claudeCode.creditsOn" : "claudeCode.creditsOff")}
     </small>
   </span>;
-}
-
-/** Matches the backend: a window past its reset is whole again. */
-function windowRemaining(window: { utilization: number; resetsAt: string | null }) {
-  if (window.resetsAt && Date.parse(window.resetsAt) <= Date.now()) return 100;
-  return Math.max(0, Math.min(100, 100 - window.utilization));
 }
 
 function folderName(path: string) {
@@ -63,7 +88,6 @@ export function ClaudeCodeCard({ active, refreshVersion = 0, onRefreshed }: {
   onRefreshed?: () => void;
 }) {
   const { t } = useTranslation();
-  const { resetLabel } = useLocaleFormat();
   const [status, setStatus] = useState<ClaudeCodeStatus | null>(null);
   const [recent, setRecent] = useState<ClaudeCodeRecentProject[]>([]);
   const [scope, setScope] = useState<ClaudeCodeScope>("user");
@@ -75,8 +99,6 @@ export function ClaudeCodeCard({ active, refreshVersion = 0, onRefreshed }: {
   const [trustAccepted, setTrustAccepted] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [removeId, setRemoveId] = useState<string | null>(null);
-  /** A gate being dragged: shown at once, saved on release. */
-  const [draft, setDraft] = useState<{ id: string; key: GateKey; floor: number } | null>(null);
   const revision = useRef(0);
   const mounted = useRef(false);
   const load = useCallback(async () => {
@@ -131,9 +153,22 @@ export function ClaudeCodeCard({ active, refreshVersion = 0, onRefreshed }: {
   async function act(action: () => Promise<unknown>) {
     revision.current++;
     setBusy(true); setError(null);
-    try { await action(); await load(); }
+    try { await action(); revision.current++; await load(); }
     catch (cause) { if (mounted.current) setError(String(cause)); }
     finally { if (mounted.current) setBusy(false); }
+  }
+
+  /** Read before write, one at a time: two gates let go in a row keep both. */
+  const gateWrites = useRef(Promise.resolve());
+  function saveGate(id: string, key: GateKey, floor: number) {
+    const write = gateWrites.current.then(() => act(async () => {
+      const stored = (await claudeCodeApi.status()).accounts.accounts.find((account) => account.id === id)?.gate;
+      await claudeCodeApi.setGate(id, {
+        fiveHour: stored?.fiveHour ?? 0, sevenDay: stored?.sevenDay ?? 0, [key]: floor,
+      });
+    }));
+    gateWrites.current = write;
+    return write;
   }
 
   const phase = phaseOf(status);
@@ -177,12 +212,12 @@ export function ClaudeCodeCard({ active, refreshVersion = 0, onRefreshed }: {
         <span className="acct">
           <State tone={selected === null ? "ok" : "quiet"} label={selected === null ? t("claudeCode.selected") : t("claudeCode.standby")} />
           <span className="acct__quota field__hint">{t("claudeCode.passThrough")}</span>
-          <span className="acct__resets">
+          <span />
+          <span className="acct__manage">
             <Btn mini soft disabled={busy || !status || selected === null} onClick={() => void act(() => claudeCodeApi.select(null))}>
               {t(selected === null ? "models.ui.account.current" : "models.ui.account.useThis")}
             </Btn>
           </span>
-          <span />
         </span>
       </Row>
       {status?.accounts.accounts.map((account) => {
@@ -195,57 +230,24 @@ export function ClaudeCodeCard({ active, refreshVersion = 0, onRefreshed }: {
             <span className="acct__quota">
               {account.usage ? <>{(["fiveHour", "sevenDay"] as const).map((key) => {
                 const window = account.usage![key];
-                if (!window) return null;
-                const remaining = Math.round(windowRemaining(window));
-                const saved = account.gate?.[key] ?? 0;
-                const floor = draft?.id === account.id && draft.key === key ? draft.floor : saved;
-                const burnable = Math.max(0, remaining - floor);
-                const valueText = t("claudeCode.gateValue", { floor, left: remaining });
-                const commit = (next: number) => {
-                  setDraft(null);
-                  if (next === saved) return;
-                  const gate = { fiveHour: account.gate?.fiveHour ?? 0, sevenDay: account.gate?.sevenDay ?? 0, [key]: next };
-                  void act(() => claudeCodeApi.setGate(account.id, gate));
-                };
-                return <span className="acct__quota-window" key={key}>
-                  <span className="acct__quota-line">
-                    <strong>{remaining}%</strong>
-                    <span className={`acct__gate${floor > 0 && floor >= remaining ? " acct__gate--over" : ""}`}>
-                      <Meter percent={remaining} tone={remaining <= 10 ? "coral" : "default"} markAt={floor || undefined} markLabel={floor ? valueText : undefined} />
-                      <span className="acct__gate-keep" style={{ width: `${floor}%` }} />
-                      <input className="acct__gate-input" type="range" min="0" max="100" step="1" value={floor}
-                        disabled={busy || account.reauthorizeRequired}
-                        aria-label={t("claudeCode.gateLabel", { account: account.label, window: t(`claudeCode.${key}Name`) })}
-                        aria-valuetext={valueText}
-                        onChange={(event) => setDraft({ id: account.id, key, floor: Number(event.currentTarget.value) })}
-                        onPointerUp={(event) => commit(Number(event.currentTarget.value))}
-                        onKeyUp={(event) => commit(Number(event.currentTarget.value))}
-                        onBlur={(event) => commit(Number(event.currentTarget.value))} />
-                      <span className="acct__gate-focus" />
-                    </span>
-                  </span>
-                  <small>{t(`claudeCode.${key}`)}{window.resetsAt ? ` · ${resetLabel(window.resetsAt)}` : ""}</small>
-                  <small>{floor > 0
-                    ? `${t("claudeCode.gateRead", { floor })} · ${burnable > 0 ? t("claudeCode.burnable", { value: burnable }) : t("claudeCode.atGate")}`
-                    : t("claudeCode.noGate")}</small>
-                  {key === "fiveHour" && account.maintainFiveHour && account.fiveHourError
-                    && <small className="acct__cadence-error" title={account.fiveHourError}>{t("claudeCode.fiveHourFailed")}</small>}
-                </span>;
+                return window ? <GatedWindow key={key} name={key} account={account} window={window}
+                  onSave={(floor) => saveGate(account.id, key, floor)} /> : null;
               })}
               {account.usage.fable && <FableWindow window={account.usage.fable} credits={account.usage.creditsEnabled ?? null} />}
-              </> : <span className="field__hint">{t("claudeCode.usageNotLoaded")}</span>}
+              </> : <span className="field__hint">{t(account.reauthorizeRequired ? "claudeCode.reauthorizeHint" : "claudeCode.usageNotLoaded")}</span>}
             </span>
             <span className="acct__resets">
               <Btn mini soft disabled={busy || account.reauthorizeRequired} title={t("claudeCode.fiveHourHint")}
                 onClick={() => void act(() => claudeCodeApi.setFiveHour(account.id, !account.maintainFiveHour))}>
                 {t(account.maintainFiveHour ? "tabPolish.fiveHourOn" : "tabPolish.fiveHourOff")}
               </Btn>
+            </span>
+            <span className="acct__manage">
               <Btn mini soft disabled={busy || current || account.reauthorizeRequired} onClick={() => void act(() => claudeCodeApi.select(account.id))}>
                 {t(current ? "models.ui.account.current" : "models.ui.account.useThis")}
               </Btn>
               <Btn mini soft disabled={busy || current} onClick={() => setRemoveId(account.id)}>{t("common.remove")}</Btn>
             </span>
-            <span />
           </span>
         </Row>;
       })}

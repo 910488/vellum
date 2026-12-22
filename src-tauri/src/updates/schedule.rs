@@ -3,7 +3,7 @@
 //! "Restart and update" used to fail with `proxyBusy` / `coreBusy` while a
 //! Codex turn was running, which left the user to keep pressing the button.
 //! Now the press is remembered: a watcher restarts Vellum once the proxy and
-//! the Enhanced core have stayed quiet for a few polls in a row. A single
+//! Codex have stayed quiet for a few polls in a row. A single
 //! quiet poll is not enough, because a turn goes quiet between its requests.
 
 use std::future::Future;
@@ -23,7 +23,7 @@ const QUIET_POLLS: u32 = 5;
 #[serde(rename_all = "camelCase")]
 pub struct RestartSchedule {
     pub version: Option<String>,
-    /// Codex turns the Enhanced core reports open right now.
+    /// Codex turns the bridge reports open right now.
     pub open_turns: u32,
     /// Requests the proxy is serving right now.
     pub active_requests: u64,
@@ -40,8 +40,7 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn work(state: &AppState) -> (u32, u64) {
-    let evidence = super::live_idle_evidence(state, false);
-    (evidence.open_turns, state.active_requests())
+    (super::live_open_turns(state), state.active_requests())
 }
 
 /// The waiting restart, with the work it is waiting for counted live.

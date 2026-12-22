@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   candidateLiveOutcome,
   desktopDrivenOutcome,
-  remoteProofPassed,
 } from "../scripts/qa/lib/orchestrator.mjs";
 import { probeLiveCredentials } from "../scripts/qa/lib/probes.mjs";
 import { buildReport, renderHtml } from "../scripts/qa/lib/report.mjs";
@@ -21,16 +20,6 @@ describe("QA verdict honesty", () => {
       verdict: "NOT_RUN",
       reason: "case-driver-unavailable",
     });
-  });
-
-  it("requires the named remote test to be explicitly reported as passed", () => {
-    const log = [
-      "test bootstrap_converges_a_pristine_dev_host ... diagnostic output",
-      "ok",
-      "test result: ok. 1 passed; 0 failed",
-    ].join("\n");
-    expect(remoteProofPassed(log, "bootstrap_converges_a_pristine_dev_host")).toBe(true);
-    expect(remoteProofPassed(log, "remote_deployment_converges_and_a_second_apply_changes_nothing")).toBe(false);
   });
 
   it("allows the isolated live launcher to validate credentials stored by Desktop", () => {

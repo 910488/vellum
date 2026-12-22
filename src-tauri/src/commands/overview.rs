@@ -192,8 +192,8 @@ fn get_sessions_inner(state: &AppState) -> AppResult<Vec<SessionStatus>> {
         .map(|snapshot| snapshot.conversation_key.clone())
         .collect::<std::collections::HashSet<_>>();
     let runtime = crate::codex::read_session_runtime(&keys);
-    let execution_planes =
-        crate::enhanced_runtime::desktop_manager::thread_execution_planes(&state.data_root());
+    let bridged_threads =
+        crate::enhanced_runtime::desktop_manager::bridged_conversations(&state.data_root());
     Ok(snapshots
         .into_iter()
         .filter_map(|snapshot| {
@@ -239,19 +239,6 @@ fn get_sessions_inner(state: &AppState) -> AppResult<Vec<SessionStatus>> {
                         .unwrap_or(crate::budget::FALLBACK_TOKENS),
                     crate::budget::DEFAULT_COMPACT_THRESHOLD,
                 ));
-            // Releases before the Auto Review isolation fix persisted every
-            // Guardian assessment as a synthetic response-history session.
-            // Such rows have no matching Codex rollout runtime and use the
-            // configured reviewer route/model.  Hide only that legacy shape;
-            // real Codex sessions still have a rollout runtime entry.
-            if is_legacy_review_snapshot(
-                &snapshot.route_id,
-                model_name,
-                session_runtime,
-                &state.review_settings(),
-            ) {
-                return None;
-            }
             let window_tokens = session_runtime
                 .and_then(|runtime| runtime.window_tokens)
                 .unwrap_or(configured_window);
@@ -271,17 +258,11 @@ fn get_sessions_inner(state: &AppState) -> AppResult<Vec<SessionStatus>> {
                 window_tokens,
                 compact_threshold_percent,
                 last_activity_at: snapshot.last_activity_at,
-                core: if route.provider_kind == ProviderKind::Official {
-                    Some("official".into())
-                } else {
-                    execution_planes
-                        .get(&snapshot.conversation_key)
-                        .map(|plane| match plane {
-                            crate::enhanced_runtime::ExecutionPlane::OfficialCodex => "official",
-                            crate::enhanced_runtime::ExecutionPlane::EnhancedCodex => "enhanced",
-                        })
-                        .map(str::to_string)
-                },
+                // Every thread the bridge knows runs on the Official core,
+                // whichever core its stored binding names.
+                core: (route.provider_kind == ProviderKind::Official
+                    || bridged_threads.contains(&snapshot.conversation_key))
+                .then(|| "official".into()),
             })
         })
         .collect())
@@ -310,21 +291,6 @@ fn is_user_facing_session_key(
         }
         _ => true,
     }
-}
-
-fn is_legacy_review_snapshot(
-    route_id: &str,
-    model: &str,
-    runtime: Option<&crate::codex::CodexSessionRuntime>,
-    review: &ReviewSettings,
-) -> bool {
-    let has_codex_runtime = runtime.is_some_and(|runtime| {
-        runtime.label.is_some() || runtime.used_tokens.is_some() || runtime.window_tokens.is_some()
-    });
-    !has_codex_runtime
-        && !review.route_id.is_empty()
-        && route_id == review.route_id
-        && model.eq_ignore_ascii_case(&review.model)
 }
 
 #[tauri::command]
@@ -424,7 +390,15 @@ fn build_usage_activity(
     official_name: String,
     warning: Option<RuntimeNotice>,
 ) -> UsageActivity {
-    let mut days = std::collections::BTreeMap::<String, (u64, u64)>::new();
+    let mut days = std::collections::BTreeMap::<String, UsageActivityDay>::new();
+    let empty_day = |date: &str| UsageActivityDay {
+        date: date.to_owned(),
+        tokens: 0,
+        output_tokens: 0,
+        cache_tokens: Some(0),
+        profile_tokens: 0,
+        requests: 0,
+    };
     let mut providers = Vec::new();
     let mut total_tokens = 0_u64;
     let mut longest_task_duration_ms = local.longest_request_ms;
@@ -446,8 +420,11 @@ fn build_usage_activity(
             official_current = official_current.max(profile.current_streak_days);
             official_longest = official_longest.max(profile.longest_streak_days);
             for day in profile.daily_usage {
-                let item = days.entry(day.date).or_default();
-                item.0 = item.0.saturating_add(day.tokens);
+                let item = days
+                    .entry(day.date)
+                    .or_insert_with_key(|date| empty_day(date));
+                item.tokens = item.tokens.saturating_add(day.tokens);
+                item.profile_tokens = item.profile_tokens.saturating_add(day.tokens);
             }
         }
         total_tokens = total_tokens.saturating_add(official_total);
@@ -465,9 +442,16 @@ fn build_usage_activity(
     }
 
     for day in local.days {
-        let item = days.entry(day.date).or_default();
-        item.0 = item.0.saturating_add(day.tokens);
-        item.1 = item.1.saturating_add(day.requests);
+        let item = days
+            .entry(day.date)
+            .or_insert_with_key(|date| empty_day(date));
+        item.tokens = item.tokens.saturating_add(day.tokens);
+        item.output_tokens = item.output_tokens.saturating_add(day.output_tokens);
+        item.cache_tokens = item
+            .cache_tokens
+            .zip(day.cache_tokens)
+            .map(|(sum, cached)| sum.saturating_add(cached));
+        item.requests = item.requests.saturating_add(day.requests);
     }
     for provider in local.providers {
         total_tokens = total_tokens.saturating_add(provider.tokens);
@@ -486,14 +470,7 @@ fn build_usage_activity(
             .then_with(|| left.provider.cmp(&right.provider))
     });
 
-    let days = days
-        .into_iter()
-        .map(|(date, (tokens, requests))| UsageActivityDay {
-            date,
-            tokens,
-            requests,
-        })
-        .collect::<Vec<_>>();
+    let days = days.into_values().collect::<Vec<_>>();
     let peak_tokens = authoritative_peak.max(days.iter().map(|day| day.tokens).max().unwrap_or(0));
     let (computed_current, computed_longest) = usage_streaks(&days);
     let (official_current, official_longest) = official_streaks.unwrap_or((0, 0));
@@ -563,9 +540,9 @@ pub(crate) fn refresh_catalog_if_running(state: &AppState) -> AppResult<()> {
         // Provider/probe/budget/Grok account change would republish a
         // different catalog than the one the running proxy was started with.
         // Match startup: expose context capacity for the Desktop meter and
-        // Enhanced native local compaction, without publishing a legacy
-        // Vellum compaction schedule.
-        crate::catalog::write_catalog_with_model_routes_and_search_and_compaction(
+        // Codex's own local compaction, without publishing a Vellum compaction
+        // schedule.
+        crate::catalog::write_catalog_with_model_routes_and_search(
             &paths.catalog,
             &active_routes,
             &active_models,
@@ -574,7 +551,6 @@ pub(crate) fn refresh_catalog_if_running(state: &AppState) -> AppResult<()> {
                 .web_search_settings()
                 .with_stored_brave_key(&state.data_root())
                 .advertised(),
-            None,
         )?;
         // Desktop reads the catalog right away; the bridge must be able to
         // route whatever it now offers (see `refresh_model_provider_map`).
@@ -584,10 +560,10 @@ pub(crate) fn refresh_catalog_if_running(state: &AppState) -> AppResult<()> {
             &active_models,
         ) {
             Ok(true) => {
-                log::info!("[Enhanced] model provider map refreshed for the current launch")
+                log::info!("[Bridge] model provider map refreshed for the current launch")
             }
             Ok(false) => {}
-            Err(error) => log::warn!("[Enhanced] model provider map refresh failed: {error}"),
+            Err(error) => log::warn!("[Bridge] model provider map refresh failed: {error}"),
         }
         let current = std::fs::read(&paths.catalog)
             .map_err(|error| AppError::Message(format!("無法讀取更新後的模型型錄：{error}")))?;
@@ -947,7 +923,6 @@ async fn build_overview(state: &AppState, force_refresh: bool) -> AppResult<Over
                 last_journal_retention_deleted: telemetry.last_journal_retention_deleted,
             }),
         },
-        findings: state.findings(),
     })
 }
 
@@ -1224,8 +1199,8 @@ mod tests {
         assert!(state.route_for_active_catalog_model(&catalog_id).is_some());
     }
 
-    /// Desktop exposes context capacity so Codex can render usage and Enhanced
-    /// can derive its native local-compaction threshold. Vellum still must not
+    /// Desktop exposes context capacity so Codex can render usage and derive
+    /// its own local-compaction threshold. Vellum still must not
     /// project a legacy `auto_compact_token_limit` of its own.
     #[test]
     fn refresh_catalog_if_running_advertises_context_without_legacy_compact_limit() {
@@ -1323,35 +1298,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_auto_review_snapshot_is_not_a_work_session() {
-        let review = ReviewSettings {
-            route_id: "weikuwu".into(),
-            model: "nemotron-3-ultra".into(),
-            ..ReviewSettings::default()
-        };
-        assert!(is_legacy_review_snapshot(
-            "weikuwu",
-            "nemotron-3-ultra",
-            None,
-            &review
-        ));
-
-        let runtime = crate::codex::CodexSessionRuntime {
-            label: Some("real task".into()),
-            ..crate::codex::CodexSessionRuntime::default()
-        };
-        assert!(!is_legacy_review_snapshot(
-            "weikuwu",
-            "nemotron-3-ultra",
-            Some(&runtime),
-            &review
-        ));
-        assert!(!is_legacy_review_snapshot(
-            "weikuwu", "GLM-5.2", None, &review
-        ));
-    }
-
-    #[test]
     fn session_list_keeps_roots_and_excludes_internal_codex_threads() {
         let root = "01a07fd9-07bd-74a2-9460-78197c223522";
         let review = "01a07fd9-8fd1-7900-a329-c5f428356705";
@@ -1421,6 +1367,8 @@ mod tests {
                     route_id: "grok".into(),
                     provider: "Grok Build".into(),
                     tokens: 900,
+                    output_tokens: 100,
+                    cache_tokens: Some(600),
                     requests: 2,
                 }],
                 providers: vec![crate::usage::LocalProviderTotal {
@@ -1438,6 +1386,10 @@ mod tests {
         assert_eq!(activity.total_tokens, 4_085_259_723);
         assert_eq!(activity.peak_tokens, 324_455_603);
         assert_eq!(activity.days[1].tokens, 23_630_895);
+        // The profile's number has no split; only Vellum's own requests do.
+        assert_eq!(activity.days[1].profile_tokens, 23_629_995);
+        assert_eq!(activity.days[1].output_tokens, 100);
+        assert_eq!(activity.days[1].cache_tokens, Some(600));
         assert_eq!(activity.longest_task_duration_ms, 6_692_000);
         assert_eq!(activity.providers.len(), 2);
         assert_eq!(activity.providers[0].source, "codex_profile");

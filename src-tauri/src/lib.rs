@@ -14,11 +14,11 @@ pub mod codex_oauth;
 pub mod codex_profile;
 pub mod codex_quota;
 pub mod commands;
-pub mod compaction;
 pub mod continuation;
 pub mod credentials;
 pub mod crypto;
 pub mod desktop_backend_trust;
+pub mod desktop_codex;
 pub mod diagnostics_store;
 pub mod enhanced_runtime;
 pub mod error;
@@ -30,7 +30,6 @@ pub mod harness;
 pub mod history;
 pub mod install_paths;
 mod log_retention;
-pub mod loop_guard;
 pub mod model;
 pub mod panic_hook;
 pub mod policy;
@@ -42,8 +41,6 @@ pub mod proxy_runtime_bridge;
 pub mod quota;
 mod quota_pool_router;
 mod quota_pool_diagnostics;
-pub mod remote;
-pub mod review;
 pub mod runtime;
 pub mod sse;
 pub mod state;
@@ -95,7 +92,7 @@ fn shutdown_proxy_and_restore(app: &tauri::AppHandle, apply_desktop_update: bool
 }
 
 /// Exit, tray Stop, the explicit Stop command, and restart-to-update share one
-/// teardown. This is also where the Enhanced CODEX_CLI_PATH lease is released;
+/// teardown. This is also where the CODEX_CLI_PATH lease is released;
 /// keeping a duplicate exit-only restore path previously left the bridge
 /// armed. Returns the Desktop apply outcome when one was requested.
 pub(crate) async fn shutdown_for_exit(
@@ -106,11 +103,11 @@ pub(crate) async fn shutdown_for_exit(
         log::error!("[ClaudeCode] exit-time restore failed: {error}");
     }
     if let Err(error) = crate::commands::proxy::stop_proxy_gracefully(state).await {
-        log::error!("[Codex] 結束前還原 Proxy/Enhanced 啟動接管失敗：{error}");
+        log::error!("[Codex] 結束前還原 Proxy 與 bridge 啟動接管失敗：{error}");
     }
     // The lease is back, but Codex Desktop still runs the bridge and the
-    // Enhanced core it started; closing Vellum has to end those too.
-    crate::commands::proxy::stop_enhanced_sidecars();
+    // core it started; closing Vellum has to end those too.
+    crate::commands::proxy::stop_bundled_sidecars();
     // Hiding the main window leaves this process alive, so an installer
     // may only start when the process is about to exit.
     if !apply_desktop_update {
@@ -259,7 +256,7 @@ pub fn run() {
             // Leaving the Proxy alive behind a hidden tray window made users
             // reasonably believe Vellum was closed while Codex config and an
             // old account connection were still managed. Keep the tray process
-            // available, but restore Codex and release the Enhanced launch
+            // available, but restore Codex and release the bridge launch
             // lease before the window disappears.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -318,18 +315,6 @@ pub fn run() {
             commands::get_context_budget,
             commands::set_budget_override,
             commands::list_model_routes,
-            commands::list_review_model_routes,
-            commands::get_review_settings,
-            commands::set_review_settings,
-            commands::get_review_stats,
-            commands::get_subagent_settings,
-            commands::set_subagent_settings,
-            commands::get_compaction_preview,
-            commands::get_compaction_detail,
-            commands::get_compaction_snapshot,
-            commands::get_compaction_handoffs,
-            commands::get_compaction_transcript,
-            commands::run_review,
             commands::get_proxy_status,
             commands::get_catalog_status,
             commands::start_proxy,
@@ -375,82 +360,11 @@ pub fn run() {
             commands::update_vellum,
             commands::cancel_update_download,
             commands::rollback_update,
-            commands::set_remote_update_policy,
-            commands::get_enhanced_desktop_runtime_status,
-            commands::get_enhanced_runtime_overview,
-            commands::list_enhanced_runtime_sessions,
-            commands::get_enhanced_remote_control_status,
-            commands::recheck_enhanced_runtime_compatibility,
-            commands::export_enhanced_runtime_diagnostics,
+            commands::get_desktop_bridge_status,
             commands::export_vellum_logs,
-            commands::configure_enhanced_desktop_runtime,
-            commands::disable_enhanced_desktop_runtime,
-            commands::run_enhanced_installed_gate,
             commands::get_web_search_settings,
             commands::set_web_search_settings,
             commands::probe_web_search,
-            commands::get_subagent_capability,
-            remote::commands::get_remote_manager_feature_flags,
-            remote::commands::set_remote_sidebar_mode,
-            remote::commands::get_remote_release_status,
-            remote::commands::get_desktop_codex_compatibility,
-            remote::commands::update_remote_codex_for_desktop,
-            remote::commands::discover_remote_connections,
-            remote::commands::add_remote_ssh_host,
-            remote::commands::inspect_remote_host,
-            remote::commands::list_remote_handoff_threads,
-            remote::commands::get_remote_handoff_thread_link,
-            remote::commands::open_remote_handoff_thread,
-            remote::commands::preflight_remote_handoff,
-            remote::commands::start_remote_handoff,
-            remote::commands::resume_remote_handoff,
-            remote::commands::poll_remote_handoff,
-            remote::commands::list_remote_handoffs,
-            remote::commands::capture_remote_handoff,
-            remote::commands::review_remote_handoff,
-            remote::commands::settle_remote_handoff,
-            remote::commands::discard_remote_handoff,
-            remote::commands::acknowledge_remote_handoff,
-            remote::commands::bootstrap_remote_host,
-            remote::commands::list_remote_host_models,
-            remote::commands::update_remote_host_models,
-            remote::commands::cancel_remote_deployment,
-            remote::commands::confirm_remote_deployment_takeover,
-            remote::commands::plan_remote_deployment,
-            remote::commands::reapply_remote_deployment,
-            remote::commands::apply_remote_deployment,
-            remote::commands::get_remote_operation,
-            remote::commands::get_remote_deploy_summary,
-            remote::commands::restart_remote_native_codex,
-            remote::commands::stop_remote_app_owned_codex,
-            remote::commands::restore_remote_host,
-            remote::commands::start_remote_grok_login,
-            remote::commands::poll_remote_grok_login,
-            remote::commands::refresh_remote_grok_login,
-            remote::commands::cancel_remote_grok_login,
-            remote::commands::set_active_remote_host,
-            remote::commands::list_remote_codex_account_pairings,
-            remote::commands::start_remote_codex_account_login,
-            remote::commands::poll_remote_codex_account_login,
-            remote::commands::activate_remote_codex_account,
-            remote::commands::start_remote_control_pairing,
-            remote::commands::list_remote_official_execution_accounts,
-            remote::commands::start_remote_official_execution_account_login,
-            remote::commands::poll_remote_official_execution_account_login,
-            remote::commands::select_remote_official_execution_account,
-            remote::commands::clear_remote_official_execution_account_selection,
-            remote::commands::remove_remote_official_execution_account,
-            remote::commands::remote_agent_host_status,
-            remote::commands::remote_host_aggregate_status,
-            remote::commands::remote_manager_repair,
-            remote::commands::remote_manager_support_bundle,
-            remote::commands::install_remote_pinned_codex,
-            remote::commands::update_remote_components,
-            remote::commands::get_remote_desired_state,
-            remote::commands::remote_session_summary,
-            remote::ssh_trust::remote_ssh_trust_status,
-            remote::ssh_trust::remote_ssh_fetch_fingerprint,
-            remote::ssh_trust::remote_ssh_confirm_fingerprint,
         ])
         .build(tauri::generate_context!())
         .expect("error while building vellum")
@@ -482,7 +396,7 @@ static EXIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Windows ends the event loop directly on `WM_ENDSESSION` (shutdown,
 /// restart, sign-out): no window is closed and no Vellum exit command runs,
 /// so without this the Codex config, the CODEX_CLI_PATH lease and the
-/// Enhanced sidecars all outlive Vellum. Left alone, tao then panics on the
+/// bundled sidecars all outlive Vellum. Left alone, tao then panics on the
 /// next window's `WM_ENDSESSION` ("cannot move state from Destroyed") and the
 /// process aborts, so this is the last point where Vellum can still restore
 /// Codex.

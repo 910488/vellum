@@ -15,7 +15,7 @@ default-run = "vellum-proxy-desktop"
 name = "vellum-proxy-desktop"
 path = "src/main.rs"
 
-# Eval CLI, App Server sidecar, and gate-child live in their own packages so
+# The eval CLI and the App Server sidecar live in their own packages so
 # daily `cargo check -p vellum` does not link those binaries.
 
 [lib]
@@ -49,7 +49,6 @@ tokio = { version = "=1.50.0", features = ["rt-multi-thread", "macros", "time", 
 aes-gcm = "0.10"
 base64 = "0.22"
 hmac = "0.12"
-sha1 = "0.10"
 sha2 = "0.10"
 getrandom = "0.3"
 zeroize = "1"
@@ -81,11 +80,8 @@ ulid = "1"
 hex = "0.4"
 ed25519-dalek = { version = "2.1", features = ["std"] }
 semver = "1"
-vellum-remote-protocol = { path = "../crates/vellum-remote-protocol" }
-vellum-codex-package = { path = "../crates/vellum-codex-package" }
 vellum-proxy-runtime = { path = "../crates/vellum-proxy-runtime" }
 vellum-zcode-desktop = { path = "../crates/vellum-zcode-desktop" }
-vellum-enhanced-codex = { path = "../crates/vellum-enhanced-codex" }
 
 # Windows DPAPI（金鑰用目前使用者帳戶包住，見 crypto.rs）。
 # `is_pid_alive` asks the OS whether a recorded eval PID is still running, and
@@ -111,7 +107,6 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 vellum-proxy-testkit = { path = "../crates/vellum-proxy-testkit" }
-vellum-remote-agent = { path = "../crates/vellum-remote-agent" }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
 
 [profile.release]

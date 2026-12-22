@@ -14,7 +14,7 @@ import {
   resolveHostSecrets,
 } from "../scripts/qa/lib/credential-channel.mjs";
 import { acquireRunLock, releaseRunLock, renderWsb, forbiddenMapping } from "../scripts/qa/lib/wsb.mjs";
-import { destroyOnceChannel, remoteCaseVerdict } from "../scripts/qa/lib/sandbox-lane.mjs";
+import { destroyOnceChannel } from "../scripts/qa/lib/sandbox-lane.mjs";
 import { assertionAfterAction } from "../scripts/qa/lib/assert-after-action.mjs";
 import { buildAfterFromDump } from "../scripts/qa/lib/build-after-from-dump.mjs";
 import { liveRunnerFor, scoreLiveCase } from "../scripts/qa/lib/live-runners.mjs";
@@ -173,31 +173,6 @@ describe("wsb generation", () => {
     expect(existsSync(path.join(outputHost, "once.key"))).toBe(false);
   });
 
-  it("maps remote UI rows through shipped host-state assertions", () => {
-    const blocked = remoteCaseVerdict(
-      { id: "remote.deploy.clean-host" },
-      { buttons: [] },
-      { ok: true },
-    );
-    expect(blocked.verdict).toBe("BLOCKED");
-    const row = remoteCaseVerdict(
-      { id: "tab.remote.bootstrap-confirm" },
-      {
-        buttons: [
-          {
-            id: "tab.remote.bootstrap-confirm",
-            verdict: "FAIL",
-            reason: "state-unchanged",
-            detail: "hostState did not change",
-          },
-        ],
-      },
-      { ok: true },
-    );
-    expect(row.verdict).toBe("FAIL");
-    expect(row.reason).toBe("state-unchanged");
-  });
-
   it("refuses to steal another run's lock", () => {
     const dir = tmp();
     const lock = path.join(dir, "sandbox.lock");
@@ -228,7 +203,7 @@ describe("credential channel", () => {
 describe("models + budget expansion", () => {
   it("expands models arrays onto pinned ids", () => {
     const expanded = expandModels([
-      { id: "enhanced.core.read-file", models: ["opencode-mimo-2.5", "qwen"] },
+      { id: "third-party.task.read-file", models: ["opencode-mimo-2.5", "qwen"] },
     ]);
     expect(expanded.map((item) => item.model)).toEqual(["opencode-mimo-2.5", "qwen"]);
     expect(assertPinnedModel("some-mimo-2.5-chat", "opencode-mimo-2.5").ok).toBe(true);
@@ -237,8 +212,8 @@ describe("models + budget expansion", () => {
 });
 
 describe("drivers", () => {
-  it("covers desktop/live/remote/sandbox cases with prepare/input/action/wait/verify/restore", () => {
-    const needed = CASES.filter((item) => ["desktop", "live", "remote", "sandbox"].includes(item.lane));
+  it("covers desktop/live/sandbox cases with prepare/input/action/wait/verify/restore", () => {
+    const needed = CASES.filter((item) => ["desktop", "live", "sandbox"].includes(item.lane));
     expect(needed.length).toBeGreaterThan(80);
     for (const item of needed) {
       const driver = driverFor(item.id);
@@ -251,15 +226,13 @@ describe("drivers", () => {
       expect(driver?.restore, item.id).toBeTruthy();
       const tab = TAB_CONTROL[item.surface];
       const isNavigate = /\.navigate$/.test(item.id) || driver?.action?.kind === "navigate";
-      const surfaceIsTheControl = ["dialog", "tray", "onboarding"].includes(item.surface);
+      const surfaceIsTheControl = ["dialog", "tray"].includes(item.surface);
       if (!isNavigate && !surfaceIsTheControl && driver?.action?.kind === "invoke") {
         expect(driver?.action?.control, item.id).not.toBe(tab);
       }
     }
-    expect(driverFor("enhanced.core.read-file")?.action.kind).toBe("live-session");
+    expect(driverFor("third-party.task.read-file")?.action.kind).toBe("live-session");
     expect(driverFor("subagent.spawn-two")?.action.kind).toBe("live-session");
-    expect(driverFor("guardian.known-defect")?.action.kind).toBe("live-session");
-    expect(driverFor("remote.deploy.clean-host")?.action.kind).toBe("remote-ui");
     expect(driverFor("tray.show")?.action.kind).toBe("manual-checkpoint");
     expect(Object.keys(DRIVERS).length).toBeGreaterThanOrEqual(needed.length);
   });
@@ -289,17 +262,6 @@ describe("drivers", () => {
     });
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("outcome-not-verified");
-  });
-
-  it("blocks remote host-state when Vellum did not click", () => {
-    const result = assertionAfterAction({
-      before: { hostState: "unreachable" },
-      after: { clicked: false, vellumRunning: false, hostState: "unreachable" },
-      verify: { kind: "host-state", requireReadyz: true, requireDaemonOwner: "codexCliDaemon" },
-    });
-    expect(result.ok).toBe(false);
-    expect(result.verdict).toBe("BLOCKED");
-    expect(result.reason).toBe("launcher-unavailable");
   });
 
   it("field-changed stays FAIL when dump left activeTab null", () => {
@@ -358,19 +320,18 @@ describe("drivers", () => {
   });
 
   it("dispatches distinct live runners and refuses a shared fileChanged blob", () => {
-    expect(liveRunnerFor("subagent.spawn-two")).not.toBe(liveRunnerFor("enhanced.core.edit-function"));
-    expect(liveRunnerFor("guardian.known-defect")).not.toBe(liveRunnerFor("enhanced.core.edit-function"));
-    expect(liveRunnerFor("enhanced.core.continue")).not.toBe(liveRunnerFor("enhanced.core.cancel"));
+    expect(liveRunnerFor("subagent.spawn-two")).not.toBe(liveRunnerFor("third-party.task.edit-function"));
+    expect(liveRunnerFor("third-party.task.continue")).not.toBe(liveRunnerFor("third-party.task.cancel"));
     const shared = {
-      caseId: "enhanced.core.edit-function",
-      runner: "enhanced-edit",
-      observationSource: "vellum-enhanced-session-events",
+      caseId: "third-party.task.edit-function",
+      runner: "task-edit",
+      observationSource: "codex-session-events",
       completed: true,
       execCode: 0,
       fileChanged: true,
       sessionId: "thread-1",
     };
-    const edit = scoreLiveCase("enhanced.core.edit-function", shared, { kind: "file-diff" });
+    const edit = scoreLiveCase("third-party.task.edit-function", shared, { kind: "file-diff" });
     const spawn = scoreLiveCase("subagent.spawn-two", shared, { kind: "file-diff" });
     expect(edit.ok).toBe(true);
     expect(spawn.ok).toBe(false);
@@ -380,7 +341,7 @@ describe("drivers", () => {
       {
         caseId: "subagent.spawn-two",
         runner: "subagent-spawn",
-        observationSource: "vellum-enhanced-session-events",
+        observationSource: "codex-session-events",
         completed: true,
         execCode: 0,
         fileChanged: true,
@@ -398,13 +359,13 @@ describe("drivers", () => {
     expect(src).toMatch(/case-driver-unavailable/);
     expect(src).toMatch(/pinned model/);
     expect(src).toMatch(/round budget/);
-    expect(src).not.toMatch(/function\s+Invoke-Codex|&\s+\$cli|Start-EnhancedTask/);
+    expect(src).not.toMatch(/function\s+Invoke-Codex|&\s+\$cli|Start-LiveTask/);
   });
 
-  it("rejects live output that lacks native Enhanced event provenance", () => {
+  it("rejects live output that lacks native session event provenance", () => {
     const result = scoreLiveCase(
-      "enhanced.core.edit-function",
-      { caseId: "enhanced.core.edit-function", runner: "enhanced-edit", fileChanged: true, sessionId: "stale" },
+      "third-party.task.edit-function",
+      { caseId: "third-party.task.edit-function", runner: "task-edit", fileChanged: true, sessionId: "stale" },
       { kind: "file-diff" },
     );
     expect(result).toMatchObject({ ok: false, verdict: "FAIL", reason: "outcome-not-verified" });
@@ -416,7 +377,7 @@ describe("drivers", () => {
       {
         caseId: "subagent.spawn-two",
         runner: "subagent-spawn",
-        observationSource: "vellum-enhanced-session-events",
+        observationSource: "codex-session-events",
         completed: true,
         execCode: 0,
         fileChanged: true,
@@ -457,23 +418,6 @@ describe("drivers", () => {
     expect(result).toMatchObject({ ok: false, reason: "outcome-not-verified" });
   });
 
-  it("requires the full attestation digest", () => {
-    const result = assertionAfterAction({
-      before: {},
-      after: { digest: `sha256:${"a".repeat(12)}${"b".repeat(52)}` },
-      verify: { kind: "attestation-pin", digest: `sha256:${"a".repeat(12)}${"c".repeat(52)}` },
-    });
-    expect(result).toMatchObject({ ok: false, reason: "attestation-mismatch" });
-  });
-
-  it("does not accept a claimed remote change when host state is identical", () => {
-    const result = assertionAfterAction({
-      before: { hostState: "ready" },
-      after: { clicked: true, vellumRunning: true, hostState: "ready", hostStateChanged: true, readyz: true },
-      verify: { kind: "host-state", requireReadyz: true },
-    });
-    expect(result).toMatchObject({ ok: false, reason: "state-unchanged" });
-  });
 });
 
 describe("evidence anti-examples", () => {

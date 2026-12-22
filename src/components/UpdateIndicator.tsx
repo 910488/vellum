@@ -5,13 +5,10 @@ import type { VellumUpdateState } from "@/components/VellumUpdate";
 export function UpdateIndicator({ state, onClick }: { state: VellumUpdateState; onClick: () => void }) {
   const { t } = useTranslation();
   /* 「已更新」不是一件待辦：打勾會一直掛在那裡，直到下一個版本出來，
-     版本號與更新時間在更新面板就看得到。只有 core 還等著套用時才值得佔這一格，
-     而那時該畫的是重新啟動，不是打勾。 */
-  const corePending = state.kind === "updated" && state.corePending;
-  const visible = !["current", "checking", "unsigned"].includes(state.kind)
-    && (state.kind !== "updated" || corePending);
+     版本號與更新時間在更新面板就看得到。 */
+  const visible = !["current", "checking", "unsigned", "updated"].includes(state.kind);
   const percent = state.kind === "downloading" ? Math.max(0, Math.min(100, state.percent)) : 0;
-  const restart = state.kind === "ready" || state.kind === "scheduled" || corePending;
+  const restart = state.kind === "ready" || state.kind === "scheduled";
   const label = state.kind === "available" ? t("status.updateAvailable")
     : restart ? t("status.updateWaitingRestart")
     : state.kind === "failed" ? t("status.updateFailed")

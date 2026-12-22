@@ -1,4 +1,4 @@
-//! Multiple frontends, one pair of native task owners. Never replay a write.
+//! Multiple frontends, one native task owner. Never replay a write.
 use super::*;
 use crate::enhanced_runtime::observations::RuntimeObservations;
 use fs2::FileExt;
@@ -157,15 +157,9 @@ struct Core {
     bearer: String,
 }
 impl Core {
-    async fn start(config: &BridgeConfig, plane: ExecutionPlane) -> Result<Self, BridgeError> {
+    async fn start(config: &BridgeConfig) -> Result<Self, BridgeError> {
         let manifest = &config.manifest;
-        let identity = match plane {
-            ExecutionPlane::OfficialCodex => &manifest.official,
-            ExecutionPlane::EnhancedCodex => manifest
-                .enhanced
-                .as_ref()
-                .ok_or_else(|| BridgeError::Protocol("Enhanced core is unavailable".into()))?,
-        };
+        let identity = &manifest.official;
         let mut entropy = [0u8; 32];
         getrandom::fill(&mut entropy)
             .map_err(|_| BridgeError::Protocol("cannot create transport credential".into()))?;
@@ -190,7 +184,7 @@ impl Core {
             args.push(arg);
         }
         command
-            .args(child_model_provider_args(plane, &identity.codex_home))
+            .args(child_model_provider_args(&identity.codex_home))
             .args(args)
             .args([
                 "--listen",
@@ -205,26 +199,15 @@ impl Core {
             .env("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "1")
             .env("NO_COLOR", "1")
             .env("CODEX_HOME", &identity.codex_home)
-            .env(PLANE_ENV, plane.as_str())
-            .env(DIGEST_ENV, &identity.runtime_digest)
-            .env(LAUNCH_ID_ENV, &manifest.launch_id)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if plane == ExecutionPlane::EnhancedCodex {
-            command
-                .env(ENHANCED_COMMIT_ENV, &manifest.enhanced_commit)
-                .env(
-                    FEATURE_PROFILE_ENV,
-                    serde_json::to_string(&manifest.feature_profile)?,
-                );
-        }
         #[cfg(windows)]
         command.creation_flags(0x08000000);
         super::super::child_reaper::own_tokio_process_group(&mut command);
         let mut process = command.spawn()?;
-        startup_mark(&format!("{} spawned", plane.as_str()));
+        startup_mark(&format!("{OFFICIAL_PLANE} spawned"));
         let group =
             super::super::child_reaper::ProcessGroupGuard::adopt(process.id().unwrap_or_default());
         let mut lines = tokio::io::BufReader::new(process.stderr.take().unwrap()).lines();
@@ -246,7 +229,7 @@ impl Core {
         })
         .await
         .map_err(|_| BridgeError::Protocol("core listener startup timed out".into()))??;
-        startup_mark(&format!("{} listening", plane.as_str()));
+        startup_mark(&format!("{OFFICIAL_PLANE} listening"));
         // Drain diagnostics without persisting prompts or credential-bearing messages.
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
         Ok(Self {
@@ -329,8 +312,8 @@ async fn deliver(
     Ok(())
 }
 
-/// Only failures in the five Remote Control acceptance stages should make the
-/// Enhanced page warn about the connection. Mobile clients also probe optional
+/// Only failures in the five Remote Control acceptance stages count as failures
+/// of the connection. Mobile clients also probe optional
 /// App Server capabilities (for example `fs/readFile`); an expected -32600 for
 /// one of those probes does not mean handshake, history, streaming or control
 /// is broken.
@@ -387,8 +370,8 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
     owner
         .try_lock_exclusive()
         .map_err(|_| BridgeError::Protocol("Remote Control owner conflict".into()))?;
-    // Process lookups and the binding database do not need the cores, so they
-    // run while the cores start instead of after both are listening.
+    // Process lookups and the binding database do not need the core, so they
+    // run while it starts instead of after it is listening.
     let setup = {
         let m = m.clone();
         tokio::task::spawn_blocking(move || {
@@ -402,7 +385,6 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                     runtime_digest: m.official.runtime_digest.clone(),
                     ..Default::default()
                 },
-                enhanced_child_attestation(&m),
             );
             attestation.set_incomplete_official(
                 crate::enhanced_runtime::launch_manifest::missing_official_helpers(
@@ -413,33 +395,11 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
             ThreadRuntimeBindingStore::open(&m.binding_db).map(|store| (attestation, store))
         })
     };
-    // The cores do not depend on each other, so neither waits for the other to
-    // listen. If either fails, the other is dropped and `kill_on_drop` stops it.
-    let enhanced_start = async {
-        match m.enhanced.is_some() {
-            true => Core::start(&config, ExecutionPlane::EnhancedCodex)
-                .await
-                .map(Some),
-            false => Ok(None),
-        }
-    };
-    let (mut official, mut enhanced) = tokio::try_join!(
-        Core::start(&config, ExecutionPlane::OfficialCodex),
-        enhanced_start
-    )?;
+    let mut official = Core::start(&config).await?;
     let (mut attestation, bindings) = setup
         .await
         .map_err(|error| BridgeError::Protocol(format!("bridge setup failed: {error}")))??;
-    attestation.set_child_pid(
-        ExecutionPlane::OfficialCodex,
-        official.process.id().unwrap(),
-    );
-    if let Some(enhanced) = enhanced.as_ref() {
-        attestation.set_child_pid(
-            ExecutionPlane::EnhancedCodex,
-            enhanced.process.id().unwrap(),
-        );
-    }
+    attestation.set_child_pid(official.process.id().unwrap());
     attestation.flush().map_err(std::io::Error::other)?;
     startup_mark("attestation written");
     let mut state = BridgeState::for_launch(
@@ -509,10 +469,6 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
     let mut clients = HashSet::from([0_u64]);
     let mut failed_sockets = HashSet::new();
     let mut ids = Ids::default();
-    let mut handoff_inbox = crate::enhanced_runtime::handoff_inject::Inbox::from_attestation(
-        &m.attestation_path,
-        &m.launch_id,
-    );
     let mut out = tokio::io::stdout();
     let mut observations = RuntimeObservations::new(m.launch_id.clone());
     observations.remote.owner_pid = relay.id();
@@ -522,19 +478,10 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
         let event = tokio::select! {
             event = rx.recv() => { let Some(event) = event else { break }; event }
             _ = heartbeat.tick() => {
-                for (plane,core) in std::iter::once((ExecutionPlane::OfficialCodex,&mut official)).chain(enhanced.as_mut().map(|core| (ExecutionPlane::EnhancedCodex,core))) {
-                    if core.process.try_wait()?.is_some() {
-                        state.mark_child_exited(plane,"core exited");
-                        if let Some(inbox) = handoff_inbox.as_mut() { for client in &clients { inbox.disconnected(*client, Some(plane)); } }
-                    }
+                if official.process.try_wait()?.is_some() {
+                    state.mark_child_exited("core exited");
                 }
                 let _ = observations.write(&observation_path);
-                if let Some(inbox) = handoff_inbox.as_mut() {
-                    inbox.scan(&state.store, &m.enhanced_digest(), |client, value| {
-                        state.ensure_plane_available(ExecutionPlane::EnhancedCodex).is_ok()
-                            && sockets.get(&(client, ExecutionPlane::EnhancedCodex)).is_some_and(|socket| socket.try_send(value).is_ok())
-                    });
-                }
                 continue;
             }
         };
@@ -592,11 +539,6 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
             }
             other => other,
         };
-        let child_plane = match &event {
-            Event::Child(_, plane, _) => Some(*plane),
-            _ => None,
-        };
-        let mut scan_handoff = false;
         let (client, actions) = match event {
             Event::Client(client, mut value) => {
                 if !clients.contains(&client) {
@@ -645,12 +587,6 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                 }
             }
             Event::Child(client, plane, value) => {
-                if handoff_inbox
-                    .as_mut()
-                    .is_some_and(|inbox| inbox.response(client, plane, &value))
-                {
-                    continue;
-                }
                 if !clients.contains(&client) {
                     continue;
                 }
@@ -658,7 +594,7 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                 if client != 0 && value["method"] == "item/agentMessage/delta" {
                     observations.remote.stream_observed = true;
                 }
-                match state.on_child_line(plane, &value.to_string()) {
+                match state.on_child_line(&value.to_string()) {
                     Ok(actions) => (client, actions),
                     Err(_) => {
                         observations.remote.last_failure_stage = Some("protocol".into());
@@ -668,9 +604,6 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
             }
             Event::Close(0) => break,
             Event::Close(client) => {
-                if let Some(inbox) = handoff_inbox.as_mut() {
-                    inbox.disconnected(client, None);
-                }
                 clients.remove(&client);
                 sockets.retain(|(id, _), _| *id != client);
                 failed_sockets.retain(|(id, _)| *id != client);
@@ -679,9 +612,6 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                 continue;
             }
             Event::SocketClosed(client, plane) => {
-                if let Some(inbox) = handoff_inbox.as_mut() {
-                    inbox.disconnected(client, Some(plane));
-                }
                 if !clients.contains(&client) {
                     continue;
                 }
@@ -695,9 +625,6 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
             Event::RelayClosed => {
                 for client in clients.iter().copied().filter(|client| *client != 0) {
                     ids.disconnect(client);
-                    if let Some(inbox) = handoff_inbox.as_mut() {
-                        inbox.disconnected(client, None);
-                    }
                 }
                 clients.retain(|client| *client == 0);
                 sockets.retain(|(client, _), _| *client == 0);
@@ -711,7 +638,8 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
         };
         for action in actions {
             match action {
-                BridgeAction::ToChild(plane, value) => {
+                BridgeAction::ToChild(value) => {
+                    let plane = ExecutionPlane::OfficialCodex;
                     if readmit_after_core_failure(&mut failed_sockets, client, plane, &value) {
                         sockets.remove(&(client, plane));
                     }
@@ -728,15 +656,7 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                     if let std::collections::hash_map::Entry::Vacant(entry) =
                         sockets.entry((client, plane))
                     {
-                        let core = match plane {
-                            ExecutionPlane::OfficialCodex => &official,
-                            ExecutionPlane::EnhancedCodex => {
-                                enhanced.as_ref().ok_or_else(|| {
-                                    BridgeError::Protocol("Enhanced core is unavailable".into())
-                                })?
-                            }
-                        };
-                        let connected = core.connect(client, plane, tx.clone()).await;
+                        let connected = official.connect(client, plane, tx.clone()).await;
                         if client == 0 {
                             startup_mark(&format!("{} connected", plane.as_str()));
                         }
@@ -754,9 +674,6 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                             }
                         }
                     }
-                    if let Some(inbox) = handoff_inbox.as_mut() {
-                        inbox.forwarded(client, plane, &value);
-                    }
                     if !matches!(
                         tokio::time::timeout(
                             std::time::Duration::from_secs(5),
@@ -768,9 +685,6 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                         sockets.remove(&(client, plane));
                         failed_sockets.insert((client, plane));
                         observations.remote.last_failure_stage = Some("backpressure".into());
-                        if let Some(inbox) = handoff_inbox.as_mut() {
-                            inbox.disconnected(client, Some(plane));
-                        }
                         deliver(client,json!({"method":"vellum/runtimeFailed","params":{"plane":plane.as_str(),"message":"Core transport stalled; outstanding operation results may be unknown"}}),&mut out,&mut relay_in).await?;
                     }
                 }
@@ -779,10 +693,6 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                     relay_in.write_all(bytes.as_bytes()).await?;
                 }
                 BridgeAction::ToClient(mut value) => {
-                    if let (Some(inbox), Some(plane)) = (handoff_inbox.as_mut(), child_plane) {
-                        inbox.observe(client, plane, &value, &state.store);
-                        scan_handoff |= value["method"] == "turn/completed";
-                    }
                     if let Ok(method) = ids.response(client, &mut value) {
                         let initialized = client == 0
                             && method.as_deref() == Some("initialize")
@@ -835,27 +745,9 @@ async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
                 }
             }
         }
-        if scan_handoff {
-            if let Some(inbox) = handoff_inbox.as_mut() {
-                inbox.scan(&state.store, &m.enhanced_digest(), |client, value| {
-                    state
-                        .ensure_plane_available(ExecutionPlane::EnhancedCodex)
-                        .is_ok()
-                        && sockets
-                            .get(&(client, ExecutionPlane::EnhancedCodex))
-                            .is_some_and(|socket| socket.try_send(value).is_ok())
-                });
-            }
-        }
-    }
-    if let Some(inbox) = handoff_inbox.as_mut() {
-        inbox.shutdown();
     }
     let _ = relay.kill().await;
     let _ = official.process.kill().await;
-    if let Some(enhanced) = enhanced.as_mut() {
-        let _ = enhanced.process.kill().await;
-    }
     state.attestation.mark_stopped();
     let _ = state.attestation.flush();
     observations.remote.state = "stopped".into();
@@ -923,76 +815,6 @@ mod tests {
             !readmit_after_core_failure(&mut failed, 1, plane, &initialize),
             "a healthy connection's initialize is not a readmission"
         );
-    }
-    #[test]
-    fn handoff_inject_response_never_consumes_desktop_or_relay_numeric_ids() {
-        use crate::enhanced_runtime::{
-            handoff_inject::{publish, Inbox},
-            ThreadRuntimeBinding,
-        };
-        for internal_first in [true, false] {
-            let temp = tempfile::tempdir().unwrap();
-            let bindings =
-                ThreadRuntimeBindingStore::open(temp.path().join("bindings.db")).unwrap();
-            bindings
-                .insert_immutable(&ThreadRuntimeBinding::new(
-                    "local",
-                    ExecutionPlane::EnhancedCodex,
-                    "digest",
-                    "provider",
-                    "model",
-                    "local",
-                    1,
-                ))
-                .unwrap();
-            let mut inbox = Inbox::new(temp.path().into(), "launch".into());
-            let resume =
-                json!({"id":"resume","method":"thread/resume","params":{"threadId":"local"}});
-            inbox.forwarded(0, ExecutionPlane::EnhancedCodex, &resume);
-            inbox.observe(
-                0,
-                ExecutionPlane::EnhancedCodex,
-                &json!({"id":"resume","result":{"thread":{"id":"local","status":{"type":"idle"}}}}),
-                &bindings,
-            );
-            std::fs::create_dir_all(temp.path().join("remote-handoffs/records")).unwrap();
-            std::fs::write(temp.path().join("remote-handoffs/records/handoff.json"), br#"{"id":"handoff","source":{"threadId":"local"},"remote":{"state":"completed","summary":"done"}}"#).unwrap();
-            publish(temp.path(), "handoff").unwrap();
-            let mut ids = Ids::default();
-            let mut desktop = json!({"id":0,"method":"thread/read"});
-            let mut relay = desktop.clone();
-            ids.request(0, &mut desktop).unwrap();
-            ids.request(7, &mut relay).unwrap();
-            let mut injected = None;
-            inbox.scan(&bindings, "digest", |_, value| {
-                injected = Some(value);
-                true
-            });
-            let internal = json!({"id":injected.unwrap()["id"],"result":{}});
-            assert!(internal["id"]
-                .as_str()
-                .unwrap()
-                .starts_with("vellum:handoff-inject:"));
-            let mut desktop_reply = json!({"id":desktop["id"],"result":{"origin":"desktop"}});
-            let mut relay_reply = json!({"id":relay["id"],"result":{"origin":"relay"}});
-            if internal_first {
-                assert!(inbox.response(0, ExecutionPlane::EnhancedCodex, &internal));
-            }
-            assert!(!inbox.response(0, ExecutionPlane::EnhancedCodex, &desktop_reply));
-            assert!(!inbox.response(7, ExecutionPlane::EnhancedCodex, &relay_reply));
-            ids.response(0, &mut desktop_reply).unwrap();
-            ids.response(7, &mut relay_reply).unwrap();
-            if !internal_first {
-                assert!(inbox.response(0, ExecutionPlane::EnhancedCodex, &internal));
-            }
-            assert_eq!(desktop_reply, json!({"id":0,"result":{"origin":"desktop"}}));
-            assert_eq!(relay_reply, json!({"id":0,"result":{"origin":"relay"}}));
-            assert!(ids.requests.is_empty());
-            assert!(temp
-                .path()
-                .join("enhanced-runtime/handoff-inject/handoff.delivered")
-                .exists());
-        }
     }
     #[test]
     fn same_request_ids_on_two_clients_never_collide() {
@@ -1118,9 +940,9 @@ mod tests {
     }
 
     #[test]
-    fn bridge_only_multiplex_keeps_desktop_backend_routing() {
-        // Both transports share BridgeState. No Enhanced child or identity is
-        // needed for the Desktop-only account/read rewrite used by multiplex.
+    fn multiplex_keeps_desktop_backend_routing() {
+        // Both transports share BridgeState and the Desktop-only account/read
+        // rewrite.
         let temp = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         crate::enhanced_runtime::backend_relay::advertise(

@@ -6,8 +6,8 @@
 //! It configures itself from the launch manifest on disk rather than from the
 //! environment, because Codex Desktop is a packaged app: whoever starts it
 //! does not get to hand it our variables. It also writes the attestation that
-//! is the only evidence Vellum accepts for "Enhanced is actually running" —
-//! the bridge is the one process that can see both children.
+//! is the only evidence Vellum accepts that Desktop is being served through the
+//! bridge — the bridge is the one process that can see both ends.
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -19,16 +19,13 @@ use std::thread;
 
 use chrono::Utc;
 use serde_json::{json, Value};
-use vellum_enhanced_codex::{AblationProfile, EnhancedEventKind, EnhancedRuntimeFeatures};
 
 use super::attestation::{AttestationWriter, BridgeAttestationV1, ChildAttestation};
+use super::bridge_journal::BridgeJournal;
 use super::launch_manifest::{LaunchManifestError, LaunchManifestV1, RuntimeBinaryIdentity};
 use super::observations::{startup_mark, RuntimeObservations};
 use super::official_drift::OfficialSource;
-use super::qualification::{
-    parse_enhanced_event, parse_enhanced_identity, QualificationJournal,
-    ENHANCED_EVENT_NOTIFICATION, ENHANCED_IDENTITY_NOTIFICATION,
-};
+
 use super::{
     ExecutionPlane, ThreadRuntimeBinding, ThreadRuntimeBindingStore, TrustedModelProviderMap,
     TrustedProviderSet,
@@ -37,36 +34,18 @@ use super::{
 #[path = "multiplex.rs"]
 mod multiplex;
 
-/// Set on each child so an Enhanced fork can report its own identity back
-/// without guessing which plane it was started as.
-const PLANE_ENV: &str = "VELLUM_EXECUTION_PLANE";
-const DIGEST_ENV: &str = "VELLUM_RUNTIME_DIGEST";
-const FEATURE_PROFILE_ENV: &str = "VELLUM_ENHANCED_FEATURE_PROFILE";
-/// Compatibility selector consumed by the session hook loader in every
-/// Enhanced Core artifact published before the effective-profile contract.
-const ABLATION_PROFILE_ENV: &str = "VELLUM_ENHANCED_ABLATION_PROFILE";
-const ENHANCED_COMMIT_ENV: &str = "VELLUM_ENHANCED_COMMIT";
-const ENHANCED_DEBUG_LOG_ENV: &str = "VELLUM_ENHANCED_DEBUG_LOG";
-const LAUNCH_ID_ENV: &str = "VELLUM_LAUNCH_ID";
+/// How the Official child is named in translated request ids, in failure
+/// notifications and in observations.
+const OFFICIAL_PLANE: &str = "official-codex";
 
-/// A build without the transport sidecar can expose Remote Control through
-/// only one child. Keep that owner on Official Codex: Codex Desktop creates
-/// its own conversations there, so assigning the relay to Enhanced makes the
-/// phone list the shared on-disk thread and then fail to read or resume its
-/// live Official writer.
-const FALLBACK_REMOTE_CONTROL_PLANE: ExecutionPlane = ExecutionPlane::OfficialCodex;
 const REMOTE_CONTROL_DISABLED_ENV: &str = "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED";
 
-fn owns_fallback_remote_control(plane: ExecutionPlane) -> bool {
-    plane == FALLBACK_REMOTE_CONTROL_PLANE
-}
-
-fn configure_fallback_remote_control(
-    command: &mut Command,
-    plane: ExecutionPlane,
-    adopted_by_desktop: bool,
-) {
-    if !adopted_by_desktop || !owns_fallback_remote_control(plane) {
+/// Without the transport sidecar, the Official child holds the phone connection
+/// itself. Only the bridge Desktop started may let it: every other app-server
+/// on this machine shares one installation id, and the Remote Control service
+/// accepts a single one online.
+fn configure_fallback_remote_control(command: &mut Command, adopted_by_desktop: bool) {
+    if !adopted_by_desktop {
         command.env(REMOTE_CONTROL_DISABLED_ENV, "1");
     }
 }
@@ -75,15 +54,7 @@ fn configure_fallback_remote_control(
 /// under before Vellum routed them.
 const BUILTIN_OPENAI_PROVIDER: &str = "openai";
 
-/// The Codex provider table a plane's threads are bound to.
-fn plane_model_provider(plane: ExecutionPlane) -> &'static str {
-    match plane {
-        ExecutionPlane::OfficialCodex => crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME,
-        ExecutionPlane::EnhancedCodex => crate::codex::VELLUM_PROVIDER_NAME,
-    }
-}
-
-/// Tell each child which provider its plane serves.
+/// Tell Official Codex which provider table its threads are bound to.
 ///
 /// Codex 0.167 admits input only when a thread's provider is the one the App
 /// Server's own config selects, and resume applies the same rule; anything
@@ -96,10 +67,10 @@ fn plane_model_provider(plane: ExecutionPlane) -> &'static str {
 /// Selecting a provider Codex cannot find fails the whole App Server at
 /// startup, which is worse than one thread it refuses.
 ///
-/// Without an Enhanced core, Official also receives third-party threads, and
-/// one App Server admits only one provider. Official keeps it.
-fn child_model_provider_args(plane: ExecutionPlane, codex_home: &Path) -> Vec<String> {
-    let provider = plane_model_provider(plane);
+/// Official also receives third-party threads, and one App Server admits only
+/// one provider. `vellum-official` keeps it.
+fn child_model_provider_args(codex_home: &Path) -> Vec<String> {
+    let provider = crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME;
     if !config_defines_model_provider(codex_home, provider) {
         return Vec::new();
     }
@@ -216,22 +187,13 @@ impl BridgeConfig {
     }
 
     fn validate(&self) -> Result<(), BridgeError> {
-        for (plane, identity) in
-            std::iter::once((ExecutionPlane::OfficialCodex, &self.manifest.official)).chain(
-                self.manifest
-                    .enhanced
-                    .as_ref()
-                    .map(|identity| (ExecutionPlane::EnhancedCodex, identity)),
-            )
-        {
-            if !identity.executable.is_absolute() || !identity.executable.is_file() {
-                return Err(BridgeError::ExecutableUnavailable {
-                    plane,
-                    path: identity.executable.clone(),
-                });
-            }
-            std::fs::create_dir_all(&identity.codex_home)?;
+        let identity = &self.manifest.official;
+        if !identity.executable.is_absolute() || !identity.executable.is_file() {
+            return Err(BridgeError::ExecutableUnavailable {
+                path: identity.executable.clone(),
+            });
         }
+        std::fs::create_dir_all(&identity.codex_home)?;
         if let Some(parent) = self.manifest.binding_db.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -289,14 +251,14 @@ pub fn run_from_env() -> Result<(), BridgeError> {
         // with no app-server at all.
         let fallback = match source {
             OfficialSource::Drifted => Some("officialDrift"),
-            _ if enhanced_lease_released() => Some("leaseReleased"),
+            _ if lease_released() => Some("leaseReleased"),
             _ => None,
         };
         if let Some(reason) = fallback {
             return run_fallback(manifest, official, child_args, reason);
         }
         // A successor was checked against this launch before Desktop moved to
-        // it, so it gets the same Enhanced plane the pinned core would have.
+        // it, so it is served exactly as the pinned core would have been.
         manifest.official = official;
         return run(BridgeConfig::from_manifest(manifest, child_args)?);
     }
@@ -306,9 +268,9 @@ pub fn run_from_env() -> Result<(), BridgeError> {
 /// Plain Official for Desktop, still through the bridge. The delegated command
 /// this replaced inherited Desktop's stdio outright, which left Vellum blind to
 /// the turns running on it: it could neither tell when replacing it was safe
-/// nor see that it was there at all. Routed through the bridge with no
-/// Enhanced core and no relay, every thread goes to Official exactly as before
-/// and the attestation keeps an honest count.
+/// nor see that it was there at all. Routed through the bridge with no relay,
+/// every thread goes to Official exactly as before and the attestation keeps an
+/// honest count.
 fn run_fallback(
     manifest: LaunchManifestV1,
     official: RuntimeBinaryIdentity,
@@ -321,7 +283,6 @@ fn run_fallback(
             let config = BridgeConfig {
                 manifest: LaunchManifestV1 {
                     official: official.clone(),
-                    enhanced: None,
                     relay: None,
                     ..manifest
                 },
@@ -339,18 +300,18 @@ fn run_fallback(
     }
 }
 
-/// True once Vellum has given `CODEX_CLI_PATH` back (it exited, or Enhanced
+/// True once Vellum has given `CODEX_CLI_PATH` back (it exited, or the bridge
 /// was disabled). A Codex Desktop started while the lease was held keeps the
 /// bridge path in its own environment and respawns it whenever its App Server
 /// dies, including after Vellum stops the bridge on exit. Without this check
-/// that respawn would bring the Enhanced core straight back.
-fn enhanced_lease_released() -> bool {
+/// that respawn would bring the whole launch straight back.
+fn lease_released() -> bool {
     #[cfg(target_os = "windows")]
     {
         match super::env_lease::read_user_environment(super::env_lease::CODEX_CLI_PATH) {
             Ok(Some(value)) => !super::env_lease::names_vellum_bridge(&value),
             Ok(None) => true,
-            // Unreadable is not evidence of release; keep serving Enhanced.
+            // Unreadable is not evidence of release; keep serving the launch.
             Err(_) => false,
         }
     }
@@ -360,9 +321,9 @@ fn enhanced_lease_released() -> bool {
     }
 }
 
-/// Plain Official App Server for a Desktop whose Enhanced lease is gone. It
-/// stays the Desktop's App Server (remote control untouched), it just has no
-/// Enhanced plane, relay, or attestation.
+/// Plain Official App Server for a Desktop whose lease is gone. It stays the
+/// Desktop's App Server (remote control untouched), it just has no relay or
+/// attestation.
 fn released_app_server_command(official: &RuntimeBinaryIdentity, args: &[String]) -> Command {
     let mut command = Command::new(&official.executable);
     command
@@ -437,7 +398,7 @@ fn is_startup_config_read(args: &[String]) -> bool {
 }
 
 /// Only a core as new as the Desktop asking knows the startup flags; the
-/// launch pin and the Enhanced core may predate them. The read goes to the
+/// launch pin may predate them. The read goes to the
 /// core Desktop ships, as it would without Vellum, run from a copy where this
 /// machine does not let the bridge execute it in place, and to the resolved
 /// Official core only where neither is possible.
@@ -512,7 +473,6 @@ fn run_with(config: BridgeConfig, fallback: Option<&str>) -> Result<(), BridgeEr
             runtime_digest: manifest.official.runtime_digest.clone(),
             ..ChildAttestation::default()
         },
-        enhanced_child_attestation(&manifest),
     );
     attestation.set_incomplete_official(super::launch_manifest::missing_official_helpers(
         &manifest.official.executable,
@@ -534,7 +494,6 @@ fn run_with(config: BridgeConfig, fallback: Option<&str>) -> Result<(), BridgeEr
     let providers = manifest.providers();
     let (events_tx, events_rx) = mpsc::channel();
     let mut official = match ChildProcess::spawn(
-        ExecutionPlane::OfficialCodex,
         &manifest,
         &config.child_args,
         events_tx.clone(),
@@ -543,29 +502,7 @@ fn run_with(config: BridgeConfig, fallback: Option<&str>) -> Result<(), BridgeEr
         Ok(child) => child,
         Err(error) => return Err(fail_attestation(&mut attestation, error)),
     };
-    attestation.set_child_pid(ExecutionPlane::OfficialCodex, official.pid());
-    let mut enhanced = if manifest.enhanced.is_some() {
-        Some(
-            match ChildProcess::spawn(
-                ExecutionPlane::EnhancedCodex,
-                &manifest,
-                &config.child_args,
-                events_tx.clone(),
-                adopted_by_desktop,
-            ) {
-                Ok(child) => child,
-                Err(error) => {
-                    official.terminate();
-                    return Err(fail_attestation(&mut attestation, error));
-                }
-            },
-        )
-    } else {
-        None
-    };
-    if let Some(enhanced) = enhanced.as_ref() {
-        attestation.set_child_pid(ExecutionPlane::EnhancedCodex, enhanced.pid());
-    }
+    attestation.set_child_pid(official.pid());
     let _ = attestation.flush();
     spawn_client_reader(events_tx);
 
@@ -581,8 +518,7 @@ fn run_with(config: BridgeConfig, fallback: Option<&str>) -> Result<(), BridgeEr
     state.backend_relay = desktop_backend_relay(&manifest, adopted_by_desktop);
     // Desktop builds currently ship without the optional relay sidecar, so
     // this is the production bridge path. Keep the same launch-scoped
-    // observation file the relay path writes; otherwise the Enhanced Core tab
-    // can report "no observations" while this bridge is actively serving.
+    // observation file the relay path writes.
     let observation_path = state_paths.observations.clone();
     let mut observations = RuntimeObservations::new(manifest.launch_id.clone());
     observations.seed_bindings(&bindings);
@@ -602,18 +538,18 @@ fn run_with(config: BridgeConfig, fallback: Option<&str>) -> Result<(), BridgeEr
                 Ok(actions) => Ok(actions),
                 Err(error) => Ok(vec![BridgeAction::ToClient(client_error(&line, &error))]),
             },
-            BridgeEvent::Child(plane, line) => {
+            BridgeEvent::Child(line) => {
                 if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                    observations.observe(plane.as_str(), &value);
+                    observations.observe(OFFICIAL_PLANE, &value);
                 }
-                state.on_child_line(plane, &line)
+                state.on_child_line(&line)
             }
             BridgeEvent::ClientClosed => break,
-            BridgeEvent::ChildClosed(plane) => {
-                state.mark_child_exited(plane, "app-server exited");
+            BridgeEvent::ChildClosed => {
+                state.mark_child_exited("app-server exited");
                 let message = json!({
                     "method": "vellum/runtimeFailed",
-                    "params": {"plane": plane.as_str(), "message": "app-server exited"}
+                    "params": {"plane": OFFICIAL_PLANE, "message": "app-server exited"}
                 });
                 write_json(&mut client_out, &message)?;
                 continue;
@@ -633,38 +569,18 @@ fn run_with(config: BridgeConfig, fallback: Option<&str>) -> Result<(), BridgeEr
             Ok(actions) => {
                 for action in actions {
                     match action {
-                        BridgeAction::ToChild(plane, value) => {
+                        BridgeAction::ToChild(value) => {
                             // Requests such as thread/read and thread/resume
                             // are already real observations before the child
                             // emits a notification. Recording both directions
                             // also keeps idle sessions visible.
-                            observations.observe(plane.as_str(), &value);
-                            match plane {
-                                ExecutionPlane::OfficialCodex => official.send(&value)?,
-                                ExecutionPlane::EnhancedCodex => enhanced
-                                    .as_mut()
-                                    .ok_or_else(|| {
-                                        BridgeError::Protocol("Enhanced core is unavailable".into())
-                                    })?
-                                    .send(&value)?,
-                            }
+                            observations.observe(OFFICIAL_PLANE, &value);
+                            official.send(&value)?;
                         }
                         BridgeAction::ToClient(value) => write_json(&mut client_out, &value)?,
-                        // No transport sidecar is packaged in this build, so
-                        // one child must own the relay. Use Official because it
-                        // owns Desktop's native conversations and their active
-                        // writers. The shared CODEX_HOME makes those threads
-                        // visible from Enhanced, but does not transfer their
-                        // in-memory writer or subscriptions.
-                        BridgeAction::ToRelay(value) => match FALLBACK_REMOTE_CONTROL_PLANE {
-                            ExecutionPlane::OfficialCodex => official.send(&value)?,
-                            ExecutionPlane::EnhancedCodex => enhanced
-                                .as_mut()
-                                .ok_or_else(|| {
-                                    BridgeError::Protocol("Enhanced core is unavailable".into())
-                                })?
-                                .send(&value)?,
-                        },
+                        // Without the transport sidecar the Official child
+                        // holds the phone connection itself.
+                        BridgeAction::ToRelay(value) => official.send(&value)?,
                     }
                 }
             }
@@ -681,9 +597,6 @@ fn run_with(config: BridgeConfig, fallback: Option<&str>) -> Result<(), BridgeEr
         let _ = observations.write(&observation_path);
     }
     official.terminate();
-    if let Some(enhanced) = enhanced.as_mut() {
-        enhanced.terminate();
-    }
     state.attestation.mark_stopped();
     let _ = state.attestation.flush();
     let _ = observations.write(&observation_path);
@@ -694,21 +607,6 @@ fn fail_attestation(attestation: &mut AttestationWriter, error: BridgeError) -> 
     attestation.mark_failed(error.to_string());
     let _ = attestation.flush();
     error
-}
-
-fn enhanced_child_attestation(manifest: &LaunchManifestV1) -> ChildAttestation {
-    manifest
-        .enhanced
-        .as_ref()
-        .map(|identity| ChildAttestation {
-            binary_sha256: identity.artifact_sha256.clone(),
-            runtime_digest: identity.runtime_digest.clone(),
-            ..ChildAttestation::default()
-        })
-        .unwrap_or_else(|| ChildAttestation {
-            exited: true,
-            ..ChildAttestation::default()
-        })
 }
 
 fn write_json(writer: &mut impl Write, value: &Value) -> Result<(), BridgeError> {
@@ -726,94 +624,52 @@ struct ChildProcess {
 
 impl ChildProcess {
     fn spawn(
-        plane: ExecutionPlane,
         manifest: &LaunchManifestV1,
         args: &[String],
         events: mpsc::Sender<BridgeEvent>,
         adopted_by_desktop: bool,
     ) -> Result<Self, BridgeError> {
-        let identity = match plane {
-            ExecutionPlane::OfficialCodex => &manifest.official,
-            ExecutionPlane::EnhancedCodex => manifest
-                .enhanced
-                .as_ref()
-                .ok_or_else(|| BridgeError::Protocol("Enhanced core is unavailable".into()))?,
-        };
+        let identity = &manifest.official;
         let mut command = Command::new(&identity.executable);
         command
-            .args(child_model_provider_args(plane, &identity.codex_home))
+            .args(child_model_provider_args(&identity.codex_home))
             .args(args)
             // A child that inherited either of these would re-enter the bridge
             // and fork-bomb the machine.
             .env_remove("CODEX_CLI_PATH")
             .env_remove(super::launch_manifest::LAUNCH_MANIFEST_ENV)
-            // Never let a value inherited from the bridge enable hooks in the
-            // Official child. Enhanced receives both values explicitly below.
-            .env_remove(FEATURE_PROFILE_ENV)
-            .env_remove(ABLATION_PROFILE_ENV)
-            .env_remove(ENHANCED_COMMIT_ENV)
-            .env_remove(ENHANCED_DEBUG_LOG_ENV)
             .env("CODEX_HOME", &identity.codex_home)
-            .env(PLANE_ENV, plane.as_str())
-            .env(DIGEST_ENV, &identity.runtime_digest)
-            .env(LAUNCH_ID_ENV, &manifest.launch_id)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        // Both cores share one installation id, and the Remote Control service
-        // accepts exactly one online app server for it. Without the optional
-        // multi-client relay, allowing both children to connect creates a
-        // startup race: whichever child wins can only serve threads owned by
-        // that plane, while the other retries forever with HTTP 409. Keep the
-        // documented fallback owner deterministic.
-        configure_fallback_remote_control(&mut command, plane, adopted_by_desktop);
-        if plane == ExecutionPlane::EnhancedCodex {
-            let features: EnhancedRuntimeFeatures = manifest.feature_profile.clone().into();
-            command
-                .env(ENHANCED_COMMIT_ENV, &manifest.enhanced_commit)
-                .env(
-                    ENHANCED_DEBUG_LOG_ENV,
-                    identity
-                        .codex_home
-                        .join("log")
-                        .join("enhanced-events.jsonl"),
-                )
-                .env(
-                    FEATURE_PROFILE_ENV,
-                    serde_json::to_string(&manifest.feature_profile).unwrap_or_default(),
-                );
-            if let Some(profile) = ablation_profile_label(features) {
-                command.env(ABLATION_PROFILE_ENV, profile);
-            }
-        }
+        configure_fallback_remote_control(&mut command, adopted_by_desktop);
         super::child_reaper::own_process_group(&mut command);
         let mut child = command.spawn().map_err(|source| BridgeError::Spawn {
-            plane,
             path: identity.executable.clone(),
             source,
         })?;
         let group = super::child_reaper::ProcessGroupGuard::adopt(child.id());
-        let stdin = child.stdin.take().ok_or(BridgeError::MissingPipe(plane))?;
-        let stdout = child.stdout.take().ok_or(BridgeError::MissingPipe(plane))?;
+        let stdin = child.stdin.take().ok_or(BridgeError::MissingPipe)?;
+        let stdout = child.stdout.take().ok_or(BridgeError::MissingPipe)?;
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
                 match line {
                     Ok(line) => {
-                        if events.send(BridgeEvent::Child(plane, line)).is_err() {
+                        if events.send(BridgeEvent::Child(line)).is_err() {
                             return;
                         }
                     }
                     Err(error) => {
                         let _ = events.send(BridgeEvent::ReadFailed(
-                            plane.as_str().into(),
+                            OFFICIAL_PLANE.into(),
                             error.to_string(),
                         ));
                         return;
                     }
                 }
             }
-            let _ = events.send(BridgeEvent::ChildClosed(plane));
+            let _ = events.send(BridgeEvent::ChildClosed);
         });
         Ok(Self {
             child,
@@ -846,20 +702,6 @@ impl Drop for ChildProcess {
     }
 }
 
-fn ablation_profile_label(features: EnhancedRuntimeFeatures) -> Option<&'static str> {
-    [
-        AblationProfile::E0,
-        AblationProfile::E1,
-        AblationProfile::E2,
-        AblationProfile::E3,
-        AblationProfile::E4,
-        AblationProfile::E5,
-    ]
-    .into_iter()
-    .find(|profile| profile.features() == features)
-    .map(AblationProfile::as_str)
-}
-
 fn spawn_client_reader(events: mpsc::Sender<BridgeEvent>) {
     thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -883,23 +725,22 @@ fn spawn_client_reader(events: mpsc::Sender<BridgeEvent>) {
 
 enum BridgeEvent {
     Client(String),
-    Child(ExecutionPlane, String),
+    Child(String),
     ClientClosed,
-    ChildClosed(ExecutionPlane),
+    ChildClosed,
     ReadFailed(String, String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::enum_variant_names)]
 enum BridgeAction {
-    ToChild(ExecutionPlane, Value),
+    ToChild(Value),
     ToRelay(Value),
     ToClient(Value),
 }
 
 #[derive(Debug, Clone)]
 struct PendingBinding {
-    plane: ExecutionPlane,
     provider_id: String,
     model_id: String,
     expected_thread_id: Option<String>,
@@ -909,7 +750,6 @@ struct BridgeState {
     store: ThreadRuntimeBindingStore,
     providers: TrustedProviderSet,
     official_digest: String,
-    enhanced_digest: String,
     model_provider_map: TrustedModelProviderMap,
     /// The manifest this launch was read from, re-read when a request names a
     /// model the map does not know (see `follow_model_provider_map`).
@@ -917,20 +757,18 @@ struct BridgeState {
     launch_id: String,
     model_provider_map_sha256: String,
     pending_bindings: HashMap<String, PendingBinding>,
-    /// Threads whose turn the bridge has seen begin and not seen end, with the
-    /// plane serving them so a child that dies takes only its own turns down.
-    open_turns: HashMap<String, ExecutionPlane>,
+    /// Threads whose turn the bridge has seen begin and not seen end.
+    open_turns: HashSet<String>,
     /// Turn requests still awaiting a response, and how each one ends.
     turn_requests: HashMap<String, TurnRequest>,
-    shadow_requests: HashSet<String>,
     initialize_requests: HashSet<String>,
     /// `account/read` requests still awaiting Official's answer.
     account_reads: HashSet<String>,
     /// Where Vellum advertises Desktop's backend relay, if this bridge may
     /// point Desktop at it (see `backend_relay`).
     backend_relay: Option<PathBuf>,
-    /// Translated id -> (plane, the child's own id, method).
-    server_requests: HashMap<String, (ExecutionPlane, Value, String)>,
+    /// Translated id -> the child's own id.
+    server_requests: HashMap<String, Value>,
     next_server_request: u64,
     /// Official `thread/resume` requests that named `vellum-official`, by
     /// request id, kept in case Official refuses the switch (see
@@ -945,9 +783,8 @@ struct BridgeState {
     /// children they spawned.
     builtin_openai_threads: HashSet<String>,
     official_exited: bool,
-    enhanced_exited: bool,
     attestation: AttestationWriter,
-    journal: QualificationJournal,
+    journal: BridgeJournal,
 }
 
 /// An Official resume that named `vellum-official`, in the forms the bridge
@@ -971,29 +808,25 @@ struct TurnRequest {
 }
 
 impl BridgeState {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         store: ThreadRuntimeBindingStore,
         providers: TrustedProviderSet,
         official_digest: String,
-        enhanced_digest: String,
         model_provider_map: TrustedModelProviderMap,
         attestation: AttestationWriter,
-        journal: QualificationJournal,
+        journal: BridgeJournal,
     ) -> Self {
         Self {
             store,
             providers,
             official_digest,
-            enhanced_digest,
             model_provider_map,
             launch_manifest_path: None,
             launch_id: String::new(),
             model_provider_map_sha256: String::new(),
             pending_bindings: HashMap::new(),
-            open_turns: HashMap::new(),
+            open_turns: HashSet::new(),
             turn_requests: HashMap::new(),
-            shadow_requests: HashSet::new(),
             initialize_requests: HashSet::new(),
             account_reads: HashSet::new(),
             backend_relay: None,
@@ -1004,7 +837,6 @@ impl BridgeState {
             official_thread_loads: HashSet::new(),
             builtin_openai_threads: HashSet::new(),
             official_exited: false,
-            enhanced_exited: false,
             attestation,
             journal,
         }
@@ -1022,10 +854,9 @@ impl BridgeState {
             store,
             providers,
             manifest.official.runtime_digest.clone(),
-            manifest.enhanced_digest(),
             model_provider_map,
             attestation,
-            QualificationJournal::new(
+            BridgeJournal::new(
                 manifest.qualification_journal_path.clone(),
                 manifest.launch_id.clone(),
             ),
@@ -1079,7 +910,7 @@ impl BridgeState {
             return;
         };
         log::info!(
-            "[Enhanced] launch {} picked up model provider map {} for {model_id}",
+            "[Bridge] launch {} picked up model provider map {} for {model_id}",
             self.launch_id,
             manifest.model_provider_map_sha256
         );
@@ -1087,31 +918,24 @@ impl BridgeState {
         self.model_provider_map_sha256 = manifest.model_provider_map_sha256;
     }
 
-    fn mark_child_exited(&mut self, plane: ExecutionPlane, reason: &str) {
+    fn mark_child_exited(&mut self, reason: &str) {
         // Whatever that child was in the middle of is not in flight any more.
         // Leaving the count up would refuse every restart from here on.
-        self.open_turns.retain(|_, serving| *serving != plane);
+        self.open_turns.clear();
         self.publish_open_turns();
 
-        match plane {
-            ExecutionPlane::OfficialCodex => self.official_exited = true,
-            ExecutionPlane::EnhancedCodex => self.enhanced_exited = true,
-        }
-        self.attestation.mark_exited(plane);
+        self.official_exited = true;
+        self.attestation.mark_exited();
         self.attestation
-            .set_failure_reason(format!("{}: {reason}", plane.as_str()));
+            .set_failure_reason(format!("{OFFICIAL_PLANE}: {reason}"));
         let _ = self.attestation.flush();
     }
 
-    /// A dead child never gets traffic silently rerouted to the other plane —
-    /// that reroute is precisely the false success this gate exists to stop.
-    fn ensure_plane_available(&self, plane: ExecutionPlane) -> Result<(), BridgeError> {
-        let exited = match plane {
-            ExecutionPlane::OfficialCodex => self.official_exited,
-            ExecutionPlane::EnhancedCodex => self.enhanced_exited,
-        };
-        if exited {
-            return Err(BridgeError::RuntimeUnavailable { plane });
+    /// A dead child gets no traffic: the request fails instead of waiting for
+    /// an answer that cannot come.
+    fn ensure_official_available(&self) -> Result<(), BridgeError> {
+        if self.official_exited {
+            return Err(BridgeError::RuntimeUnavailable);
         }
         Ok(())
     }
@@ -1123,13 +947,7 @@ impl BridgeState {
     /// traffic. An Official-plane turn never touches that counter, so "idle"
     /// was true of Vellum and false of Codex, and a restart on that answer
     /// destroyed a thread that had not been written to disk yet.
-    fn open_turn(
-        &mut self,
-        method: &str,
-        params: &Value,
-        plane: ExecutionPlane,
-        id: Option<&Value>,
-    ) {
+    fn open_turn(&mut self, method: &str, params: &Value, id: Option<&Value>) {
         let closes_on_response = match method {
             "turn/create" => true,
             "turn/start" => false,
@@ -1147,12 +965,12 @@ impl BridgeState {
                 },
             );
         }
-        self.open_turns.insert(thread_id, plane);
+        self.open_turns.insert(thread_id);
         self.publish_open_turns();
     }
 
     fn close_turn(&mut self, thread_id: &str) {
-        if self.open_turns.remove(thread_id).is_some() {
+        if self.open_turns.remove(thread_id) {
             self.publish_open_turns();
         }
     }
@@ -1172,16 +990,7 @@ impl BridgeState {
             return Ok(vec![BridgeAction::ToRelay(value)]);
         }
         if method == "initialized" {
-            if self.enhanced_digest.is_empty() {
-                return Ok(vec![BridgeAction::ToChild(
-                    ExecutionPlane::OfficialCodex,
-                    value,
-                )]);
-            }
-            return Ok(vec![
-                BridgeAction::ToChild(ExecutionPlane::OfficialCodex, value.clone()),
-                BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, value),
-            ]);
+            return Ok(vec![BridgeAction::ToChild(value)]);
         }
         // Desktop uses this global Official-account snapshot to disable the
         // composer, even for threads routed to a third-party provider. Keep
@@ -1202,22 +1011,7 @@ impl BridgeState {
                 return Err(BridgeError::Protocol("initialize request has no id".into()));
             };
             self.initialize_requests.insert(id_key(&id));
-            if self.enhanced_digest.is_empty() {
-                return Ok(vec![BridgeAction::ToChild(
-                    ExecutionPlane::OfficialCodex,
-                    value,
-                )]);
-            }
-            let translated = format!("vellum:shadow:initialize:{}", self.next_server_request);
-            self.next_server_request += 1;
-            self.shadow_requests
-                .insert(id_key(&Value::String(translated.clone())));
-            let mut shadow = value.clone();
-            shadow["id"] = Value::String(translated);
-            return Ok(vec![
-                BridgeAction::ToChild(ExecutionPlane::OfficialCodex, value),
-                BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, shadow),
-            ]);
+            return Ok(vec![BridgeAction::ToChild(value)]);
         }
         let id = value.get("id").cloned();
         if method == "account/read" {
@@ -1227,11 +1021,10 @@ impl BridgeState {
         }
         let params = value.get("params").unwrap_or(&Value::Null);
         self.follow_model_provider_map(params);
-        let (plane, pending, child_provider_id) = self.route_method(method, params)?;
-        self.ensure_plane_available(plane)?;
-        self.open_turn(method, params, plane, id.as_ref());
-        let loads_official_thread = plane == ExecutionPlane::OfficialCodex
-            && matches!(method, "thread/resume" | "thread/fork");
+        let (pending, child_provider_id) = self.route_method(method, params)?;
+        self.ensure_official_available()?;
+        self.open_turn(method, params, id.as_ref());
+        let loads_official_thread = matches!(method, "thread/resume" | "thread/fork");
         let resumed_on_vellum_official = (method == "thread/resume"
             && child_provider_id.as_deref() == Some(crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME))
         .then(|| params.get("threadId").and_then(Value::as_str))
@@ -1240,7 +1033,6 @@ impl BridgeState {
         if let Some(child_provider_id) = child_provider_id {
             value["params"]["modelProvider"] = Value::String(child_provider_id);
         }
-        normalize_enhanced_guardian_config(plane, &mut value);
         list_threads_of_both_vellum_providers(&mut value);
         if let (Some(id), true) = (id.as_ref(), loads_official_thread) {
             self.official_thread_loads.insert(id_key(id));
@@ -1262,7 +1054,7 @@ impl BridgeState {
         if let (Some(id), Some(pending)) = (id.as_ref(), pending) {
             self.pending_bindings.insert(id_key(id), pending);
         }
-        Ok(vec![BridgeAction::ToChild(plane, value)])
+        Ok(vec![BridgeAction::ToChild(value)])
     }
 
     /// A thread saved on a third-party table that this bridge never bound --
@@ -1276,7 +1068,7 @@ impl BridgeState {
     /// The refusal names the table the thread is saved on. The model saved
     /// with it is read from Codex's state database (read-only), and the request
     /// is routed again exactly as if Desktop had named that model, so the
-    /// trusted map, the plane and every provider check apply unchanged. It is
+    /// trusted map and every provider check apply unchanged. It is
     /// resent only when that route serves the very table the thread is saved
     /// on; otherwise the refusal goes back to Desktop as before.
     fn resume_on_saved_third_party_route(
@@ -1313,11 +1105,8 @@ impl BridgeState {
         request["params"]["model"] = Value::String(saved_model.clone());
         let params = request["params"].clone();
         self.follow_model_provider_map(&params);
-        let (plane, pending, child_provider_id) = match self.route_method("thread/resume", &params)
-        {
-            Ok((plane, Some(pending), Some(child))) if child == saved_provider => {
-                (plane, pending, child)
-            }
+        let (pending, child_provider_id) = match self.route_method("thread/resume", &params) {
+            Ok((Some(pending), Some(child))) if child == saved_provider => (pending, child),
             _ => {
                 self.journal.record_rejected(
                     "thread/resume",
@@ -1329,12 +1118,8 @@ impl BridgeState {
                 return Ok(None);
             }
         };
-        self.ensure_plane_available(plane)?;
+        self.ensure_official_available()?;
         request["params"]["modelProvider"] = Value::String(child_provider_id);
-        normalize_enhanced_guardian_config(plane, &mut request);
-        if plane != ExecutionPlane::OfficialCodex {
-            self.official_thread_loads.remove(key);
-        }
         self.pending_bindings.insert(key.to_string(), pending);
         self.journal.record_rejected(
             "thread/resume",
@@ -1343,7 +1128,7 @@ impl BridgeState {
                 retry.thread_id
             ),
         );
-        Ok(Some(BridgeAction::ToChild(plane, request)))
+        Ok(Some(BridgeAction::ToChild(request)))
     }
 
     fn route_client_response(
@@ -1354,33 +1139,28 @@ impl BridgeState {
             return Err(BridgeError::Protocol("response without id".into()));
         };
         let key = id_key(id);
-        let Some((plane, original_id, method)) = self.server_requests.remove(&key) else {
+        let Some(original_id) = self.server_requests.remove(&key) else {
             return Err(BridgeError::Protocol(format!(
                 "unknown server request response id {key}"
             )));
         };
-        self.ensure_plane_available(plane)?;
+        self.ensure_official_available()?;
         value["id"] = original_id;
-        if plane == ExecutionPlane::EnhancedCodex && method == "item/tool/call" {
-            if let Some(result) = value.get_mut("result") {
-                super::contracts::legacy_dynamic_tool_reply(result);
-            }
-        }
-        Ok(vec![BridgeAction::ToChild(plane, value)])
+        Ok(vec![BridgeAction::ToChild(value)])
     }
 
     fn route_method(
         &self,
         method: &str,
         params: &Value,
-    ) -> Result<(ExecutionPlane, Option<PendingBinding>, Option<String>), BridgeError> {
+    ) -> Result<(Option<PendingBinding>, Option<String>), BridgeError> {
         // Every frontend uses the same immutable task binding. Relay management
-        // is intercepted before this execution-plane router.
+        // is intercepted before this router.
         match method {
             "thread/start" => {
                 let (pending, child_provider_id) =
                     self.pending_from_provider(params, None, false)?;
-                Ok((pending.plane, Some(pending), Some(child_provider_id)))
+                Ok((Some(pending), Some(child_provider_id)))
             }
             "thread/resume" => {
                 let thread_id = required_string(params, "threadId")?;
@@ -1388,11 +1168,11 @@ impl BridgeState {
                     let binding = self.effective_binding(binding);
                     let child_provider_id =
                         self.ensure_provider_does_not_switch(params, &binding)?;
-                    return Ok((binding.plane, None, child_provider_id));
+                    return Ok((None, child_provider_id));
                 }
                 let (pending, child_provider_id) =
                     self.pending_from_provider(params, Some(thread_id.into()), true)?;
-                Ok((pending.plane, Some(pending), Some(child_provider_id)))
+                Ok((Some(pending), Some(child_provider_id)))
             }
             "thread/fork" => {
                 let thread_id = required_string(params, "threadId")?;
@@ -1405,22 +1185,16 @@ impl BridgeState {
                     // thread continued on a third-party model keeps its
                     // Official binding -- and then forks it with the current
                     // model. Bind the fork to that model's route, exactly as
-                    // thread/start would, as long as it runs in the same
-                    // Codex that holds the source thread's history.
-                    Err(forbidden @ BridgeError::ProviderSwitchForbidden { .. }) => {
+                    // thread/start would.
+                    Err(BridgeError::ProviderSwitchForbidden { .. }) => {
                         let (pending, child_provider_id) =
                             self.pending_from_provider(params, None, false)?;
-                        if pending.plane != binding.plane {
-                            return Err(forbidden);
-                        }
-                        return Ok((pending.plane, Some(pending), Some(child_provider_id)));
+                        return Ok((Some(pending), Some(child_provider_id)));
                     }
                     Err(error) => return Err(error),
                 };
                 Ok((
-                    binding.plane,
                     Some(PendingBinding {
-                        plane: binding.plane,
                         provider_id: binding.provider_id,
                         model_id: params
                             .get("model")
@@ -1432,20 +1206,17 @@ impl BridgeState {
                     child_provider_id,
                 ))
             }
-            "initialize" | "model/list" | "account/read" | "config/read" => {
-                Ok((ExecutionPlane::OfficialCodex, None, None))
-            }
-            method if super::contracts::is_official_thread_metadata(method) => {
-                Ok((ExecutionPlane::OfficialCodex, None, None))
-            }
+            "initialize" | "model/list" | "account/read" | "config/read" => Ok((None, None)),
+            method if super::contracts::is_official_thread_metadata(method) => Ok((None, None)),
             _ => {
                 if let Some(thread_id) = find_thread_id(params) {
-                    return Ok((self.require_binding(thread_id)?.plane, None, None));
+                    self.require_binding(thread_id)?;
+                    return Ok((None, None));
                 }
                 if super::contracts::requires_thread(method) {
                     return Err(BridgeError::Protocol("thread owner is required".into()));
                 }
-                Ok((ExecutionPlane::OfficialCodex, None, None))
+                Ok((None, None))
             }
         }
     }
@@ -1488,13 +1259,9 @@ impl BridgeState {
         } else {
             return Err(BridgeError::MissingRoutingAuthority);
         };
-        let plane = match self.providers.classify(&provider_id)? {
-            super::ProviderClass::Official => ExecutionPlane::OfficialCodex,
-            super::ProviderClass::TrustedThirdParty => ExecutionPlane::EnhancedCodex,
-        };
+        self.providers.require(&provider_id)?;
         Ok((
             PendingBinding {
-                plane,
                 provider_id,
                 model_id: model_id.into(),
                 expected_thread_id,
@@ -1510,13 +1277,12 @@ impl BridgeState {
             .ok_or_else(|| BridgeError::UnboundThread(thread_id.into()))
     }
 
+    /// The binding as this bridge serves it. Threads bound to the Enhanced
+    /// core that earlier versions shipped are served by Official from the
+    /// shared task home; their stored binding is left as it was written.
     fn effective_binding(&self, mut binding: ThreadRuntimeBinding) -> ThreadRuntimeBinding {
-        // A bridge-only launch uses the shared task home through Official.
-        // Preserve the durable historical binding instead of rewriting it.
-        if self.enhanced_digest.is_empty() {
-            binding.plane = ExecutionPlane::OfficialCodex;
-            binding.runtime_digest = self.official_digest.clone();
-        }
+        binding.plane = ExecutionPlane::OfficialCodex;
+        binding.runtime_digest = self.official_digest.clone();
         binding
     }
 
@@ -1556,21 +1322,14 @@ impl BridgeState {
         Ok(None)
     }
 
-    fn on_child_line(
-        &mut self,
-        plane: ExecutionPlane,
-        line: &str,
-    ) -> Result<Vec<BridgeAction>, BridgeError> {
+    fn on_child_line(&mut self, line: &str) -> Result<Vec<BridgeAction>, BridgeError> {
         let mut value: Value = serde_json::from_str(line)?;
         if value.get("method").is_some() && value.get("id").is_some() {
             let original_id = value["id"].clone();
-            let translated = format!("vellum:{}:{}", plane.as_str(), self.next_server_request);
+            let translated = format!("vellum:{OFFICIAL_PLANE}:{}", self.next_server_request);
             self.next_server_request += 1;
-            let method = value["method"].as_str().unwrap_or_default().to_string();
-            self.server_requests.insert(
-                id_key(&Value::String(translated.clone())),
-                (plane, original_id, method),
-            );
+            self.server_requests
+                .insert(id_key(&Value::String(translated.clone())), original_id);
             value["id"] = Value::String(translated);
             return Ok(vec![BridgeAction::ToClient(value)]);
         }
@@ -1580,7 +1339,11 @@ impl BridgeState {
                 return Ok(Vec::new());
             }
             if method.starts_with("vellum/") {
-                return Ok(self.absorb_vellum_notification(plane, &method, &value));
+                // Reserved for Vellum. No Codex build it serves sends these, and
+                // Desktop would not know them.
+                self.journal
+                    .record_rejected(&method, "not a Codex notification");
+                return Ok(Vec::new());
             }
             // A native collaboration spawn creates its child inside Codex, so
             // Desktop never sends the bridge a `thread/start` request for that
@@ -1589,7 +1352,7 @@ impl BridgeState {
             // Without this, the spawn card reaches Desktop but every child
             // notification and later `thread/read` is rejected as unbound,
             // leaving the official sub-agent conversation UI empty.
-            self.bind_spawned_agent_threads(plane, &value)?;
+            self.bind_spawned_agent_threads(&value)?;
             if method == "turn/completed" {
                 if let Some(thread_id) = value.get("params").and_then(find_thread_id) {
                     let thread_id = thread_id.to_string();
@@ -1597,109 +1360,75 @@ impl BridgeState {
                 }
             }
             if let Some(thread_id) = notification_owner_thread_id(&method, &value) {
-                if self.require_binding(thread_id)?.plane != plane {
-                    return Ok(Vec::new());
-                }
-            } else if plane == ExecutionPlane::EnhancedCodex {
-                // The Enhanced child shares the client connection with Official.
-                // A notification it cannot tie to one of its own threads has no
-                // addressee, so it stops here rather than reaching Desktop.
-                self.journal
-                    .record_rejected(&method, "enhanced notification has no bound thread");
-                return Ok(Vec::new());
+                self.require_binding(thread_id)?;
             }
             return Ok(vec![BridgeAction::ToClient(value)]);
         }
         if let Some(id) = value.get("id") {
             let key = id_key(id);
-            if plane == ExecutionPlane::OfficialCodex {
-                if let Some(retry) = self.official_resume_retries.remove(&key) {
-                    if let Some(resent) =
-                        self.resume_on_saved_third_party_route(&key, &retry, &value)?
-                    {
-                        return Ok(vec![resent]);
-                    }
-                    if refuses_switch_from_builtin_openai(&value) {
-                        // Every other entry for this id stays: the resent
-                        // request's answer settles the pending binding.
-                        let reason = match retry.named {
-                            Some(named) => match self.move_thread_provider(
-                                &retry.thread_id,
-                                BUILTIN_OPENAI_PROVIDER,
-                                crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME,
-                            ) {
-                                Ok(()) => {
-                                    self.official_resume_retries.insert(
-                                        key,
-                                        OfficialResumeRetry {
-                                            thread_id: retry.thread_id,
-                                            named: None,
-                                            unnamed: retry.unnamed,
-                                        },
-                                    );
-                                    return Ok(vec![BridgeAction::ToChild(
-                                        ExecutionPlane::OfficialCodex,
-                                        named,
-                                    )]);
-                                }
-                                Err(error) => format!("could not move it to vellum-official: {error}"),
-                            },
-                            // Codex read the provider from somewhere other than
-                            // the row, so put the row back to what it serves.
-                            None => match self.move_thread_provider(
-                                &retry.thread_id,
-                                crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME,
-                                BUILTIN_OPENAI_PROVIDER,
-                            ) {
-                                Ok(()) => "was still refused after the move; moved it back".into(),
-                                Err(error) => format!(
-                                    "was still refused after the move, and moving it back failed: {error}"
-                                ),
-                            },
-                        };
-                        self.journal.record_rejected(
-                            "thread/resume",
-                            format!(
-                                "pre-Vellum thread {}: {reason}; resent on its saved table",
-                                retry.thread_id
-                            ),
-                        );
-                        return Ok(vec![BridgeAction::ToChild(
-                            ExecutionPlane::OfficialCodex,
-                            retry.unnamed,
-                        )]);
-                    }
+            if let Some(retry) = self.official_resume_retries.remove(&key) {
+                if let Some(resent) =
+                    self.resume_on_saved_third_party_route(&key, &retry, &value)?
+                {
+                    return Ok(vec![resent]);
                 }
-                if self.official_thread_loads.remove(&key) {
-                    if let Some(thread) = value.pointer("/result/thread") {
-                        let provider = thread.get("modelProvider").and_then(Value::as_str);
-                        if let (Some(BUILTIN_OPENAI_PROVIDER), Some(thread_id)) =
-                            (provider, thread.get("id").and_then(Value::as_str))
-                        {
-                            self.builtin_openai_threads.insert(thread_id.to_string());
-                        }
-                    }
+                if refuses_switch_from_builtin_openai(&value) {
+                    // Every other entry for this id stays: the resent
+                    // request's answer settles the pending binding.
+                    let reason = match retry.named {
+                        Some(named) => match self.move_thread_provider(
+                            &retry.thread_id,
+                            BUILTIN_OPENAI_PROVIDER,
+                            crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME,
+                        ) {
+                            Ok(()) => {
+                                self.official_resume_retries.insert(
+                                    key,
+                                    OfficialResumeRetry {
+                                        thread_id: retry.thread_id,
+                                        named: None,
+                                        unnamed: retry.unnamed,
+                                    },
+                                );
+                                return Ok(vec![BridgeAction::ToChild(named)]);
+                            }
+                            Err(error) => format!("could not move it to vellum-official: {error}"),
+                        },
+                        // Codex read the provider from somewhere other than
+                        // the row, so put the row back to what it serves.
+                        None => match self.move_thread_provider(
+                            &retry.thread_id,
+                            crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME,
+                            BUILTIN_OPENAI_PROVIDER,
+                        ) {
+                            Ok(()) => "was still refused after the move; moved it back".into(),
+                            Err(error) => format!(
+                                "was still refused after the move, and moving it back failed: {error}"
+                            ),
+                        },
+                    };
+                    self.journal.record_rejected(
+                        "thread/resume",
+                        format!(
+                            "pre-Vellum thread {}: {reason}; resent on its saved table",
+                            retry.thread_id
+                        ),
+                    );
+                    return Ok(vec![BridgeAction::ToChild(retry.unnamed)]);
                 }
             }
-            if self.shadow_requests.remove(&key) {
-                if let Some(error) = value.get("error") {
-                    self.attestation
-                        .set_failure_reason(format!("enhanced initialize failed: {error}"));
-                    let _ = self.attestation.flush();
-                    return Ok(vec![BridgeAction::ToClient(json!({
-                        "method": "vellum/runtimeFailed",
-                        "params": {
-                            "plane": plane.as_str(),
-                            "message": error.to_string()
-                        }
-                    }))]);
+            if self.official_thread_loads.remove(&key) {
+                if let Some(thread) = value.pointer("/result/thread") {
+                    let provider = thread.get("modelProvider").and_then(Value::as_str);
+                    if let (Some(BUILTIN_OPENAI_PROVIDER), Some(thread_id)) =
+                        (provider, thread.get("id").and_then(Value::as_str))
+                    {
+                        self.builtin_openai_threads.insert(thread_id.to_string());
+                    }
                 }
-                self.attestation.mark_initialized(plane);
-                let _ = self.attestation.flush();
-                return Ok(Vec::new());
             }
             if self.initialize_requests.remove(&key) && value.get("error").is_none() {
-                self.attestation.mark_initialized(plane);
+                self.attestation.mark_initialized();
                 let _ = self.attestation.flush();
             }
             if self.account_reads.remove(&key) {
@@ -1714,11 +1443,6 @@ impl BridgeState {
                 }
             }
             if let Some(pending) = self.pending_bindings.remove(&key) {
-                if pending.plane != plane {
-                    return Err(BridgeError::Protocol(
-                        "response came from wrong runtime".into(),
-                    ));
-                }
                 if value.get("error").is_none() {
                     let returned = response_thread_id(&value)?;
                     if let Some(expected) = pending.expected_thread_id.as_deref() {
@@ -1728,14 +1452,10 @@ impl BridgeState {
                             )));
                         }
                     }
-                    let digest = match plane {
-                        ExecutionPlane::OfficialCodex => &self.official_digest,
-                        ExecutionPlane::EnhancedCodex => &self.enhanced_digest,
-                    };
                     let binding = ThreadRuntimeBinding::new(
                         returned,
-                        plane,
-                        digest,
+                        ExecutionPlane::OfficialCodex,
+                        &self.official_digest,
                         pending.provider_id,
                         pending.model_id,
                         returned,
@@ -1771,11 +1491,7 @@ impl BridgeState {
         route_desktop_backend_to_relay(self.backend_relay.as_deref(), response);
     }
 
-    fn bind_spawned_agent_threads(
-        &mut self,
-        plane: ExecutionPlane,
-        notification: &Value,
-    ) -> Result<(), BridgeError> {
+    fn bind_spawned_agent_threads(&mut self, notification: &Value) -> Result<(), BridgeError> {
         let Some(params) = notification.get("params") else {
             return Ok(());
         };
@@ -1803,11 +1519,6 @@ impl BridgeState {
             let child_thread_id = required_string(thread, "id")?;
             let actual_provider = required_string(thread, "modelProvider")?;
             let parent = self.require_binding(parent_thread_id)?;
-            if parent.plane != plane {
-                return Err(BridgeError::Protocol(format!(
-                    "child thread {child_thread_id} was announced by the wrong runtime"
-                )));
-            }
             let expected_provider = self.child_provider_for_binding(&parent)?;
             // A parent Official loaded on the built-in table spawns its
             // children there too. Any other parent's child must match its route.
@@ -1890,11 +1601,6 @@ impl BridgeState {
             return Ok(());
         }
         let parent = self.require_binding(parent_thread_id)?;
-        if parent.plane != plane {
-            return Err(BridgeError::Protocol(format!(
-                "spawn lifecycle for thread {parent_thread_id} came from the wrong runtime"
-            )));
-        }
         let requested_model = item
             .get("model")
             .and_then(Value::as_str)
@@ -1932,7 +1638,7 @@ impl BridgeState {
         if let Some(route) = self.model_provider_map.resolve(&binding.model_id) {
             return Ok(route.child_provider_id.clone());
         }
-        Ok(plane_model_provider(binding.plane).to_string())
+        Ok(crate::codex::VELLUM_OFFICIAL_PROVIDER_NAME.to_string())
     }
 
     fn inherit_child_binding(
@@ -1952,45 +1658,6 @@ impl BridgeState {
         );
         self.store.insert_immutable(&child)?;
         Ok(())
-    }
-
-    /// `vellum/*` notifications are the Enhanced fork talking to Vellum, not to
-    /// Codex Desktop. They are recorded here and go no further.
-    fn absorb_vellum_notification(
-        &mut self,
-        plane: ExecutionPlane,
-        method: &str,
-        value: &Value,
-    ) -> Vec<BridgeAction> {
-        let params = value.get("params").cloned().unwrap_or(Value::Null);
-        if plane != ExecutionPlane::EnhancedCodex {
-            self.journal
-                .record_rejected(method, "only the Enhanced child may report enhanced state");
-            return Vec::new();
-        }
-        match method {
-            ENHANCED_IDENTITY_NOTIFICATION => match parse_enhanced_identity(&params) {
-                Ok(identity) => {
-                    self.journal.record_identity(&identity);
-                    self.attestation.set_enhanced_identity(identity);
-                    let _ = self.attestation.flush();
-                }
-                Err(reason) => self.journal.record_rejected(method, reason),
-            },
-            ENHANCED_EVENT_NOTIFICATION => match parse_enhanced_event(&params) {
-                Ok(event) => {
-                    if event.name == EnhancedEventKind::SessionFeaturesApplied.name() {
-                        self.attestation.record_session_features_applied();
-                    }
-                    self.journal.record_event(event);
-                }
-                Err(reason) => self.journal.record_rejected(method, reason),
-            },
-            _ => self
-                .journal
-                .record_rejected(method, "not part of the enhanced notification contract"),
-        }
-        Vec::new()
     }
 }
 
@@ -2155,80 +1822,6 @@ fn list_threads_of_both_vellum_providers(request: &mut Value) {
     }
 }
 
-/// Desktop now includes `thread_context`, which its Official core explicitly
-/// ignores. The pinned Enhanced core rejects that unknown field before loading
-/// any feature config. At the same thread RPC boundary, downgrade the known
-/// boolean-only features too. Do not disable Guardian, flatten arbitrary feature
-/// maps or discard active/future review settings.
-fn normalize_enhanced_guardian_config(plane: ExecutionPlane, request: &mut Value) {
-    if plane != ExecutionPlane::EnhancedCodex
-        || !matches!(
-            request.get("method").and_then(Value::as_str),
-            Some("thread/start" | "thread/resume" | "thread/fork")
-        )
-    {
-        return;
-    }
-    let Some(config) = request
-        .pointer_mut("/params/config")
-        .and_then(Value::as_object_mut)
-    else {
-        return;
-    };
-    normalize_enhanced_boolean_features(config);
-    config.remove("features.guardianv2.thread_context");
-    if let Some(guardian) = config
-        .get_mut("features.guardianv2")
-        .and_then(Value::as_object_mut)
-    {
-        guardian.remove("thread_context");
-    }
-    if let Some(guardian) = config
-        .get_mut("features")
-        .and_then(|features| features.get_mut("guardianv2"))
-        .and_then(Value::as_object_mut)
-    {
-        guardian.remove("thread_context");
-    }
-}
-
-// Desktop negotiates against Official's version. Enhanced 0.2.10 still
-// accepts only booleans for these features. Do not flatten arbitrary maps:
-// guardianv2 and multi_agent_v2 support structured configuration on both cores.
-const ENHANCED_BOOLEAN_FEATURES: &[&str] = &["async_compaction"];
-
-fn normalize_enhanced_boolean_features(config: &mut serde_json::Map<String, Value>) {
-    for feature in ENHANCED_BOOLEAN_FEATURES {
-        let key = format!("features.{feature}");
-        let prefix = format!("{key}.");
-        let direct_boolean = config.get(&key).is_some_and(Value::is_boolean);
-        let enabled = config
-            .get(&format!("{key}.enabled"))
-            .and_then(Value::as_bool);
-        config.retain(|name, _| !name.starts_with(&prefix));
-        if let Some(value) = config.get_mut(&key) {
-            if let Some(map) = value.as_object() {
-                *value = Value::Bool(map.get("enabled").and_then(Value::as_bool) == Some(true));
-            }
-        }
-        if let Some(value) = config
-            .get_mut("features")
-            .and_then(|features| features.get_mut(*feature))
-        {
-            if let Some(map) = value.as_object() {
-                *value = Value::Bool(map.get("enabled").and_then(Value::as_bool) == Some(true));
-            }
-        }
-        // A direct boolean is already valid: preserve it even if obsolete
-        // child keys coexist. Otherwise retain a boolean .enabled override.
-        if !direct_boolean {
-            if let Some(enabled) = enabled {
-                config.insert(key, Value::Bool(enabled));
-            }
-        }
-    }
-}
-
 fn find_thread_id(params: &Value) -> Option<&str> {
     params
         .get("threadId")
@@ -2283,19 +1876,15 @@ fn id_key(id: &Value) -> String {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
-    #[error("{plane:?} Codex executable is unavailable: {}", path.display())]
-    ExecutableUnavailable {
-        plane: ExecutionPlane,
-        path: PathBuf,
-    },
-    #[error("cannot start {plane:?} Codex from {}: {source}", path.display())]
+    #[error("Official Codex executable is unavailable: {}", path.display())]
+    ExecutableUnavailable { path: PathBuf },
+    #[error("cannot start Official Codex from {}: {source}", path.display())]
     Spawn {
-        plane: ExecutionPlane,
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("{0:?} Codex did not expose stdio pipes")]
-    MissingPipe(ExecutionPlane),
+    #[error("Official Codex did not expose stdio pipes")]
+    MissingPipe,
     #[error("delegated Codex command failed with exit code {0:?}")]
     DelegatedCommandFailed(Option<i32>),
     #[error("app-server protocol error: {0}")]
@@ -2306,8 +1895,8 @@ pub enum BridgeError {
     MissingRoutingAuthority,
     #[error("thread {0} has no immutable runtime binding")]
     UnboundThread(String),
-    #[error("{plane:?} Codex is not running; this request fails closed rather than falling back to the other runtime")]
-    RuntimeUnavailable { plane: ExecutionPlane },
+    #[error("Official Codex is not running; this request fails instead of waiting for an answer")]
+    RuntimeUnavailable,
     #[error("thread {thread_id} is bound to provider {bound}; switching to {requested} requires a new thread")]
     ProviderSwitchForbidden {
         thread_id: String,
@@ -2317,7 +1906,7 @@ pub enum BridgeError {
     #[error(transparent)]
     LaunchManifest(#[from] LaunchManifestError),
     #[error(transparent)]
-    Router(#[from] super::RouterError),
+    UntrustedProvider(#[from] super::UntrustedProvider),
     #[error(transparent)]
     Binding(#[from] super::BindingStoreError),
     #[error(transparent)]

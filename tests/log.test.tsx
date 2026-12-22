@@ -72,6 +72,40 @@ describe("Log runtime notices", () => {
     expect(raw.open).toBe(false);
   });
 
+  /* 總數九成以上是快取。不拆開的話，做事最多的那天看起來反而少。 */
+  it("breaks today's total into output, new input and cache", async () => {
+    const now = new Date();
+    const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
+      .map((part) => String(part).padStart(2, "0"))
+      .join("-");
+    const day = {
+      date: today,
+      tokens: 619_000_000,
+      outputTokens: 11_400_000,
+      cacheTokens: 604_000_000 as number | null,
+      profileTokens: 0,
+      requests: 5_362,
+    };
+    const reading = () =>
+      Array.from(document.querySelectorAll(".heat__read > div")).map((part) => part.textContent);
+    mockReadyLog({ entries: [], providers: [] });
+    apiMocks.getUsageActivity.mockResolvedValue({ ...emptyActivity, days: [day] });
+    render(<Log refreshVersion={0} onRefreshComplete={() => {}} />);
+    await waitFor(() =>
+      expect(reading()).toEqual(["今天619M", "輸出11.4M", "新輸入3.6M", "快取604M"]),
+    );
+
+    cleanup();
+    apiMocks.getUsageActivity.mockResolvedValue({
+      ...emptyActivity,
+      days: [{ ...day, cacheTokens: null }],
+    });
+    render(<Log refreshVersion={0} onRefreshComplete={() => {}} />);
+    await waitFor(() =>
+      expect(reading()).toEqual(["今天619M", "輸出11.4M", "輸入（含快取）607.6M"]),
+    );
+  });
+
   /* 這張卡回答的是「誰吃掉我的量」。以下三件事只要壞一件，它就答錯：
      順序、分母、以及尾巴收不收。 */
   it("ranks providers by share and makes the shares add up", async () => {

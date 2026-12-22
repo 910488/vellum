@@ -1,13 +1,12 @@
 use crate::error::{AppError, AppResult};
 use crate::model::{
     CompactionLogEntry, ProviderUsage, RequestLog, RequestLogEntry, RequestLogRouteOption,
-    ReviewProviderStat, ReviewStats, RouteTelemetry, SubagentLinkConfidence, SubagentLogEntry,
-    SubagentRun, SubagentRunState,
+    RouteTelemetry, SubagentLinkConfidence, SubagentLogEntry, SubagentRun, SubagentRunState,
 };
-use crate::review::AUTO_REVIEW_MODEL;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use vellum_proxy_runtime::AUTO_REVIEW_MODEL;
 
 /// Request rows kept for the log screen. Older rows leave their counts behind
 /// in `request_usage_daily`, so totals and the activity heatmap do not reset.
@@ -22,28 +21,18 @@ const ROLL_STEP_ROWS: i64 = 1_000;
 
 /// Every request ever counted: rows still in the log, plus what rolled out of it.
 /// A row is in exactly one of the two, so summing across them cannot double count.
+/// `cache_tokens` is the part of the input read from or written to a prompt
+/// cache. It is NULL where that was not recorded, never zero.
 const USAGE_TOTALS_CTE: &str = "WITH usage_totals AS (
     SELECT date(created_at, 'unixepoch', 'localtime') AS day, route_id, provider,
            1 AS requests, (status >= 400) AS failed_requests,
-           input_tokens, output_tokens, duration_ms AS longest_ms
+           input_tokens, output_tokens, duration_ms AS longest_ms,
+           cached_input_tokens + cache_write_tokens AS cache_tokens
     FROM request_usage
     UNION ALL
     SELECT day, route_id, provider, requests, failed_requests,
-           input_tokens, output_tokens, longest_ms
+           input_tokens, output_tokens, longest_ms, cache_tokens
     FROM request_usage_daily
-)";
-
-/// Review traffic still in the log plus what rolled out of it. Binds ?1 to the
-/// auto-review model name.
-const REVIEW_ROWS_CTE: &str = "WITH review_rows AS (
-    SELECT id, route_id, provider, model, status, review_run_id, review_role,
-           review_reason, created_at
-    FROM request_usage
-    WHERE review_run_id IS NOT NULL OR lower(model) = lower(?1)
-    UNION ALL
-    SELECT id, route_id, provider, model, status, review_run_id, review_role,
-           review_reason, created_at
-    FROM review_usage_archive
 )";
 
 /// One page of the request log. Event lists stay independently capped so
@@ -79,16 +68,16 @@ pub struct UsageRecord {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
+    /// Input written to the prompt cache, also part of `input_tokens`. Only
+    /// Anthropic reports it; elsewhere it stays 0.
+    pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
     pub tool_calls: u64,
     pub compaction_tokens: u64,
-    pub review_tokens: u64,
     pub status: u16,
     pub error: Option<String>,
     pub duration_ms: u64,
     pub first_byte_ms: Option<u64>,
-    pub review_run_id: Option<String>,
-    pub review_role: Option<String>,
     pub review_reason: Option<String>,
     pub request_id: Option<String>,
     pub connection_id: Option<String>,
@@ -157,6 +146,10 @@ pub struct LocalUsageDay {
     pub route_id: String,
     pub provider: String,
     pub tokens: u64,
+    pub output_tokens: u64,
+    /// Cached part of the input; `None` when any request of that day was
+    /// counted before Vellum recorded it.
+    pub cache_tokens: Option<u64>,
     pub requests: u64,
 }
 
@@ -531,13 +524,11 @@ impl UsageStore {
             .map_err(|error| AppError::Message(format!("無法建立使用統計表：{error}")))?;
         for migration in [
             "ALTER TABLE request_usage ADD COLUMN review_run_id TEXT",
-            "ALTER TABLE request_usage ADD COLUMN review_role TEXT",
             "ALTER TABLE request_usage ADD COLUMN review_reason TEXT",
             "ALTER TABLE request_usage ADD COLUMN cached_input_tokens INTEGER",
             "ALTER TABLE request_usage ADD COLUMN reasoning_tokens INTEGER",
             "ALTER TABLE request_usage ADD COLUMN tool_calls INTEGER",
             "ALTER TABLE request_usage ADD COLUMN compaction_tokens INTEGER",
-            "ALTER TABLE request_usage ADD COLUMN review_tokens INTEGER",
             "ALTER TABLE request_usage ADD COLUMN request_id TEXT",
             "ALTER TABLE request_usage ADD COLUMN connection_id TEXT",
             "ALTER TABLE request_usage ADD COLUMN conversation_identity TEXT",
@@ -559,17 +550,11 @@ impl UsageStore {
             "ALTER TABLE request_usage ADD COLUMN upstream_attempted INTEGER",
             "ALTER TABLE request_usage ADD COLUMN retry_after INTEGER",
             "ALTER TABLE request_usage ADD COLUMN agent_attribution_json TEXT",
+            "ALTER TABLE request_usage ADD COLUMN cache_write_tokens INTEGER",
         ] {
             // Duplicate-column means the migration was already applied.
             let _ = connection.execute(migration, []);
         }
-        connection
-            .execute(
-                "CREATE INDEX IF NOT EXISTS ix_usage_review_run
-                   ON request_usage(review_run_id, id)",
-                [],
-            )
-            .map_err(|error| AppError::Message(format!("create review usage index: {error}")))?;
         connection
             .execute(
                 "CREATE INDEX IF NOT EXISTS ix_usage_connection
@@ -601,19 +586,16 @@ impl UsageStore {
                  );
                  CREATE INDEX IF NOT EXISTS ix_usage_route_tail
                    ON request_usage_route_tail(route_id, id);
-                 CREATE TABLE IF NOT EXISTS review_usage_archive (
-                    id            INTEGER PRIMARY KEY,
-                    route_id      TEXT NOT NULL,
-                    provider      TEXT NOT NULL,
-                    model         TEXT NOT NULL,
-                    status        INTEGER NOT NULL,
-                    review_run_id TEXT,
-                    review_role   TEXT,
-                    review_reason TEXT,
-                    created_at    INTEGER NOT NULL
-                 );",
+                 DROP INDEX IF EXISTS ix_usage_review_run;
+                 DROP TABLE IF EXISTS review_usage_archive;",
             )
             .map_err(|error| AppError::Message(format!("create usage rollups: {error}")))?;
+        // Days rolled up before this column keep NULL: their cached share is
+        // gone. Duplicate-column means the migration was already applied.
+        let _ = connection.execute(
+            "ALTER TABLE request_usage_daily ADD COLUMN cache_tokens INTEGER",
+            [],
+        );
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -681,10 +663,12 @@ impl UsageStore {
             .execute(
                 "INSERT INTO request_usage_daily
                    (day, route_id, provider, requests, failed_requests,
-                    input_tokens, output_tokens, longest_ms)
+                    input_tokens, output_tokens, longest_ms, cache_tokens)
                  SELECT date(created_at, 'unixepoch', 'localtime'), route_id, provider,
                         COUNT(*), SUM(status >= 400),
-                        SUM(input_tokens), SUM(output_tokens), MAX(duration_ms)
+                        SUM(input_tokens), SUM(output_tokens), MAX(duration_ms),
+                        CASE WHEN COUNT(*) = COUNT(cached_input_tokens + cache_write_tokens)
+                             THEN SUM(cached_input_tokens + cache_write_tokens) END
                  FROM request_usage
                  WHERE id <= ?1
                  GROUP BY 1, 2, 3
@@ -693,7 +677,8 @@ impl UsageStore {
                     failed_requests = failed_requests + excluded.failed_requests,
                     input_tokens = input_tokens + excluded.input_tokens,
                     output_tokens = output_tokens + excluded.output_tokens,
-                    longest_ms = MAX(longest_ms, excluded.longest_ms)",
+                    longest_ms = MAX(longest_ms, excluded.longest_ms),
+                    cache_tokens = cache_tokens + excluded.cache_tokens",
                 [cut],
             )
             .map_err(fail)?;
@@ -726,19 +711,6 @@ impl UsageStore {
                     WHERE position > ?1
                  )",
                 [ROUTE_TAIL_ROWS],
-            )
-            .map_err(fail)?;
-        transaction
-            .execute(
-                "INSERT INTO review_usage_archive
-                   (id, route_id, provider, model, status, review_run_id,
-                    review_role, review_reason, created_at)
-                 SELECT id, route_id, provider, model, status, review_run_id,
-                        review_role, review_reason, created_at
-                 FROM request_usage
-                 WHERE id <= ?1
-                   AND (review_run_id IS NOT NULL OR lower(model) = lower(?2))",
-                params![cut, AUTO_REVIEW_MODEL],
             )
             .map_err(fail)?;
         let rolled = transaction
@@ -783,8 +755,8 @@ impl UsageStore {
                 "INSERT INTO request_usage
                    (route_id, provider, model, input_tokens, output_tokens,
                     cached_input_tokens, reasoning_tokens, tool_calls,
-                    compaction_tokens, review_tokens, status, error,
-                    duration_ms, first_byte_ms, review_run_id, review_role,
+                    compaction_tokens, status, error,
+                    duration_ms, first_byte_ms,
                     review_reason, request_id, connection_id,
                     conversation_identity, first_event_ms,
                     first_downstream_frame_ms, outcome, error_category,
@@ -793,11 +765,11 @@ impl UsageStore {
                     reasoning_delta_count, control_account_hash,
                     execution_account_hash, selection_revision, auth_mode,
                     provider_profile, upstream_attempted, retry_after,
-                    agent_attribution_json)
+                    agent_attribution_json, cache_write_tokens)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                          ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                          ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                         ?33, ?34, ?35, ?36, ?37, ?38)",
+                         ?33, ?34, ?35, ?36)",
                 params![
                     value.route_id,
                     value.provider,
@@ -808,13 +780,10 @@ impl UsageStore {
                     value.reasoning_tokens,
                     value.tool_calls,
                     value.compaction_tokens,
-                    value.review_tokens,
                     value.status,
                     value.error,
                     value.duration_ms,
                     value.first_byte_ms,
-                    value.review_run_id,
-                    value.review_role,
                     value.review_reason,
                     value.request_id,
                     value.connection_id,
@@ -836,7 +805,8 @@ impl UsageStore {
                     value.provider_profile,
                     value.upstream_attempted.map(i64::from),
                     value.retry_after.map(|value| value as i64),
-                    agent_attribution_json
+                    agent_attribution_json,
+                    value.cache_write_tokens
                 ],
             )
             .map_err(|error| AppError::Message(format!("寫入使用統計失敗：{error}")))?;
@@ -1012,12 +982,6 @@ impl UsageStore {
                 [cutoff],
             )
             .map_err(|error| AppError::Message(format!("evict route tail: {error}")))?;
-        connection
-            .execute(
-                "DELETE FROM review_usage_archive WHERE created_at < unixepoch() - ?1",
-                [cutoff],
-            )
-            .map_err(|error| AppError::Message(format!("evict review archive: {error}")))?;
         // Bounded payload guard: keep the newest 100_000 diagnostic rows. The
         // T1 summary is ~1-3 KB, so this is comfortably below the 64 MB target
         // while still preserving a large diagnostic window.
@@ -1276,100 +1240,6 @@ impl UsageStore {
                 "read latest successful route telemetry: {error}"
             ))),
         }
-    }
-
-    pub fn review_stats(&self) -> AppResult<ReviewStats> {
-        let connection = self.connection.lock().expect("usage db poisoned");
-        let (total_runs, fallback_runs) = connection
-            .query_row(
-                &format!(
-                    "{REVIEW_ROWS_CTE}
-                     SELECT COUNT(DISTINCT CASE
-                              WHEN review_run_id IS NOT NULL THEN review_run_id
-                              ELSE 'legacy-review-' || id END),
-                            COUNT(DISTINCT CASE
-                              WHEN review_role = 'fallback' AND status < 400
-                              THEN COALESCE(review_run_id, 'legacy-review-' || id) END)
-                     FROM review_rows"
-                ),
-                [AUTO_REVIEW_MODEL],
-                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
-            )
-            .map_err(|error| AppError::Message(format!("read review totals: {error}")))?;
-
-        let mut statement = connection
-            .prepare(&format!(
-                "{REVIEW_ROWS_CTE}
-                 SELECT route_id, MIN(provider), model,
-                        SUM(CASE WHEN COALESCE(review_role, 'primary') = 'primary'
-                                      AND status < 400 THEN 1 ELSE 0 END),
-                        SUM(CASE WHEN review_role = 'fallback' AND status < 400 THEN 1 ELSE 0 END),
-                        SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),
-                        MAX(created_at)
-                 FROM review_rows
-                 GROUP BY route_id, model
-                 ORDER BY MAX(created_at) DESC"
-            ))
-            .map_err(|error| AppError::Message(format!("prepare review stats: {error}")))?;
-        let providers = statement
-            .query_map([AUTO_REVIEW_MODEL], |row| {
-                Ok(ReviewProviderStat {
-                    route_id: row.get(0)?,
-                    provider: row.get(1)?,
-                    model: row.get(2)?,
-                    primary_runs: row.get(3)?,
-                    fallback_runs: row.get(4)?,
-                    failed_runs: row.get(5)?,
-                    last_used_at: row.get(6)?,
-                })
-            })
-            .map_err(|error| AppError::Message(format!("read review stats: {error}")))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| AppError::Message(format!("decode review stats: {error}")))?;
-        drop(statement);
-
-        let active = connection.query_row(
-            &format!(
-                "{REVIEW_ROWS_CTE}
-                 SELECT route_id, model, review_role, review_reason
-                 FROM review_rows
-                 ORDER BY id DESC
-                 LIMIT 1"
-            ),
-            [AUTO_REVIEW_MODEL],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
-        );
-        let (active_route_id, active_model, active_is_fallback, active_reason) = match active {
-            Ok((route_id, model, role, reason)) => (
-                Some(route_id),
-                Some(model),
-                role.as_deref() == Some("fallback"),
-                reason,
-            ),
-            Err(rusqlite::Error::QueryReturnedNoRows) => (None, None, false, None),
-            Err(error) => {
-                return Err(AppError::Message(format!(
-                    "read active review provider: {error}"
-                )))
-            }
-        };
-
-        Ok(ReviewStats {
-            total_runs,
-            fallback_runs,
-            providers,
-            active_route_id,
-            active_model,
-            active_is_fallback,
-            active_reason,
-        })
     }
 
     pub fn request_log(&self, limit: u32) -> AppResult<RequestLog> {
@@ -2496,7 +2366,9 @@ impl UsageStore {
             .prepare(&format!(
                 "{USAGE_TOTALS_CTE}
                  SELECT day, route_id, MIN(provider),
-                        COALESCE(SUM(input_tokens + output_tokens), 0), SUM(requests)
+                        COALESCE(SUM(input_tokens + output_tokens), 0), SUM(requests),
+                        COALESCE(SUM(output_tokens), 0),
+                        CASE WHEN COUNT(*) = COUNT(cache_tokens) THEN SUM(cache_tokens) END
                  FROM usage_totals
                  GROUP BY day, route_id
                  ORDER BY 1 ASC"
@@ -2510,6 +2382,8 @@ impl UsageStore {
                     provider: row.get(2)?,
                     tokens: row.get(3)?,
                     requests: row.get(4)?,
+                    output_tokens: row.get(5)?,
+                    cache_tokens: row.get(6)?,
                 })
             })
             .map_err(|error| AppError::Message(format!("read usage activity: {error}")))?
@@ -2761,9 +2635,6 @@ mod tests {
                 error: None,
                 duration_ms: 20,
                 first_byte_ms: Some(4),
-                review_run_id: None,
-                review_role: None,
-                review_reason: None,
                 ..Default::default()
             })
             .unwrap();
@@ -2916,39 +2787,6 @@ mod tests {
     }
 
     #[test]
-    fn review_totals_survive_the_log_rolling_past_them() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = UsageStore::open(temp.path().join("usage.sqlite3")).unwrap();
-        insert_rows(&store, 3, "reviewer", AUTO_REVIEW_MODEL, "unixepoch()");
-        store
-            .record(&UsageRecord {
-                review_run_id: Some("run-1".into()),
-                review_role: Some("fallback".into()),
-                ..usage_row("reviewer", 200, 1, 20)
-            })
-            .unwrap();
-        let before = store.review_stats().unwrap();
-        assert_eq!(before.total_runs, 4);
-        assert_eq!(before.fallback_runs, 1);
-
-        insert_rows(
-            &store,
-            REQUEST_LOG_RETAINED_ROWS,
-            "busy",
-            "glm",
-            "unixepoch()",
-        );
-        store.record(&usage_row("busy", 200, 10, 20)).unwrap();
-        assert_eq!(i64::from(logged_rows(&store)), REQUEST_LOG_RETAINED_ROWS);
-
-        let after = store.review_stats().unwrap();
-        assert_eq!(after.total_runs, 4);
-        assert_eq!(after.fallback_runs, 1);
-        assert_eq!(after.providers.len(), before.providers.len());
-        assert_eq!(after.active_route_id.as_deref(), Some("reviewer"));
-    }
-
-    #[test]
     fn subagent_runs_older_than_the_log_are_not_reported_as_failed() {
         let temp = tempfile::tempdir().unwrap();
         let store = UsageStore::open(temp.path().join("usage.sqlite3")).unwrap();
@@ -3028,7 +2866,6 @@ mod tests {
             "request_usage",
             "request_usage_daily",
             "request_usage_route_tail",
-            "review_usage_archive",
         ] {
             let left: i64 = connection
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -3996,9 +3833,6 @@ mod tests {
                     error: None,
                     duration_ms: 10,
                     first_byte_ms: None,
-                    review_run_id: None,
-                    review_role: None,
-                    review_reason: None,
                     ..Default::default()
                 })
                 .unwrap();
@@ -4012,15 +3846,22 @@ mod tests {
     fn latest_successful_route_ignores_failures_and_auto_review_traffic() {
         let temp = tempfile::tempdir().unwrap();
         let store = UsageStore::open(temp.path().join("usage.sqlite3")).unwrap();
-        for (route_id, provider, model, status, review_run_id) in [
-            ("weikuwu", "weikuwu", "GLM-5.2", 200, None),
-            ("grok-cli", "Grok Build", "grok-4.5", 500, None),
+        for (route_id, provider, model, status, written_by_old_reviewer) in [
+            ("weikuwu", "weikuwu", "GLM-5.2", 200, false),
+            ("grok-cli", "Grok Build", "grok-4.5", 500, false),
+            (
+                "openai",
+                crate::state::OFFICIAL_ROUTE_NAME,
+                AUTO_REVIEW_MODEL,
+                200,
+                false,
+            ),
             (
                 "openai",
                 crate::state::OFFICIAL_ROUTE_NAME,
                 "gpt-5.4-mini",
                 200,
-                Some("review-1"),
+                true,
             ),
         ] {
             store
@@ -4034,12 +3875,21 @@ mod tests {
                     error: (status >= 400).then(|| "upstream failed".into()),
                     duration_ms: 10,
                     first_byte_ms: None,
-                    review_run_id: review_run_id.map(str::to_string),
-                    review_role: review_run_id.map(|_| "primary".into()),
-                    review_reason: None,
                     ..Default::default()
                 })
                 .unwrap();
+            if written_by_old_reviewer {
+                store
+                    .connection
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE request_usage SET review_run_id = 'review-1'
+                         WHERE id = (SELECT MAX(id) FROM request_usage)",
+                        [],
+                    )
+                    .unwrap();
+            }
         }
 
         let telemetry = store.latest_successful_route().unwrap().unwrap();
@@ -4070,9 +3920,6 @@ mod tests {
                     error: None,
                     duration_ms: 10,
                     first_byte_ms: None,
-                    review_run_id: None,
-                    review_role: None,
-                    review_reason: None,
                     ..Default::default()
                 })
                 .unwrap();
@@ -4086,6 +3933,41 @@ mod tests {
         // 同一天的兩筆也不能因為名稱不同就拆成兩列。
         assert_eq!(activity.days.len(), 1);
         assert_eq!(activity.days[0].tokens, 1_500);
+    }
+
+    #[test]
+    fn the_cached_share_survives_the_rollover_and_is_unknown_not_zero_before_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::open(temp.path().join("usage.sqlite3")).unwrap();
+        let row = |route: &str| UsageRecord {
+            cached_input_tokens: 700,
+            cache_write_tokens: 50,
+            ..usage_row(route, 200, 800, 20)
+        };
+        // `mixed` also holds a request from before the column existed.
+        store.record(&row("split")).unwrap();
+        store.record(&row("mixed")).unwrap();
+        insert_rows(&store, 1, "mixed", "glm", "unixepoch()");
+        for _ in 0..REQUEST_LOG_RETAINED_ROWS {
+            store.record(&row("split")).unwrap();
+        }
+        store.record(&row("mixed")).unwrap();
+
+        let activity = store.activity(&[]).unwrap();
+        let day = |route: &str| {
+            activity
+                .days
+                .iter()
+                .find(|day| day.route_id == route)
+                .unwrap()
+        };
+        let requests = REQUEST_LOG_RETAINED_ROWS as u64 + 1;
+        assert_eq!(day("split").requests, requests);
+        assert_eq!(day("split").tokens, requests * 802);
+        assert_eq!(day("split").output_tokens, requests * 2);
+        assert_eq!(day("split").cache_tokens, Some(requests * 750));
+        assert_eq!(day("mixed").output_tokens, 6);
+        assert_eq!(day("mixed").cache_tokens, None);
     }
 
     #[test]
@@ -4108,9 +3990,6 @@ mod tests {
                     error: None,
                     duration_ms: duration,
                     first_byte_ms: None,
-                    review_run_id: None,
-                    review_role: None,
-                    review_reason: None,
                     ..Default::default()
                 })
                 .unwrap();
@@ -4122,75 +4001,5 @@ mod tests {
         assert_eq!(activity.providers[0].tokens, 900);
         assert_eq!(activity.days.iter().map(|day| day.tokens).sum::<u64>(), 900);
         assert_eq!(activity.longest_request_ms, 250);
-    }
-
-    #[test]
-    fn review_stats_count_logical_runs_and_fallback_provider() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = UsageStore::open(temp.path().join("usage.sqlite3")).unwrap();
-        for (route_id, provider, model, status, role, reason) in [
-            ("grok-cli", "Grok Build", "grok-4.5", 429, "primary", None),
-            (
-                "openai",
-                "OpenAI Official",
-                "gpt-5.4-mini",
-                200,
-                "fallback",
-                Some("Grok Build unavailable (HTTP 429)"),
-            ),
-        ] {
-            store
-                .record(&UsageRecord {
-                    route_id: route_id.into(),
-                    provider: provider.into(),
-                    model: model.into(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    status,
-                    error: (status >= 400).then(|| "quota".into()),
-                    duration_ms: 10,
-                    first_byte_ms: None,
-                    review_run_id: Some("review-1".into()),
-                    review_role: Some(role.into()),
-                    review_reason: reason.map(str::to_string),
-                    ..Default::default()
-                })
-                .unwrap();
-        }
-        let stats = store.review_stats().unwrap();
-        assert_eq!(stats.total_runs, 1);
-        assert_eq!(stats.fallback_runs, 1);
-        assert_eq!(stats.active_route_id.as_deref(), Some("openai"));
-        assert!(stats.active_is_fallback);
-        assert_eq!(stats.providers.len(), 2);
-    }
-
-    #[test]
-    fn review_stats_include_legacy_codex_auto_review_requests() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = UsageStore::open(temp.path().join("usage.sqlite3")).unwrap();
-        store
-            .record(&UsageRecord {
-                route_id: "openai".into(),
-                provider: "OpenAI Official".into(),
-                model: AUTO_REVIEW_MODEL.into(),
-                input_tokens: 100,
-                output_tokens: 12,
-                status: 200,
-                error: None,
-                duration_ms: 10,
-                first_byte_ms: None,
-                review_run_id: None,
-                review_role: None,
-                review_reason: None,
-                ..Default::default()
-            })
-            .unwrap();
-
-        let stats = store.review_stats().unwrap();
-        assert_eq!(stats.total_runs, 1);
-        assert_eq!(stats.providers.len(), 1);
-        assert_eq!(stats.providers[0].primary_runs, 1);
-        assert_eq!(stats.active_model.as_deref(), Some(AUTO_REVIEW_MODEL));
     }
 }

@@ -60,51 +60,6 @@ export function orderSessions(
   });
 }
 
-/**
- * 這個工作階段算不算 Enhanced core 的。
- *
- * 判定只寫在這裡一個地方：後端補上 `core` 欄位之前，每一筆都是 null，
- * 這時候寧可全部顯示也不要顯示成空的 —— 空清單會被讀成「沒有在跑」，
- * 那是一句假話。等後端開始標記，官方 core 的就會自己退場。
- * 要收緊成「只認 enhanced」，改這一行就好。
- */
-export function isEnhancedCoreSession(session: SessionStatus): boolean {
-  return session.core !== "official";
-}
-
-
-/**
- * 照「最近動過」排序，剛剛才動的在最前面。
- *
- * 清單只放前幾個，所以排序決定了誰進得去。用「最近動過」而不是「離門檻多近」：
- * 你回到這一頁，是為了看剛才在做的那個對話，不是為了看某個放著三天、剛好快滿
- * 的對話。壓力沒有被丟掉 —— 它畫在每一列上，只是不再決定順序。
- */
-export function orderByRecency(sessions: SessionStatus[]): SessionStatus[] {
-  return [...sessions].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-}
-
-/**
- * 清單的搜尋。比對的是這個對話的**標題**。
- *
- * 標題才是使用者認得一個對話的方式。把 Provider 與模型也丟進去比對聽起來
- * 更寬鬆，實際上更難用 —— 打「grok」會把每一個跑在 Grok 上的對話都撈出來，
- * 而你要找的是你命名過的那一個。
- *
- * 比對完整的 `session.label`，不是 {@link sessionLabel} 的結果：畫面上截短成
- * 16 個字的名字，搜尋時不該跟著被截短。空白切開後每一段都要命中（AND）。
- */
-export function matchesSessionQuery(session: SessionStatus, query: string): boolean {
-  const terms = query
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (!terms.length) return true;
-  const haystack = (session.label ?? "").toLowerCase();
-  return terms.every((term) => haystack.includes(term));
-}
-
 /** 顯示名稱。沒有標題時使用呼叫端提供的本地化文字，不顯示內部 session id。 */
 export function sessionLabel(session: SessionStatus, untitled: string): string {
   const label = session.label?.trim();

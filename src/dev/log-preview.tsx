@@ -108,9 +108,16 @@ function usageActivity(scene: Scene): UsageActivity {
     const date = new Date(Date.now() - (364 - index) * 86_400_000);
     const iso = date.toISOString().slice(0, 10);
     const quiet = scene === "quiet" || index % 9 === 0;
+    const tokens =
+      scene === "empty" ? 0 : quiet ? (index * 31) % 9_000 : 40_000 + ((index * 7919) % 380_000);
+    /* 真實比例：輸出約 2%，輸入九成以上是快取；一個月前還沒記快取。 */
+    const outputTokens = Math.round(tokens * 0.02);
     return {
       date: iso,
-      tokens: scene === "empty" ? 0 : quiet ? (index * 31) % 9_000 : 40_000 + ((index * 7919) % 380_000),
+      tokens,
+      outputTokens,
+      cacheTokens: index < 335 ? null : Math.round((tokens - outputTokens) * 0.97),
+      profileTokens: 0,
       requests: scene === "empty" ? 0 : quiet ? 2 : 20 + (index % 60),
     };
   });

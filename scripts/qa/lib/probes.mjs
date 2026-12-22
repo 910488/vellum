@@ -33,20 +33,6 @@ export async function probeDesktop(outDir) {
   };
 }
 
-export async function probeDocker(outDir) {
-  const logPath = path.join(outDir, "launcher-remote.log");
-  mkdirSync(outDir, { recursive: true });
-  const result = await runProcess(["docker", "info"], { timeoutMs: 30_000 });
-  writeFileSync(logPath, `${result.stdout}\n${result.stderr}`, "utf8");
-  return {
-    ok: result.code === 0,
-    reason: result.code === 0 ? "docker-ok" : "docker-unavailable",
-    logPath,
-    stdout: result.stdout,
-    stderr: result.stderr,
-  };
-}
-
 export function probeLiveCredentials(env = process.env) {
   const enabled = env.VELLUM_QA_LIVE === "1" || env.VELLUM_QA_LIVE === "true";
   const keys = [

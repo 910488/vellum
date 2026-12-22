@@ -121,10 +121,6 @@ pub enum RuntimeError {
     #[error("tool loop limit exceeded: {0}")]
     ToolLoopLimit(String),
 
-    /// Auto Review / Guardian failed.
-    #[error("review error: {0}")]
-    Review(String),
-
     /// The proxy is draining and is not admitting new requests.
     #[error("proxy is draining: {0}")]
     LifecycleDraining(String),
@@ -165,19 +161,6 @@ pub enum RuntimeError {
     /// only the header-open await is bounded here) or a refused connection.
     #[error("upstream did not open response headers in time: {0}")]
     StreamOpenTimeout(String),
-
-    /// A Guardian review attempt (primary or fallback) did not produce a
-    /// complete, valid assessment within its bounded attempt deadline.
-    /// Distinct from [`Self::StreamOpenTimeout`], which only bounds the
-    /// header-open phase: this covers *any* point an attempt can stall —
-    /// before headers, after headers with no body, mid-body on a partial
-    /// delta, or fully buffered but past the deadline — because a Guardian
-    /// attempt is not "done" until a valid assessment is in hand, not merely
-    /// once bytes start arriving. Eligible for Failover fallback (see
-    /// `review_failure_allows_fallback`), unlike a genuine content/protocol
-    /// failure on a *completed* attempt.
-    #[error("guardian review attempt did not complete in time: {0}")]
-    ReviewAttemptTimeout(String),
 }
 
 impl RuntimeError {
@@ -201,14 +184,12 @@ impl RuntimeError {
             Self::History(_) => "history",
             Self::Search(_) => "search",
             Self::ToolLoopLimit(_) => "tool_loop_limit",
-            Self::Review(_) => "review",
             Self::LifecycleDraining(_) => "lifecycle_draining",
             Self::ProxyStopped(_) => "proxy_stopped",
             Self::UnsupportedMedia(_) => "unsupported_media",
             Self::ResourceExhausted(_) => "resource_exhausted",
             Self::Internal(_) => "internal",
             Self::StreamOpenTimeout(_) => "stream_open_timeout",
-            Self::ReviewAttemptTimeout(_) => "review_attempt_timeout",
         }
     }
 
@@ -235,14 +216,10 @@ impl RuntimeError {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::ProviderProtocol(_) => StatusCode::BAD_GATEWAY,
-            Self::Continuation(_)
-            | Self::Compaction(_)
-            | Self::History(_)
-            | Self::Search(_)
-            | Self::Review(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::StreamOpenTimeout(_) | Self::ReviewAttemptTimeout(_) => {
-                StatusCode::GATEWAY_TIMEOUT
+            Self::Continuation(_) | Self::Compaction(_) | Self::History(_) | Self::Search(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
             }
+            Self::StreamOpenTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
         }
     }
 
@@ -413,14 +390,12 @@ mod tests {
             RuntimeError::History("h".into()),
             RuntimeError::Search("s".into()),
             RuntimeError::ToolLoopLimit("web_search".into()),
-            RuntimeError::Review("r".into()),
             RuntimeError::LifecycleDraining("d".into()),
             RuntimeError::ProxyStopped("user stopped proxy".into()),
             RuntimeError::UnsupportedMedia("gzip".into()),
             RuntimeError::ResourceExhausted("http_requests".into()),
             RuntimeError::Internal("i".into()),
             RuntimeError::StreamOpenTimeout("30s".into()),
-            RuntimeError::ReviewAttemptTimeout("30s".into()),
         ]
     }
 

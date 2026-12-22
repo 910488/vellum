@@ -132,21 +132,6 @@ pub fn build_investigation_runtime_input_with_usage(
     )
 }
 
-/// Same builder, with an explicit prior ledger for replay / restart traces.
-pub fn build_investigation_runtime_input_seeded(
-    raw_items: &[Value],
-    occurrence_ids: Option<&[String]>,
-    prior_state: Option<&InvestigationState>,
-) -> InvestigationRuntimeInput {
-    build_investigation_runtime_input_seeded_with_usage(
-        raw_items,
-        occurrence_ids,
-        prior_state,
-        None,
-        None,
-    )
-}
-
 /// Core builder supporting explicit prior ledger and completed request usage tracking.
 pub fn build_investigation_runtime_input_seeded_with_usage(
     raw_items: &[Value],

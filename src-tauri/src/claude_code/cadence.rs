@@ -126,6 +126,12 @@ fn recent_trigger_delay(recent: &HashMap<String, i64>, id: &str) -> Option<Durat
         .then(|| Duration::from_secs((RECENT_TRIGGER_COOLDOWN_SECS - elapsed).max(1) as u64))
 }
 
+/// The usage endpoint can take minutes to show a window that just started, so
+/// read it again soon. The full cooldown only holds back a second trigger.
+fn observe_again_in(cooldown: Option<Duration>) -> Duration {
+    cooldown.map_or(VERIFY_RETRY_DELAY, |left| left.min(VERIFY_RETRY_DELAY))
+}
+
 async fn inspect(
     accounts: &CodeAccounts,
     id: &str,
@@ -162,7 +168,7 @@ async fn inspect(
             "[ClaudeCode] five_hour event=awaiting_observation account={tag} cooldown_seconds={}",
             delay.as_secs()
         );
-        return delay;
+        return observe_again_in(Some(delay));
     }
     log::info!(
         "[ClaudeCode] five_hour event=trigger_start account={tag} reason={reason} model={TRIGGER_MODEL}"
@@ -184,10 +190,10 @@ async fn inspect(
             delay_until(due_at, chrono::Utc::now().timestamp())
         }
         outcome => {
-            log::warn!(
+            log::info!(
                 "[ClaudeCode] five_hour event=trigger_unverified account={tag} observed={outcome:?}"
             );
-            recent_trigger_delay(recent, id).unwrap_or(VERIFY_RETRY_DELAY)
+            observe_again_in(recent_trigger_delay(recent, id))
         }
     }
 }
@@ -433,6 +439,14 @@ mod tests {
         assert!(reset_moves_with_clock(10_000, 10_003, 5_000, 5_004));
         assert!(!reset_moves_with_clock(10_000, 10_000, 5_000, 5_004));
         assert!(!reset_moves_with_clock(10_000, 10_001, 5_000, 5_004));
+    }
+
+    #[test]
+    fn a_started_window_is_read_again_before_the_trigger_cooldown_ends() {
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        assert_eq!(observe_again_in(Some(minutes(14))), VERIFY_RETRY_DELAY);
+        assert_eq!(observe_again_in(Some(minutes(1))), minutes(1));
+        assert_eq!(observe_again_in(None), VERIFY_RETRY_DELAY);
     }
 
     #[test]

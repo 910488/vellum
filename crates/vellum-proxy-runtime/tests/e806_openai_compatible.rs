@@ -87,10 +87,6 @@ impl RouteCatalog for FixedCatalog {
             .cloned()
             .map(|route| ResolvedRoute { route })
     }
-
-    fn resolve_review_model(&self, catalog_id: &str) -> Option<ResolvedRoute> {
-        self.resolve_model(catalog_id)
-    }
 }
 
 /// A transport that records every upstream request and answers from a script
@@ -143,9 +139,6 @@ fn request(body: Value) -> RuntimeRequest {
         metadata: RequestMetadata {
             request_id: "req-e806-test".into(),
             received_at_ms: 0,
-            review_run_id: None,
-            review_role: None,
-            primary_failure_reason: None,
             connection_id: None,
             ..Default::default()
         },

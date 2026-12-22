@@ -1,6 +1,4 @@
 mod artifacts;
-pub mod enhanced_gate;
-mod enhanced_mvp;
 mod events;
 mod gateway;
 pub mod live;
@@ -330,9 +328,6 @@ pub async fn run_cli() -> AppResult<()> {
                 println!("LIVE {}", path.display());
             }
         }
-        "enhanced-mvp-fixtures" => enhanced_mvp::run(args).await?,
-        "enhanced-integration-gate" => enhanced_gate::run(args).await?,
-        "enhanced-runtime-status" => enhanced_gate::preflight::run(args)?,
         "zcode-desktop-canary" => zcode_desktop::run(args).await?,
         "sandbox-preflight" => {
             let parsed = CommonArgs::parse(args)?;
@@ -467,7 +462,6 @@ struct RunArgs {
     oauth_account: Option<String>,
     grok_account: Option<String>,
     max_official_turns: Option<u32>,
-    ablation_profile: Option<String>,
 }
 
 impl RunArgs {
@@ -539,15 +533,7 @@ impl RunArgs {
             }),
             fail_fast: value_after(args, "--fail-fast")
                 .or_else(|| quick_gate.then(|| "protocol".into())),
-            ablation_profile: value_after(args, "--ablation-profile"),
         };
-        if let Some(profile) = parsed.ablation_profile.as_deref() {
-            if vellum_enhanced_codex::AblationProfile::parse(profile).is_none() {
-                return Err(AppError::Message(
-                    "--ablation-profile must be E0, E1, E2, E3, E4, or E5".into(),
-                ));
-            }
-        }
         if parsed.repeat == Some(0)
             || parsed.max_tasks == Some(0)
             || parsed.max_wall_seconds == Some(0)
@@ -654,7 +640,6 @@ impl RunArgs {
             oauth_account: self.oauth_account,
             grok_account: self.grok_account,
             max_official_turns: self.max_official_turns,
-            ablation_profile: self.ablation_profile,
         }
     }
 }
@@ -697,10 +682,6 @@ Usage:
   vellum-eval qualify-issue-7 --grok-run RUN --glm-run RUN --parity PATH --app-parity PATH
   vellum-eval prepare --suite <smoke|core-30> [--dataset-root PATH]
   vellum-eval live [--route qwen|opencode|grok|grok-attribution|official|brave|all] [--phase candidate] [--artifact-dir PATH]
-  vellum-eval enhanced-mvp-fixtures
-  vellum-eval enhanced-runtime-status [--json]
-  vellum-eval enhanced-integration-gate --mode bridge|installed [--report-root PATH]
-  vellum-eval enhanced-integration-gate --mode live --provider-url URL --provider-model ID
   vellum-eval zcode-desktop-canary [--repeat 2] [--settle-ms 15000] [--expected-cjs-sha256 SHA256] [--session-id sess_...]
   vellum-eval sandbox-preflight [--codex-version 0.142.5]
   vellum-eval run --suite <suite> --model <catalog-id> [--repeat N]
@@ -727,7 +708,6 @@ Run controls:
   --baseline RUN_ID       Record the baseline used for regression comparison
   --compaction-engine E   Eval arm: codex-local-v0-150 (embedded, default) or codex-local-native-oracle
   --recovery-mode MODE    Behavioral guards: shadow (default) or recover
-  --ablation-profile Px   Enhanced Codex live matrix profile: E0, E1, E2, E3, E4, or E5 (explicit; never inferred from model name)
   --grok-compaction MODE  Grok compactor path: desktop (Grok native compaction is retired)
   --executor MODE         windows-sandbox (authoritative), windows (diagnostic), or docker (synthetic)
   --catalog-mode MODE     production parity or eval-only legacy compatibility
@@ -1024,60 +1004,6 @@ mod tests {
                 .iter()
                 .any(|fault| matches!(fault.kind, manifest::FaultKind::FragmentSse))
         }));
-    }
-
-    #[test]
-    fn enhanced_quick_manifests_have_three_fixed_roles() {
-        let paths = EvalPaths::discover(None).unwrap();
-        for module in ["e1", "e2", "e3"] {
-            let path = paths
-                .evals_root
-                .join("manifests")
-                .join(format!("enhanced-quick-{module}.json"));
-            let suite = manifest::SuiteManifest::load(&path).unwrap();
-            assert_eq!(suite.tasks.len(), 3);
-            assert_eq!(
-                suite
-                    .tasks
-                    .iter()
-                    .filter(|task| task.tags.iter().any(|tag| tag == "target"))
-                    .count(),
-                1
-            );
-            assert_eq!(
-                suite
-                    .tasks
-                    .iter()
-                    .filter(|task| task.tags.iter().any(|tag| tag == "control"))
-                    .count(),
-                2
-            );
-            assert!(suite.tasks.iter().all(|task| task
-                .expected_harness
-                .min_enhanced_events
-                .contains_key("enhanced.session.features_applied")));
-        }
-        let holdout = manifest::SuiteManifest::load(
-            &paths
-                .evals_root
-                .join("manifests")
-                .join("enhanced-holdout-pool.json"),
-        )
-        .unwrap();
-        assert_eq!(holdout.tasks.len(), 6);
-        for module in ["E1", "E2", "E3"] {
-            assert_eq!(
-                holdout
-                    .tasks
-                    .iter()
-                    .filter(|task| task
-                        .tags
-                        .iter()
-                        .any(|tag| tag == &format!("holdout-{module}")))
-                    .count(),
-                3
-            );
-        }
     }
 
     #[test]

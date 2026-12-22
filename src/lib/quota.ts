@@ -46,6 +46,13 @@ export function quotaPeriodLabel(period: QuotaPeriod, t: Translate): string {
   }
 }
 
+/** Percent left in a Claude window. One past its reset is whole again, which is
+ * how the backend counts it before the account has been read once more. */
+export function claudeWindowRemaining(window: { utilization: number; resetsAt: string | null }): number {
+  if (window.resetsAt && Date.parse(window.resetsAt) <= Date.now()) return 100;
+  return Math.round(Math.max(0, Math.min(100, 100 - window.utilization)));
+}
+
 export function findTightestWeeklyQuota(
   providers: ProviderOverview[],
 ): TightestWeeklyQuota | null {

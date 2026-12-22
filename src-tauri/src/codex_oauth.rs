@@ -180,6 +180,11 @@ struct AccountStore {
     selection_verified: bool,
     #[serde(default)]
     quota_pool: QuotaPoolSettings,
+    /// Settings of signed-out accounts, restored when the same account signs
+    /// in again. Without this, signing out and back in after an expired login
+    /// silently turned the 5-hour reset and the weekly gate off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    signed_out_members: Vec<QuotaPoolMember>,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +238,7 @@ pub struct CodexOAuthManager {
     selected_at: RwLock<Option<i64>>,
     selection_verified: RwLock<bool>,
     quota_pool: RwLock<QuotaPoolSettings>,
+    signed_out_members: RwLock<Vec<QuotaPoolMember>>,
     active_pool_account_id: RwLock<Option<String>>,
     smart_router: parking_lot::Mutex<crate::quota_pool_router::SmartRouter>,
     exhausted_pool_accounts: parking_lot::Mutex<HashMap<String, u64>>,
@@ -312,6 +318,7 @@ impl CodexOAuthManager {
                 selected_at: Some(chrono::Utc::now().timestamp_millis()),
                 selection_verified: true,
                 quota_pool: QuotaPoolSettings::default(),
+                signed_out_members: Vec::new(),
             },
         );
         manager
@@ -342,6 +349,7 @@ impl CodexOAuthManager {
             selected_at: RwLock::new(store.selected_at),
             selection_verified: RwLock::new(store.selection_verified),
             quota_pool: RwLock::new(store.quota_pool),
+            signed_out_members: RwLock::new(store.signed_out_members),
             active_pool_account_id: RwLock::new(None),
             smart_router: parking_lot::Mutex::new(crate::quota_pool_router::SmartRouter::default()),
             exhausted_pool_accounts: parking_lot::Mutex::new(HashMap::new()),
@@ -385,29 +393,6 @@ impl CodexOAuthManager {
             .try_read()
             .ok()
             .and_then(|guard| guard.clone())
-    }
-
-    /// Identity only — never a token — for the blocking remote commands, which
-    /// run outside the async runtime and cannot await the store. Ordered by
-    /// account id so a pairing inventory presents the same rows in the same
-    /// places on every refresh. An empty result means the lock was held, not
-    /// that there are no accounts, so callers must not read it as "signed out".
-    pub fn peek_accounts(&self) -> Vec<(String, Option<String>, Option<String>)> {
-        let Ok(accounts) = self.accounts.try_read() else {
-            return Vec::new();
-        };
-        let mut listed: Vec<(String, Option<String>, Option<String>)> = accounts
-            .values()
-            .map(|account| {
-                (
-                    account.account_id.clone(),
-                    account.email.clone(),
-                    account.workspace_name.clone(),
-                )
-            })
-            .collect();
-        listed.sort_by(|left, right| left.0.cmp(&right.0));
-        listed
     }
 
     pub async fn start_device_flow(&self) -> Result<DeviceLogin, OAuthError> {
@@ -529,6 +514,7 @@ impl CodexOAuthManager {
                 *self.selection_verified.write().await = true;
             }
         }
+        self.restore_member_settings(&account_id).await;
 
         let authenticated_at = chrono::Utc::now().timestamp();
         self.accounts.write().await.insert(
@@ -557,6 +543,7 @@ impl CodexOAuthManager {
         );
         self.pending.write().await.remove(device_code);
         self.persist().await?;
+        self.cadence_notify.notify_one();
         let default = self.resolve_default().await;
         Ok(Some(CodexOAuthAccount {
             account_id: account_id.clone(),
@@ -689,17 +676,36 @@ impl CodexOAuthManager {
         Ok(())
     }
 
+    async fn retire_member_settings(&self, account_id: &str) {
+        let mut pool = self.quota_pool.write().await;
+        let Some(index) = pool.members.iter().position(|m| m.account_id == account_id) else {
+            return;
+        };
+        let member = pool.members.remove(index);
+        let mut signed_out = self.signed_out_members.write().await;
+        signed_out.retain(|m| m.account_id != account_id);
+        signed_out.push(member);
+    }
+
+    async fn restore_member_settings(&self, account_id: &str) {
+        let mut pool = self.quota_pool.write().await;
+        let mut signed_out = self.signed_out_members.write().await;
+        let Some(index) = signed_out.iter().position(|m| m.account_id == account_id) else {
+            return;
+        };
+        let member = signed_out.remove(index);
+        if !pool.members.iter().any(|m| m.account_id == account_id) {
+            pool.members.push(member);
+        }
+    }
+
     pub async fn remove_account(&self, account_id: &str) -> Result<(), OAuthError> {
         if self.accounts.write().await.remove(account_id).is_none() {
             return Err(OAuthError::AccountNotFound(account_id.into()));
         }
         self.access_tokens.write().await.remove(account_id);
         self.refresh_locks.write().await.remove(account_id);
-        self.quota_pool
-            .write()
-            .await
-            .members
-            .retain(|member| member.account_id != account_id);
+        self.retire_member_settings(account_id).await;
         if self.active_pool_account_id.read().await.as_deref() == Some(account_id) {
             *self.active_pool_account_id.write().await = None;
         }
@@ -718,6 +724,7 @@ impl CodexOAuthManager {
         for account_id in ids {
             crate::credentials::remove(&self.root, &credential_key(&account_id))
                 .map_err(|error| OAuthError::Storage(error.to_string()))?;
+            self.retire_member_settings(&account_id).await;
         }
         self.accounts.write().await.clear();
         self.access_tokens.write().await.clear();
@@ -760,7 +767,6 @@ impl CodexOAuthManager {
     /// member, quota readings choose the automatic rotation order. When no
     /// account passes those readings, an explicit manual selection can still
     /// reach upstream and receive its actual usage-limit response.
-    /// Auto Review calls `valid_auth_for` and remains explicitly billed.
     pub async fn valid_routing_auth(&self) -> Result<Option<AppliedOAuth>, OAuthError> {
         self.valid_routing_auth_with_context(&Default::default())
             .await
@@ -2007,6 +2013,7 @@ impl CodexOAuthManager {
             selected_at: *self.selected_at.read().await,
             selection_verified: *self.selection_verified.read().await,
             quota_pool: self.quota_pool.read().await.clone(),
+            signed_out_members: self.signed_out_members.read().await.clone(),
         };
         write_store(&self.root, &store)
     }
@@ -2197,26 +2204,6 @@ fn quota_pool_observation_at(
             }),
         ),
     })
-}
-
-/// Read only the account identity from Codex Desktop's native auth file.
-/// Token material never leaves this function. Older files that lack the
-/// explicit account field fall back to the access-token identity claim.
-pub(crate) fn native_codex_account_id(auth_path: &Path) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(auth_path).ok()?).ok()?;
-    value
-        .pointer("/tokens/access_token")
-        .and_then(serde_json::Value::as_str)
-        .and_then(vellum_proxy_runtime::chatgpt_identity_from_jwt)
-        .map(|identity| identity.credential_id)
-        .or_else(|| {
-            value
-                .pointer("/tokens/account_id")
-                .or_else(|| value.pointer("/tokens/accountId"))
-                .and_then(serde_json::Value::as_str)
-                .filter(|account| !account.trim().is_empty())
-                .map(str::to_owned)
-        })
 }
 
 fn fallback_default_id(accounts: &HashMap<String, AccountMetadata>) -> Option<String> {
@@ -2773,6 +2760,73 @@ mod tests {
         assert_eq!(settings.members.len(), 1);
         assert!(settings.members[0].in_pool);
         assert_eq!(settings.members[0].weekly_floor, 42);
+    }
+
+    #[tokio::test]
+    async fn signing_out_and_back_in_keeps_the_accounts_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        for id in ["seat-a", "seat-b"] {
+            manager.accounts.write().await.insert(
+                id.into(),
+                AccountMetadata {
+                    account_id: id.into(),
+                    chatgpt_account_id: None,
+                    workspace_name: None,
+                    plan_type: None,
+                    email: None,
+                    authenticated_at: 1,
+                },
+            );
+        }
+        let kept = QuotaPoolMember {
+            account_id: "seat-a".into(),
+            in_pool: true,
+            paused: false,
+            weekly_floor: 35,
+            maintain_five_hour_window: true,
+        };
+        manager
+            .set_quota_pool(QuotaPoolSettings {
+                enabled: true,
+                strategy: QuotaPoolStrategy::Rank,
+                members: vec![kept.clone()],
+            })
+            .await
+            .unwrap();
+
+        manager.remove_account("seat-a").await.unwrap();
+        // Signed out: nothing routes to it or keeps its window running.
+        assert!(manager
+            .quota_pool_status()
+            .await
+            .settings
+            .members
+            .is_empty());
+
+        // The settings survive a restart and unrelated pool changes.
+        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        manager
+            .set_quota_pool(QuotaPoolSettings::default())
+            .await
+            .unwrap();
+        manager.restore_member_settings("seat-b").await;
+        assert!(manager
+            .quota_pool_status()
+            .await
+            .settings
+            .members
+            .is_empty());
+        manager.restore_member_settings("seat-a").await;
+        assert_eq!(
+            manager.quota_pool_status().await.settings.members,
+            vec![kept]
+        );
+        manager.persist().await.unwrap();
+        assert!(load_store(temp.path())
+            .unwrap()
+            .signed_out_members
+            .is_empty());
     }
 
     #[tokio::test]
@@ -4217,11 +4271,6 @@ mod tests {
             manager.clone(),
         );
         state.activate_proxy_routes();
-        let mut review = state.review_settings();
-        review.before_send = false;
-        review.on_edit = false;
-        review.before_compact = false;
-        state.set_review_settings(review).unwrap();
         let desktop = crate::proxy_runtime_bridge::DesktopProxyRuntimeState::new(state).unwrap();
         use vellum_proxy_runtime::ProxyRuntimeState;
         let model = desktop
@@ -4482,27 +4531,5 @@ mod tests {
         )
         .unwrap();
         assert!(!String::from_utf8_lossy(&encrypted).contains("refresh-secret"));
-    }
-
-    #[test]
-    fn native_codex_identity_reader_returns_no_token_material() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("auth.json");
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({
-                "tokens": {
-                    "account_id": "acct-native",
-                    "access_token": "secret-access",
-                    "refresh_token": "secret-refresh"
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            native_codex_account_id(&path).as_deref(),
-            Some("acct-native")
-        );
     }
 }

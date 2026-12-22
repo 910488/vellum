@@ -12,7 +12,7 @@
 //! The fix is not to spoof GPT-5.6 Sol's provider-specific catalog flags.
 //! `tool_mode` and `use_responses_lite` switch request behaviour a translated
 //! provider cannot satisfy. `multi_agent_version` is different: it selects the
-//! qualified Enhanced Codex host's local agent loop, not an upstream wire
+//! Codex host's local agent loop, not an upstream wire
 //! capability, so a third-party model may advertise only the host-supported V2.
 //! Sol is used
 //! here as a *behavioural* contract reference, and every profile below states
@@ -313,7 +313,7 @@ impl HarnessProfile {
             }
         }
         // A translated provider cannot execute Codex's provider-native tool
-        // router. Multi-agent V2, however, runs in the qualified Enhanced
+        // router. Multi-agent V2, however, runs in the
         // Codex host and sends each child through this same ordinary adapter.
         if self.kind.is_translated() {
             if let Some(advertised) = entry.get("tool_mode").filter(|value| !value.is_null()) {

@@ -100,10 +100,6 @@ impl RouteCatalog for StaticRouteCatalog {
             })
     }
 
-    fn resolve_review_model(&self, catalog_id: &str) -> Option<ResolvedRoute> {
-        self.resolve_model(catalog_id)
-    }
-
     fn catalog_entry(&self, catalog_id: &str) -> Option<Value> {
         self.route_snapshots
             .iter()
@@ -245,7 +241,6 @@ impl StaticProxyState {
         .with_resource_policy(crate::resource::ResourcePolicy::from_config(
             &config.resource,
         ))
-        .with_review_config(config.review.clone())
         .with_diagnostic_config_hash(config.identity.config_hash.clone());
         if let Some(diagnostics) = diagnostics {
             runtime = runtime.with_diagnostics_sink(diagnostics);

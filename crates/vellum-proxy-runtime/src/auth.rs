@@ -101,64 +101,24 @@ impl ResolvedAuth {
                 Ok(Self::Bearer(secret))
             }
             RuntimeAuthKind::ChatGpt => {
-                let requested_account = request.metadata.review_official_account_id.as_deref();
                 let decision = official_auth
                     .authorize_with_context(
                         &route.route_id,
-                        requested_account,
                         &crate::official_auth::OfficialRoutingContext::from_request(route, request),
                     )
                     .await
                     .map_err(RuntimeError::AuthenticationFailed)?;
                 match decision {
-                    OfficialAuthDecision::PreserveIncoming => {
-                        // A review that named a billing account cannot fall
-                        // back to the incoming request's own authorization:
-                        // that is the *user's* account, which is exactly the
-                        // one they moved the review off.
-                        if let Some(account) = requested_account {
-                            return Err(RuntimeError::AuthenticationFailed(format!(
-                                "Auto Review is set to bill account {account}, but this host has                                  no managed ChatGPT account for it"
-                            )));
-                        }
-                        Ok(Self::OfficialPreserveIncoming {
-                            authorization: request.incoming_auth.authorization.clone(),
-                            account: request.incoming_auth.openai_account.clone(),
-                        })
-                    }
-                    OfficialAuthDecision::Managed(auth) => {
-                        // A provider that cannot select an account answers
-                        // with whichever one it has. Compare rather than
-                        // trust: billing a review to an account the user did
-                        // not choose is a silent failure, and a silent
-                        // billing failure is worse than a loud one.
-                        if let Some(account) = requested_account {
-                            let execution_identity =
-                                crate::official_auth::managed_execution_identity(
-                                    &auth.access_token,
-                                    auth.account_id.as_deref(),
-                                );
-                            match execution_identity.as_deref() {
-                                Some(actual) if actual == account || auth.account_id.as_deref() == Some(account) => {}
-                                Some(actual) => {
-                                    return Err(RuntimeError::AuthenticationFailed(format!(
-                                        "Auto Review is set to bill account {account}, but this                                          host authorized {actual}"
-                                    )))
-                                }
-                                None => {
-                                    return Err(RuntimeError::AuthenticationFailed(format!(
-                                        "Auto Review is set to bill account {account}, but the                                          authorization returned no account identity"
-                                    )))
-                                }
-                            }
-                        }
-                        Ok(Self::OfficialManaged {
-                            token: auth.access_token,
-                            account_id: auth.account_id,
-                            selection_revision: auth.selection_revision,
-                            selection_verified: auth.selection_verified,
-                        })
-                    }
+                    OfficialAuthDecision::PreserveIncoming => Ok(Self::OfficialPreserveIncoming {
+                        authorization: request.incoming_auth.authorization.clone(),
+                        account: request.incoming_auth.openai_account.clone(),
+                    }),
+                    OfficialAuthDecision::Managed(auth) => Ok(Self::OfficialManaged {
+                        token: auth.access_token,
+                        account_id: auth.account_id,
+                        selection_revision: auth.selection_revision,
+                        selection_verified: auth.selection_verified,
+                    }),
                 }
             }
             RuntimeAuthKind::GrokSession => {
@@ -363,12 +323,12 @@ async fn resolve_bearer_secret(
 mod tests {
     use super::*;
     use crate::credentials::MemoryCredentialProvider;
-    use crate::route::RuntimeAccessMode;
     use crate::environment::{
         ExecutionEnvironment, ExecutorCapability, RuntimeAmpersandSemantics, RuntimePathStyle,
         RuntimePlatform, RuntimeShellKind,
     };
     use crate::request::{IncomingAuthContext, RequestMetadata, RuntimeEndpoint};
+    use crate::route::RuntimeAccessMode;
     use crate::route::{
         RuntimeCompactionCapabilities, RuntimeProviderKind, RuntimeReasoningCapabilities,
         RuntimeToolCapabilities, RuntimeWireFormat,
@@ -392,9 +352,6 @@ mod tests {
             metadata: RequestMetadata {
                 request_id: "req-auth".into(),
                 received_at_ms: 0,
-                review_run_id: None,
-                review_role: None,
-                primary_failure_reason: None,
                 connection_id: None,
                 ..Default::default()
             },
@@ -439,10 +396,8 @@ mod tests {
             async fn authorize_with_context(
                 &self,
                 _: &str,
-                account: Option<&str>,
                 context: &crate::official_auth::OfficialRoutingContext,
             ) -> Result<OfficialAuthDecision, String> {
-                assert_eq!(account, Some("review-account"));
                 assert_eq!(context.request_id, "req-auth");
                 assert_eq!(
                     context
@@ -459,7 +414,7 @@ mod tests {
                 Ok(OfficialAuthDecision::Managed(
                     crate::official_auth::OfficialAuthorization {
                         access_token: "context-token".into(),
-                        account_id: Some("review-account".into()),
+                        account_id: Some("acct-1".into()),
                         selection_revision: Some(0),
                         selection_verified: true,
                     },
@@ -473,13 +428,13 @@ mod tests {
                 unreachable!()
             }
         }
-        let mut request = request_with_auth(
+        let request = request_with_auth(
             serde_json::json!({
+                "model": "codex-auto-review",
                 "input": "long prompt ".repeat(100), "prompt_cache_key": "private-cache-key",
             }),
             IncomingAuthContext::default(),
         );
-        request.metadata.review_official_account_id = Some("review-account".into());
         let before = request.body.clone();
         let auth = ResolvedAuth::resolve(
             &route(RuntimeAuthKind::ChatGpt, None),
@@ -492,7 +447,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            matches!(auth, ResolvedAuth::OfficialManaged { account_id: Some(id), .. } if id == "review-account")
+            matches!(auth, ResolvedAuth::OfficialManaged { account_id: Some(id), .. } if id == "acct-1")
         );
         assert_eq!(request.body, before);
     }
@@ -659,158 +614,6 @@ mod tests {
         ) -> Result<crate::official_auth::OfficialAuthorization, String> {
             Err("unused".into())
         }
-    }
-
-    /// A host that really can pick between managed accounts. Only Desktop
-    /// can today; this stands in for it.
-    struct MultiAccountOfficial;
-
-    #[async_trait::async_trait]
-    impl crate::official_auth::OfficialAuthProvider for MultiAccountOfficial {
-        async fn authorize(
-            &self,
-            _route_id: &str,
-        ) -> Result<crate::official_auth::OfficialAuthDecision, String> {
-            Ok(crate::official_auth::OfficialAuthDecision::Managed(
-                crate::official_auth::OfficialAuthorization {
-                    access_token: "default-token".into(),
-                    account_id: Some("acct-1".into()),
-                    selection_revision: Some(0),
-                    selection_verified: true,
-                },
-            ))
-        }
-
-        async fn authorize_as(
-            &self,
-            route_id: &str,
-            account_id: Option<&str>,
-        ) -> Result<crate::official_auth::OfficialAuthDecision, String> {
-            let Some(account_id) = account_id else {
-                return self.authorize(route_id).await;
-            };
-            if account_id != "acct-2" {
-                return Err(format!("no such account: {account_id}"));
-            }
-            Ok(crate::official_auth::OfficialAuthDecision::Managed(
-                crate::official_auth::OfficialAuthorization {
-                    access_token: "review-token".into(),
-                    account_id: Some("acct-2".into()),
-                    selection_revision: Some(0),
-                    selection_verified: true,
-                },
-            ))
-        }
-
-        async fn refresh_after_rejection(
-            &self,
-            _route_id: &str,
-            _rejected: &crate::official_auth::OfficialAuthorization,
-        ) -> Result<crate::official_auth::OfficialAuthorization, String> {
-            Err("unused".into())
-        }
-    }
-
-    fn review_billed_to(account: &str) -> RuntimeRequest {
-        let mut request = request_with_auth(
-            serde_json::json!({"model": "codex-auto-review"}),
-            IncomingAuthContext {
-                authorization: Some("Bearer callers-own".into()),
-                openai_account: Some("acct-1".into()),
-            },
-        );
-        request.metadata.review_official_account_id = Some(account.into());
-        request
-    }
-
-    #[tokio::test]
-    async fn a_review_is_billed_to_the_account_auto_review_names() {
-        let auth = ResolvedAuth::resolve(
-            &route(RuntimeAuthKind::ChatGpt, None),
-            &review_billed_to("acct-2"),
-            &MemoryCredentialProvider::new(),
-            &MultiAccountOfficial,
-            &GrokSessionRegistry::new(),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            auth,
-            ResolvedAuth::OfficialManaged {
-                token: "review-token".into(),
-                account_id: Some("acct-2".into()),
-                selection_revision: Some(0),
-                selection_verified: true,
-            }
-        );
-    }
-
-    /// `ManagedOfficial` never overrides `authorize_as`, so it answers with
-    /// the only account it has -- exactly what every single-grant host does.
-    /// The review must fail rather than quietly charge that account: a
-    /// silent billing failure is the one outcome the user cannot notice.
-    #[tokio::test]
-    async fn a_review_is_refused_when_the_host_cannot_bill_the_named_account() {
-        let error = ResolvedAuth::resolve(
-            &route(RuntimeAuthKind::ChatGpt, None),
-            &review_billed_to("acct-2"),
-            &MemoryCredentialProvider::new(),
-            &ManagedOfficial,
-            &GrokSessionRegistry::new(),
-            None,
-        )
-        .await
-        .unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("acct-2"), "{message}");
-        assert!(message.contains("acct-1"), "{message}");
-    }
-
-    /// The account the review was moved *off* is the caller's own, so
-    /// preserving the incoming authorization would bill precisely the
-    /// account the setting exists to avoid.
-    #[tokio::test]
-    async fn a_review_that_names_an_account_never_falls_back_to_the_caller() {
-        let error = ResolvedAuth::resolve(
-            &route(RuntimeAuthKind::ChatGpt, None),
-            &review_billed_to("acct-2"),
-            &MemoryCredentialProvider::new(),
-            &PreserveIncomingOfficial,
-            &GrokSessionRegistry::new(),
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("acct-2"), "{error}");
-    }
-
-    /// The whole feature is opt-in: a turn that names no account resolves
-    /// exactly as it did before the field existed.
-    #[tokio::test]
-    async fn a_turn_that_names_no_account_is_unchanged() {
-        let auth = ResolvedAuth::resolve(
-            &route(RuntimeAuthKind::ChatGpt, None),
-            &request_with_auth(
-                serde_json::json!({"model": "m"}),
-                IncomingAuthContext::default(),
-            ),
-            &MemoryCredentialProvider::new(),
-            &MultiAccountOfficial,
-            &GrokSessionRegistry::new(),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            auth,
-            ResolvedAuth::OfficialManaged {
-                token: "default-token".into(),
-                account_id: Some("acct-1".into()),
-                selection_revision: Some(0),
-                selection_verified: true,
-            }
-        );
     }
 
     #[tokio::test]
