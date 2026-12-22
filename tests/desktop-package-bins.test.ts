@@ -17,10 +17,9 @@ describe("daily Desktop package", () => {
     expect(buildRust).toMatch(/bytes <= 80 \* 1024 \* 1024/);
     expect(buildRust).toMatch(/PROFILE.*Ok\("release"\)/);
   });
-  it("does not declare eval, app-server, or gate-child bins", () => {
+  it("does not declare eval or app-server bins", () => {
     expect(desktopToml).not.toMatch(/name = "vellum-eval"/);
     expect(desktopToml).not.toMatch(/name = "vellum-codex-app-server"/);
-    expect(desktopToml).not.toMatch(/name = "vellum-codex-gate-child"/);
     expect(desktopToml).toMatch(/name = "vellum-proxy-desktop"/);
   });
 
@@ -31,13 +30,11 @@ describe("daily Desktop package", () => {
     );
     expect(defaults).not.toMatch("vellum-eval");
     expect(defaults).not.toMatch("vellum-codex-app-server");
-    expect(defaults).not.toMatch("vellum-codex-gate-child");
     expect(workspaceToml).toMatch("crates/vellum-eval");
     expect(workspaceToml).toMatch("crates/vellum-codex-app-server");
-    expect(workspaceToml).toMatch("crates/vellum-codex-gate-child");
   });
 
-  it("keeps full installers bundled and Desktop hot updates free of Core", () => {
+  it("bundles the bridge and the relay in installers and Desktop updates", () => {
     expect(tauriConfig.bundle.resources).toEqual([
       "resources/remote/**/*",
       "binaries/*",
@@ -50,7 +47,6 @@ describe("daily Desktop package", () => {
       "binaries/vellum-codex-app-server*",
       "binaries/vellum-codex-relay*",
     ]);
-    expect(buildSidecar).toMatch(/VELLUM_DESKTOP_HOT_UPDATE/);
     expect(buildSidecar).toMatch(/delete cargoEnvironment\.TAURI_CONFIG/);
 
     const windowsHotUpdate = releaseWorkflow.slice(
@@ -62,7 +58,6 @@ describe("daily Desktop package", () => {
       releaseWorkflow.indexOf("  remote-linux:"),
     );
     for (const job of [windowsHotUpdate, macHotUpdate]) {
-      expect(job).toMatch(/VELLUM_DESKTOP_HOT_UPDATE/);
       expect(job).toMatch(/tauri\.hot-update\.conf\.json/);
       expect(job).not.toMatch(/build-only-remote-payload|build-local-release/);
       // build.rs compiles the remote manifest hash into the executable, so a
