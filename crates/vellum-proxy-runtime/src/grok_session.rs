@@ -7,10 +7,7 @@
 //! (`ResolvedAuth::resolve` in `auth.rs`) carried a stateless M3C stub:
 //! session id from a bare `body.session` field, a per-call request-id
 //! fingerprint with no retry dedup, and `turn_index` hardcoded to `Some(0)`
-//! on every call. This module replaces both with one implementation that
-//! Desktop (`src-tauri`) and the headless daemon (`vellum-proxy-daemon`,
-//! which assembles the exact same [`crate::exec::ProxyRuntime`]) dispatch
-//! through, so retries reuse a request id and turn index, and a restart
+//! on every call. This module replaces both with one implementation, so retries reuse a request id and turn index, and a restart
 //! seeds the turn index from durable history instead of forking a new one
 //! from zero.
 //!

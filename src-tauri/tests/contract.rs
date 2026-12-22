@@ -111,16 +111,6 @@ fn wire_format_matches_typescript_union() {
 }
 
 #[test]
-fn severity_matches_typescript_union() {
-    assert_eq!(
-        serde_json::to_value(Severity::Critical).unwrap(),
-        "critical"
-    );
-    assert_eq!(serde_json::to_value(Severity::Warning).unwrap(), "warning");
-    assert_eq!(serde_json::to_value(Severity::Info).unwrap(), "info");
-}
-
-#[test]
 fn context_budget_serializes_as_camel_case() {
     let budget = vellum_lib::budget::resolve(
         "r",

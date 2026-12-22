@@ -154,7 +154,7 @@ pub use history::{
 pub use identity::{sha256_file_streaming, ArtifactIdentity};
 pub use inbound::{
     BoundaryKey, InboundAccessPolicy, BOUNDARY_CREDENTIAL_ID, BOUNDARY_KEY_BYTES,
-    BOUNDARY_KEY_ENV_VAR, BOUNDARY_KEY_HEADER,
+    BOUNDARY_KEY_HEADER,
 };
 pub use lifecycle::{
     CountingRequestLifecycle, GenerationController, ProxyGeneration, RequestGuard, RequestLifecycle,
@@ -226,7 +226,7 @@ pub use route::{
     RuntimeReasoningEffortTransport, RuntimeToolCapabilities, RuntimeWireFormat,
     CHAT_CAPABILITY_PROBE_VERSION, CHAT_REASONING_BUDGET_FIELD,
 };
-pub use runtime::{bind_and_serve_static, serve_proxy, serve_proxy_with_router, ProxyServeOptions};
+pub use runtime::serve_proxy;
 pub use search::{
     parse_brave_web_results, BraveBackend, DisabledSearchEngine, HttpSearchEngine, RawResult,
     RefStore, SearchBackend, SearchEngine, SearchRequest, SearchResponse, SearchResult,

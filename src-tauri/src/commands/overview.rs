@@ -918,7 +918,6 @@ async fn build_overview(state: &AppState, force_refresh: bool) -> AppResult<Over
                 last_journal_retention_deleted: telemetry.last_journal_retention_deleted,
             }),
         },
-        findings: Vec::new(),
     })
 }
 
