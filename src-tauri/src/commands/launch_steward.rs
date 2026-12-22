@@ -17,9 +17,10 @@
 //! at once; when it does not, Desktop has no App Server and cannot send
 //! anything, while every check above reads the missing bridge as "nothing to
 //! recycle". [`LossWatch`] notices a dead bridge whose Desktop parent is still
-//! running, says so with a restart reason, and -- since no bridge means no
-//! open turn to lose -- restarts Desktop through the managed path after a
-//! grace period.
+//! running, says so with a restart reason once it has stayed dead, and --
+//! since no bridge means no open turn to lose -- restarts Desktop through the
+//! managed path after a grace period. The reason is taken back as soon as a
+//! pass finds the bridge there again.
 //!
 //! The steward only ever ends a bridge with no turn open, on a launch Vellum
 //! holds the lease for, once per launch. Ending it mid-turn would cost the
@@ -37,6 +38,11 @@ use crate::state::AppState;
 
 const FIRST_PASS: Duration = Duration::from_secs(10);
 const PASS_INTERVAL: Duration = Duration::from_secs(20);
+/// How long a bridge has to stay gone before the user is told. Desktop replaces
+/// its bridge within a second or two, and a pass that lands in between sees
+/// exactly what a stuck Desktop looks like.
+const LOSS_ANNOUNCE: Duration = Duration::from_secs(15);
+const BRIDGE_LOST: &str = "enhancedBridgeLost";
 /// How long Desktop gets to start its own replacement bridge before the
 /// steward stops waiting for it.
 const LOSS_GRACE: Duration = Duration::from_secs(60);
@@ -115,8 +121,11 @@ async fn steward_pass(state: &AppState, recycled: &mut HashSet<String>, loss: &m
 /// What the steward owes a bridge that died under a running Desktop.
 #[derive(Debug, PartialEq, Eq)]
 enum LossStep {
-    Idle,
-    /// First sighting: tell the user, now, that Desktop is stuck.
+    /// A bridge is there, or there is no Desktop that needs one.
+    Present,
+    /// Gone, but either too recently to say so or already said.
+    Waiting,
+    /// Still gone on a later pass: tell the user that Desktop is stuck.
     Announce,
     Restart,
 }
@@ -124,6 +133,7 @@ enum LossStep {
 #[derive(Default)]
 struct LossWatch {
     seen: Option<(u32, Instant)>,
+    announced: bool,
     attempts: HashMap<u32, u8>,
 }
 
@@ -131,21 +141,28 @@ impl LossWatch {
     fn observe(&mut self, lost_pid: Option<u32>, now: Instant) -> LossStep {
         let Some(pid) = lost_pid else {
             self.seen = None;
-            return LossStep::Idle;
+            self.announced = false;
+            return LossStep::Present;
         };
         let since = match self.seen {
             Some((seen_pid, since)) if seen_pid == pid => since,
             _ => {
                 self.seen = Some((pid, now));
-                return LossStep::Announce;
+                self.announced = false;
+                return LossStep::Waiting;
             }
         };
+        let gone = now.duration_since(since);
+        if gone >= LOSS_ANNOUNCE && !self.announced {
+            self.announced = true;
+            return LossStep::Announce;
+        }
         let spent = self.attempts.get(&pid).copied().unwrap_or(0);
-        if now.duration_since(since) >= LOSS_GRACE && spent < LOSS_RESTART_ATTEMPTS {
+        if gone >= LOSS_GRACE && spent < LOSS_RESTART_ATTEMPTS {
             self.attempts.insert(pid, spent + 1);
             LossStep::Restart
         } else {
-            LossStep::Idle
+            LossStep::Waiting
         }
     }
 }
@@ -169,14 +186,15 @@ async fn recover_lost_bridge(
             None
         };
     match loss.observe(lost, Instant::now()) {
-        LossStep::Idle => {}
+        LossStep::Present => state.retract_restart_reason(BRIDGE_LOST),
+        LossStep::Waiting => {}
         LossStep::Announce => {
             log::warn!(
-                "[Launch] bridge lost under a running Codex Desktop pid={}; restart in {}s unless Desktop recovers",
+                "[Launch] a running Codex Desktop lost its bridge and has not started another; bridge_pid={} restart_after={}s",
                 lost.unwrap_or_default(),
                 LOSS_GRACE.as_secs()
             );
-            let notice = RuntimeNotice::new("enhancedBridgeLost");
+            let notice = RuntimeNotice::new(BRIDGE_LOST);
             match crate::commands::runtime::codex_process_identity() {
                 Some(identity) => state.mark_restart_required_for_process(notice, identity),
                 None => state.mark_restart_required(notice),
@@ -184,7 +202,7 @@ async fn recover_lost_bridge(
         }
         LossStep::Restart => {
             log::warn!(
-                "[Launch] Codex Desktop still has no bridge after {}s; restarting it pid={}",
+                "[Launch] Codex Desktop still has no bridge after {}s; restarting it bridge_pid={}",
                 LOSS_GRACE.as_secs(),
                 lost.unwrap_or_default()
             );
@@ -508,11 +526,15 @@ mod tests {
     fn a_lost_bridge_is_announced_then_restarted_after_the_grace_period() {
         let start = Instant::now();
         let mut watch = LossWatch::default();
-        assert_eq!(watch.observe(None, start), LossStep::Idle);
-        assert_eq!(watch.observe(Some(7), start), LossStep::Announce);
+        assert_eq!(watch.observe(None, start), LossStep::Present);
+        assert_eq!(watch.observe(Some(7), start), LossStep::Waiting);
         assert_eq!(
             watch.observe(Some(7), start + Duration::from_secs(20)),
-            LossStep::Idle
+            LossStep::Announce
+        );
+        assert_eq!(
+            watch.observe(Some(7), start + Duration::from_secs(40)),
+            LossStep::Waiting
         );
         assert_eq!(
             watch.observe(Some(7), start + LOSS_GRACE),
@@ -524,14 +546,18 @@ mod tests {
     fn a_bridge_that_comes_back_inside_the_grace_period_costs_nothing() {
         let start = Instant::now();
         let mut watch = LossWatch::default();
-        assert_eq!(watch.observe(Some(7), start), LossStep::Announce);
+        assert_eq!(
+            watch.observe(Some(7), start),
+            LossStep::Waiting,
+            "a pass that lands between two bridges must not ask for a restart"
+        );
         assert_eq!(
             watch.observe(None, start + Duration::from_secs(20)),
-            LossStep::Idle
+            LossStep::Present
         );
         assert_eq!(
             watch.observe(Some(7), start + LOSS_GRACE),
-            LossStep::Announce,
+            LossStep::Waiting,
             "a second loss starts its own grace period"
         );
     }
@@ -541,6 +567,7 @@ mod tests {
         let start = Instant::now();
         let mut watch = LossWatch::default();
         watch.observe(Some(7), start);
+        watch.observe(Some(7), start + LOSS_ANNOUNCE);
         let mut restarts = 0;
         for pass in 0..20u64 {
             let now = start + LOSS_GRACE + Duration::from_secs(20 * pass);

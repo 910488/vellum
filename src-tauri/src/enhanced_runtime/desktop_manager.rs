@@ -1873,6 +1873,12 @@ fn apply_official_drift(data_root: &Path, status: &mut DesktopRuntimeStatus) -> 
     let Ok(manifest) = LaunchManifestV1::read(&LaunchManifestV1::path_in(data_root)) else {
         return false;
     };
+    // An Official-only bridge serves whatever core Desktop ships. Falling back
+    // to that core costs it nothing, and a restart would only find the same
+    // core again, so there is no repair to ask for.
+    if manifest.enhanced.is_none() {
+        return false;
+    }
     let Some(record) = super::official_drift::OfficialDriftRecord::for_launch(&manifest) else {
         return false;
     };

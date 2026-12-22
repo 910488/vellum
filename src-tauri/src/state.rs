@@ -2003,6 +2003,24 @@ impl AppState {
         }
     }
 
+    /// Takes back one restart reason whose cause went away without a restart.
+    ///
+    /// Reasons are otherwise only cleared by seeing a different Codex process,
+    /// so a fault that repaired itself under the same Codex kept asking for a
+    /// restart for as long as that Codex stayed open.
+    pub fn retract_restart_reason(&self, code: &str) {
+        let mut proxy = self.proxy.lock().expect("proxy state poisoned");
+        let before = proxy.restart_reasons.len();
+        proxy.restart_reasons.retain(|reason| reason.code != code);
+        if proxy.restart_reasons.len() == before {
+            return;
+        }
+        log::info!("[Restart] reason retracted code={code}");
+        if proxy.restart_reasons.is_empty() {
+            proxy.restart_process_identity = None;
+        }
+    }
+
     pub fn set_restart_process_identity(&self, identity: Option<String>) {
         self.proxy
             .lock()
@@ -3410,6 +3428,30 @@ mod tests {
         assert!(state.runtime_status().restart_required);
 
         state.reconcile_codex_restart(Some("300:3000".into()));
+        assert!(!state.runtime_status().restart_required);
+    }
+
+    /// 2026-12-22: Desktop restarted, a steward pass landed in the second
+    /// between its old bridge and its new one, and the reason it recorded was
+    /// bound to the Desktop that had just started. The bridge was back two
+    /// seconds later and the badge stayed lit for nineteen hours.
+    #[test]
+    fn a_reason_whose_cause_went_away_is_taken_back_without_a_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir(temp.path().to_path_buf());
+        for code in ["enhancedBridgeLost", "routesAndCatalogUpdated"] {
+            state.mark_restart_required_for_process(
+                RuntimeNotice::new(code),
+                "desktop:current".into(),
+            );
+        }
+        state.retract_restart_reason("enhancedBridgeLost");
+        assert_eq!(
+            state.runtime_status().restart_reasons,
+            vec![RuntimeNotice::new("routesAndCatalogUpdated")],
+            "a reason that still holds is left alone"
+        );
+        state.retract_restart_reason("routesAndCatalogUpdated");
         assert!(!state.runtime_status().restart_required);
     }
 
