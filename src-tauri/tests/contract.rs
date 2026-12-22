@@ -179,13 +179,3 @@ fn optional_fields_serialize_as_null_not_missing() {
         .is_some_and(serde_json::Value::is_null));
     assert!(json.get("notice").is_some_and(serde_json::Value::is_null));
 }
-
-#[test]
-fn review_defaults_keep_before_compact_on() {
-    // 歷史壓掉就回不來，這是最後能攔住錯誤的時間點。
-    // 有人「順手」把預設關掉時要在這裡失敗。
-    let defaults = ReviewSettings::default();
-    assert!(defaults.before_compact, "壓縮前審查不能預設關閉");
-    assert!(defaults.before_send);
-    assert!(!defaults.on_edit, "每次編輯後審查太吵，預設應為關");
-}

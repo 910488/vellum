@@ -760,7 +760,6 @@ impl CodexOAuthManager {
     /// member, quota readings choose the automatic rotation order. When no
     /// account passes those readings, an explicit manual selection can still
     /// reach upstream and receive its actual usage-limit response.
-    /// Auto Review calls `valid_auth_for` and remains explicitly billed.
     pub async fn valid_routing_auth(&self) -> Result<Option<AppliedOAuth>, OAuthError> {
         self.valid_routing_auth_with_context(&Default::default())
             .await
@@ -4217,11 +4216,6 @@ mod tests {
             manager.clone(),
         );
         state.activate_proxy_routes();
-        let mut review = state.review_settings();
-        review.before_send = false;
-        review.on_edit = false;
-        review.before_compact = false;
-        state.set_review_settings(review).unwrap();
         let desktop = crate::proxy_runtime_bridge::DesktopProxyRuntimeState::new(state).unwrap();
         use vellum_proxy_runtime::ProxyRuntimeState;
         let model = desktop

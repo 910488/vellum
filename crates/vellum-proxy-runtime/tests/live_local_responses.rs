@@ -96,9 +96,6 @@ impl RouteCatalog for LiveCatalog {
             route: self.route.clone(),
         })
     }
-    fn resolve_review_model(&self, catalog_id: &str) -> Option<ResolvedRoute> {
-        self.resolve_model(catalog_id)
-    }
 }
 
 fn runtime(route: RuntimeModelRoute) -> ProxyRuntime {

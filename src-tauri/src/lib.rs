@@ -42,7 +42,6 @@ pub mod quota;
 mod quota_pool_router;
 mod quota_pool_diagnostics;
 pub mod remote;
-pub mod review;
 pub mod runtime;
 pub mod sse;
 pub mod state;
@@ -317,11 +316,6 @@ pub fn run() {
             commands::get_context_budget,
             commands::set_budget_override,
             commands::list_model_routes,
-            commands::list_review_model_routes,
-            commands::get_review_settings,
-            commands::set_review_settings,
-            commands::get_review_stats,
-            commands::run_review,
             commands::get_proxy_status,
             commands::get_catalog_status,
             commands::start_proxy,

@@ -789,20 +789,6 @@ fn plan_scoped(
         });
     }
 
-    let mut review = remote_review_settings(state.review_settings());
-    if selection.policy.auto_review_enabled == Some(false) {
-        review.on_edit = false;
-        review.before_send = false;
-        review.before_compact = false;
-    }
-    // Desktop-side fingerprint of the *effective* review policy this plan
-    // carries (post-override), independent of the opaque whole-config hash
-    // — see `RemoteConfigDrift::review_policy_fingerprint`. Shared with
-    // `count_hosts_pending_review_reapply` so the per-host drift flag and
-    // the aggregate pending count returned from a Settings save can never
-    // disagree.
-    let review_policy_fingerprint =
-        review_policy_fingerprint_for(&review, selection.policy.auto_review_enabled);
     let target = RemoteHostManager::resolve_target(state, host_id)?;
     let client = RemoteAgentClient::new(target);
     let agent_status = client.host_status();
@@ -840,7 +826,6 @@ fn plan_scoped(
         models: runtime_models,
         require_secrets: true,
         strict_upstream: true,
-        review,
         execution_environment: ExecutionEnvironment::posix_reference(),
         ..ProxyRuntimeConfig::default()
     };
@@ -1013,19 +998,6 @@ fn plan_scoped(
     let expires_at = Utc::now() + Duration::minutes(PLAN_TTL_MINUTES);
     let desired_revision = super::desired_state::next_revision(&state.data_root(), host_id)?;
     let observed_revision = previous_desired_state.observed_revision;
-    // Gated on `observed_revision > 0`: a host that has never been applied
-    // has nothing to "reapply" yet (the general blocked/needs-configure
-    // state already covers it), so the review-specific signal stays quiet
-    // there instead of adding a redundant badge. For a host that *has* been
-    // applied, a missing `applied_review_policy_fingerprint` means either a
-    // pre-M9 apply (the field did not exist yet) or some other gap in our
-    // own bookkeeping — either way, unknown must read as "pending reapply",
-    // never be defaulted to "no drift".
-    let review_policy_changed = observed_revision > 0
-        && previous_desired_state
-            .applied_review_policy_fingerprint
-            .as_deref()
-            != Some(review_policy_fingerprint.as_str());
     let qualified_capabilities = selected
         .iter()
         .map(|model| {
@@ -1122,8 +1094,8 @@ fn plan_scoped(
             desired_catalog_hash: catalog_hash,
             remote_catalog_hash,
             catalog_changed,
-            review_policy_fingerprint: review_policy_fingerprint.clone(),
-            review_policy_changed,
+            review_policy_fingerprint: String::new(),
+            review_policy_changed: false,
         },
         public_diff,
         qualified_capabilities,
@@ -1157,7 +1129,7 @@ fn plan_scoped(
             catalog_hash: Some(public.drift.desired_catalog_hash.clone()),
             proxy_port: public.host_port,
             policy_overrides: selection.policy.clone(),
-            review_policy_fingerprint: Some(review_policy_fingerprint),
+            review_policy_fingerprint: None,
             applied_review_policy_fingerprint: previous_desired_state
                 .applied_review_policy_fingerprint,
         },
@@ -1301,93 +1273,6 @@ pub fn reapply_desired_state(state: &AppState, host_id: &str) -> AppResult<Remot
             policy: desired.policy_overrides,
         },
     )
-}
-
-/// Fingerprint of the Auto Review policy a host actually runs, shared
-/// verbatim by [`plan`] and [`count_hosts_pending_review_reapply`] so the
-/// per-host `RemoteConfigDrift::review_policy_changed` flag and the
-/// aggregate `remoteHostsPendingReapply` count a Settings save reports can
-/// never disagree.
-///
-/// When Auto Review is disabled for this host (`auto_review_enabled ==
-/// Some(false)`), the fingerprint is a fixed canonical value — Auto
-/// Review's own default `ReviewSettings`, not `review` with just its three
-/// trigger flags zeroed. Every other field (`route_id`, `model`, `policy`,
-/// `fallback_catalog_id`) is unreachable on a host that never triggers
-/// Guardian, so a local change to which Provider/model Auto Review would
-/// otherwise use must never register as drift on a host where it can never
-/// run.
-/// The Auto Review policy as a *remote* host would run it. Shared by
-/// [`plan`] (what actually ships) and
-/// [`count_hosts_pending_review_reapply`] (what is compared), because a
-/// field that one strips and the other hashes makes the two disagree
-/// forever -- the pending count would never clear.
-///
-/// `official_account_id` is the only field dropped. It is a local identity,
-/// not policy: a remote host resolves Official auth from its own grant
-/// under its own data mount -- one grant per host per account -- so this
-/// machine's account id would name an account that host may not hold, and
-/// every review there would fail the identity check instead of running.
-/// Which model reviews is policy and does travel; who pays for it does not.
-fn remote_review_settings(
-    settings: crate::model::ReviewSettings,
-) -> vellum_proxy_runtime::ReviewSettings {
-    let mut review = crate::proxy_runtime_bridge::runtime_review_settings(settings);
-    review.official_account_id = None;
-    review
-}
-
-fn review_policy_fingerprint_for(
-    review: &vellum_proxy_runtime::ReviewSettings,
-    auto_review_enabled_override: Option<bool>,
-) -> String {
-    let canonical = if auto_review_enabled_override == Some(false) {
-        vellum_proxy_runtime::ReviewSettings::default()
-    } else {
-        review.clone()
-    };
-    hash(&serde_json::to_string(&canonical).unwrap_or_default())
-}
-
-/// How many registered remote hosts have Auto Review settings pending
-/// reapply, given the *current* local `ReviewSettings`.
-///
-/// Deliberately local-only: it never contacts a remote agent (unlike
-/// [`plan`]), so a Settings save is never blocked on a flaky or unreachable
-/// SSH host. Each host's own last policy override
-/// (`RemoteHostDesiredState::policy_overrides`) is honored, so a host with
-/// Auto Review deliberately disabled is not counted as drifted just because
-/// local settings changed.
-pub fn count_hosts_pending_review_reapply(state: &AppState) -> usize {
-    let settings = state.review_settings();
-    let Ok(hosts) = super::host_manager::RemoteHostManager::list_hosts(state) else {
-        return 0;
-    };
-    hosts
-        .into_iter()
-        .filter(|host| {
-            let desired = match super::desired_state::load(&state.data_root(), &host.id) {
-                Ok(desired) => desired,
-                Err(_) => return false,
-            };
-            // Mirrors `plan`'s `review_policy_changed` gate exactly: a host
-            // that has never been *applied* has nothing to reapply yet, no
-            // matter whether it has already been merely planned (`plan`
-            // always records a `review_policy_fingerprint`, so checking that
-            // field alone here would disagree with `plan`'s own
-            // `observed_revision > 0` gate on a planned-but-not-yet-applied
-            // host).
-            if desired.observed_revision == 0 {
-                return false;
-            }
-            let review = remote_review_settings(settings.clone());
-            let fingerprint = review_policy_fingerprint_for(
-                &review,
-                desired.policy_overrides.auto_review_enabled,
-            );
-            desired.applied_review_policy_fingerprint.as_deref() != Some(fingerprint.as_str())
-        })
-        .count()
 }
 
 /// Only models verified by the *current* Codex-dialect probe with typed tool
@@ -2441,12 +2326,6 @@ mod tests {
              the same way it reaches the runtime config, not stay stuck at \
              whatever the desktop default would have computed"
         );
-        assert!(
-            !remote_runtime.review.on_edit
-                && !remote_runtime.review.before_send
-                && !remote_runtime.review.before_compact,
-            "auto-review disable must reach the remote runtime config"
-        );
         assert!(remote_runtime
             .models
             .iter()
@@ -2457,392 +2336,6 @@ mod tests {
                 route.credential_id.as_deref()
                     == Some(vellum_proxy_runtime::SELECTED_OFFICIAL_CREDENTIAL_ID)
             }));
-    }
-
-    /// A reapply must restore this host's *own* last policy overrides, not
-    /// reset them to `RemotePolicyOverrides::default()`. Before this fix,
-    /// `reapply_desired_state` always planned with
-    /// `RemotePolicyOverrides::default()`, so a host with Auto Review
-    /// deliberately disabled would have it silently re-enabled on the very
-    /// next reapply.
-    #[test]
-    fn reapply_desired_state_preserves_this_hosts_policy_overrides() {
-        let temp = tempfile::tempdir().unwrap();
-        let state = crate::state::AppState::with_data_dir(temp.path().to_path_buf());
-        let qualified = crate::model::ModelCapability {
-            model: "parity-model".into(),
-            tool_calling: Some(true),
-            probe_version: Some(crate::probe::HARNESS_PROBE_VERSION),
-            ..Default::default()
-        };
-        state.create_route(
-            crate::model::CreateRouteInput {
-                name: "parity".into(),
-                base_url: "https://parity.invalid/v1".into(),
-                model: "parity-model".into(),
-                wire: crate::model::WireFormat::Chat,
-                streaming: true,
-                reasoning: true,
-                server_side_resume: false,
-                provider_kind: Some(crate::model::ProviderKind::OpenAiCompatible),
-                api_key: None,
-                models: Some(vec!["parity-model".into()]),
-                selected_models: Some(vec!["parity-model".into()]),
-                context_window: Some(131_072),
-                model_capabilities: vec![qualified],
-            },
-            crate::model::ProviderKind::OpenAiCompatible,
-            crate::model::AuthKind::None,
-        );
-        state
-            .remote()
-            .import_discovered_host(&crate::remote::discovery::RemoteHostCandidate {
-                codex_host_id: None,
-                vellum_host_id: "host-parity".into(),
-                display_name: "parity".into(),
-                ssh_alias: "127.0.0.1".into(),
-                hostname: Some("127.0.0.1".into()),
-                user: None,
-                port: Some(1),
-                source: "openSsh".into(),
-                validated: false,
-                validation_error: None,
-            })
-            .unwrap();
-
-        let first = plan(
-            &state,
-            "host-parity",
-            RemoteModelSelection {
-                catalog_ids: vec![],
-                policy: RemotePolicyOverrides {
-                    compaction_threshold_percent: None,
-                    auto_review_enabled: Some(false),
-                    standalone_web_search: None,
-                },
-            },
-        )
-        .expect("first plan must succeed");
-        assert!(
-            !first.drift.review_policy_changed,
-            "a host that has never been applied has nothing to reapply yet -- \
-             the general blocked/needs-configure state already covers it, so \
-             the review-specific signal must stay quiet instead of adding a \
-             redundant badge"
-        );
-
-        let reapplied = reapply_desired_state(&state, "host-parity").expect("reapply must succeed");
-        let stored = load_plan(&state.data_root(), &reapplied.plan_id).unwrap();
-        let remote_runtime =
-            vellum_proxy_runtime::ProxyRuntimeConfig::from_toml_str(&stored.config_toml)
-                .expect("stored remote config must be valid");
-        assert!(
-            !remote_runtime.review.before_send,
-            "reapply must keep this host's Auto Review disabled, not silently \
-             reset it to RemotePolicyOverrides::default()"
-        );
-        assert_eq!(
-            reapplied.drift.review_policy_fingerprint, first.drift.review_policy_fingerprint,
-            "the reapplied plan carries the identical effective review policy"
-        );
-    }
-
-    /// A host applied by a pre-M9 build has `observed_revision > 0` (it has
-    /// genuinely been deployed) but no `applied_review_policy_fingerprint`
-    /// (the field did not exist yet). Unknown must read as "pending
-    /// reapply", never be defaulted to "no drift" -- the desktop cannot
-    /// prove the remote's actual review policy matches, so silence would be
-    /// a false negative.
-    #[test]
-    fn a_legacy_applied_host_without_a_recorded_fingerprint_shows_pending_not_no_drift() {
-        let temp = tempfile::tempdir().unwrap();
-        let state = crate::state::AppState::with_data_dir(temp.path().to_path_buf());
-        state
-            .remote()
-            .import_discovered_host(&crate::remote::discovery::RemoteHostCandidate {
-                codex_host_id: None,
-                vellum_host_id: "host-legacy".into(),
-                display_name: "legacy".into(),
-                ssh_alias: "127.0.0.1".into(),
-                hostname: Some("127.0.0.1".into()),
-                user: None,
-                port: Some(1),
-                source: "openSsh".into(),
-                validated: false,
-                validation_error: None,
-            })
-            .unwrap();
-        // Simulate a pre-M9 apply: observed_revision advanced, but no
-        // review policy fingerprint was ever recorded.
-        super::super::desired_state::save(
-            &state.data_root(),
-            &super::super::desired_state::RemoteHostDesiredState {
-                host_id: "host-legacy".into(),
-                desired_revision: 1,
-                observed_revision: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let planned = plan(
-            &state,
-            "host-legacy",
-            RemoteModelSelection {
-                catalog_ids: vec![],
-                policy: RemotePolicyOverrides::default(),
-            },
-        )
-        .expect("plan must succeed");
-        assert!(
-            planned.drift.review_policy_changed,
-            "a legacy applied host with no recorded fingerprint must be \
-             treated as pending reapply, not silently as no drift"
-        );
-    }
-
-    fn state_with_registered_host(host_id: &str) -> (tempfile::TempDir, crate::state::AppState) {
-        let temp = tempfile::tempdir().unwrap();
-        let state = crate::state::AppState::with_data_dir(temp.path().to_path_buf());
-        state
-            .remote()
-            .import_discovered_host(&crate::remote::discovery::RemoteHostCandidate {
-                codex_host_id: None,
-                vellum_host_id: host_id.into(),
-                display_name: host_id.into(),
-                ssh_alias: "127.0.0.1".into(),
-                hostname: Some("127.0.0.1".into()),
-                user: None,
-                port: Some(1),
-                source: "openSsh".into(),
-                validated: false,
-                validation_error: None,
-            })
-            .unwrap();
-        (temp, state)
-    }
-
-    /// Regression matrix for `count_hosts_pending_review_reapply`: it must
-    /// agree with `plan`'s own `review_policy_changed` gate exactly (the
-    /// same `observed_revision > 0` condition, the same canonical-when-
-    /// disabled fingerprint), or a Settings save's `remoteHostsPendingReapply`
-    /// count and an individual host's plan-card drift badge could disagree.
-    #[test]
-    fn count_hosts_pending_review_reapply_matches_plans_drift_gate_case_by_case() {
-        // Registered but never planned: no desired state file exists at
-        // all, so `observed_revision` defaults to 0 -- not counted.
-        let (_temp, state) = state_with_registered_host("never-planned");
-        assert_eq!(count_hosts_pending_review_reapply(&state), 0);
-
-        // Planned, never applied: `plan` always records a
-        // `review_policy_fingerprint`, but `observed_revision` stays 0 until
-        // an actual `apply` succeeds -- still not counted.
-        let (_temp, state) = state_with_registered_host("planned-not-applied");
-        super::super::desired_state::save(
-            &state.data_root(),
-            &super::super::desired_state::RemoteHostDesiredState {
-                host_id: "planned-not-applied".into(),
-                desired_revision: 1,
-                observed_revision: 0,
-                review_policy_fingerprint: Some("plan-only-fp".into()),
-                applied_review_policy_fingerprint: None,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(count_hosts_pending_review_reapply(&state), 0);
-
-        // Legacy applied host, no recorded fingerprint: unknown must read
-        // as pending, never as "no drift".
-        let (_temp, state) = state_with_registered_host("legacy-applied");
-        super::super::desired_state::save(
-            &state.data_root(),
-            &super::super::desired_state::RemoteHostDesiredState {
-                host_id: "legacy-applied".into(),
-                desired_revision: 1,
-                observed_revision: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(count_hosts_pending_review_reapply(&state), 1);
-
-        // Picking a local ChatGPT account to bill reviews to is not a
-        // policy change for any remote host -- that host bills its own
-        // grant either way -- so an applied host must stay settled instead
-        // of being reported as pending forever.
-        let (_temp, state) = state_with_registered_host("applied-billing-account");
-        let settled =
-            review_policy_fingerprint_for(&remote_review_settings(state.review_settings()), None);
-        super::super::desired_state::save(
-            &state.data_root(),
-            &super::super::desired_state::RemoteHostDesiredState {
-                host_id: "applied-billing-account".into(),
-                desired_revision: 1,
-                observed_revision: 1,
-                review_policy_fingerprint: Some(settled.clone()),
-                applied_review_policy_fingerprint: Some(settled),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(count_hosts_pending_review_reapply(&state), 0);
-        let mut billed = state.review_settings();
-        billed.official_account_id = Some("acct-review-only".into());
-        state.set_review_settings(billed).unwrap();
-        assert_eq!(count_hosts_pending_review_reapply(&state), 0);
-        // ...and the id itself never reaches the projection a host runs.
-        assert_eq!(
-            remote_review_settings(state.review_settings()).official_account_id,
-            None
-        );
-
-        // Applied with a fingerprint that matches current local settings
-        // exactly: no drift.
-        let (_temp, state) = state_with_registered_host("applied-matching");
-        let current_review = remote_review_settings(state.review_settings());
-        let matching_fingerprint = review_policy_fingerprint_for(&current_review, None);
-        super::super::desired_state::save(
-            &state.data_root(),
-            &super::super::desired_state::RemoteHostDesiredState {
-                host_id: "applied-matching".into(),
-                desired_revision: 1,
-                observed_revision: 1,
-                review_policy_fingerprint: Some(matching_fingerprint.clone()),
-                applied_review_policy_fingerprint: Some(matching_fingerprint),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(count_hosts_pending_review_reapply(&state), 0);
-
-        // Applied, then local policy changed since: the recorded fingerprint
-        // no longer matches what would be planned now -- counted.
-        let (_temp, state) = state_with_registered_host("applied-then-changed");
-        super::super::desired_state::save(
-            &state.data_root(),
-            &super::super::desired_state::RemoteHostDesiredState {
-                host_id: "applied-then-changed".into(),
-                desired_revision: 1,
-                observed_revision: 1,
-                review_policy_fingerprint: Some("stale-fp-before-local-change".into()),
-                applied_review_policy_fingerprint: Some("stale-fp-before-local-change".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let changed_routes = state.create_route(
-            crate::model::CreateRouteInput {
-                name: "Changed Route".into(),
-                base_url: "https://changed-route.invalid/v1".into(),
-                model: "changed-model".into(),
-                wire: crate::model::WireFormat::Responses,
-                streaming: true,
-                reasoning: true,
-                server_side_resume: false,
-                provider_kind: Some(crate::model::ProviderKind::OpenAiCompatible),
-                api_key: None,
-                models: Some(vec!["changed-model".into()]),
-                selected_models: Some(vec!["changed-model".into()]),
-                context_window: Some(128_000),
-                model_capabilities: Vec::new(),
-            },
-            crate::model::ProviderKind::OpenAiCompatible,
-            crate::model::AuthKind::None,
-        );
-        let changed_route_id = changed_routes
-            .iter()
-            .find(|route| route.name == "Changed Route")
-            .unwrap()
-            .id
-            .clone();
-        state
-            .set_review_settings(crate::model::ReviewSettings {
-                on_edit: false,
-                before_send: true,
-                before_compact: false,
-                route_id: changed_route_id,
-                model: "changed-model".into(),
-                policy: Some(crate::model::ReviewPolicy::Always),
-                fallback_catalog_id: None,
-                official_account_id: None,
-            })
-            .unwrap();
-        assert_eq!(count_hosts_pending_review_reapply(&state), 1);
-
-        // This host has Auto Review explicitly disabled
-        // (`autoReviewEnabled: false`): its applied fingerprint is the fixed
-        // canonical "disabled" value. A local Auto Review policy change
-        // must never register as drift here -- Guardian can never trigger
-        // on this host regardless of which Provider/model local settings
-        // would otherwise select.
-        let (_temp, state) = state_with_registered_host("remote-disabled");
-        let canonical_disabled_fingerprint = review_policy_fingerprint_for(
-            &vellum_proxy_runtime::ReviewSettings::default(),
-            Some(false),
-        );
-        super::super::desired_state::save(
-            &state.data_root(),
-            &super::super::desired_state::RemoteHostDesiredState {
-                host_id: "remote-disabled".into(),
-                desired_revision: 1,
-                observed_revision: 1,
-                review_policy_fingerprint: Some(canonical_disabled_fingerprint.clone()),
-                applied_review_policy_fingerprint: Some(canonical_disabled_fingerprint),
-                policy_overrides: RemotePolicyOverrides {
-                    compaction_threshold_percent: None,
-                    auto_review_enabled: Some(false),
-                    standalone_web_search: None,
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        // A real, resolvable route/model: `set_review_settings` now always
-        // eagerly validates (no policy is exempt from it any more), so the
-        // point this proves is narrower than before -- any local change to
-        // which Provider/model Auto Review would use is still irrelevant on
-        // a host where Guardian never runs (`auto_review_enabled: false`
-        // above pins its fingerprint to the fixed canonical "disabled"
-        // value regardless).
-        let routes = state.create_route(
-            crate::model::CreateRouteInput {
-                name: "Some Other Route".into(),
-                base_url: "https://some-other-route.invalid/v1".into(),
-                model: "some-other-model".into(),
-                wire: crate::model::WireFormat::Responses,
-                streaming: true,
-                reasoning: true,
-                server_side_resume: false,
-                provider_kind: Some(crate::model::ProviderKind::OpenAiCompatible),
-                api_key: None,
-                models: Some(vec!["some-other-model".into()]),
-                selected_models: Some(vec!["some-other-model".into()]),
-                context_window: Some(128_000),
-                model_capabilities: Vec::new(),
-            },
-            crate::model::ProviderKind::OpenAiCompatible,
-            crate::model::AuthKind::None,
-        );
-        let some_other_route_id = routes
-            .iter()
-            .find(|route| route.name == "Some Other Route")
-            .unwrap()
-            .id
-            .clone();
-        state
-            .set_review_settings(crate::model::ReviewSettings {
-                on_edit: true,
-                before_send: true,
-                before_compact: true,
-                route_id: some_other_route_id,
-                model: "some-other-model".into(),
-                policy: Some(crate::model::ReviewPolicy::Always),
-                fallback_catalog_id: None,
-                official_account_id: None,
-            })
-            .unwrap();
-        assert_eq!(count_hosts_pending_review_reapply(&state), 0);
     }
 
     #[test]

@@ -25,13 +25,12 @@ pub struct UsageRecord {
     pub reasoning_tokens: u64,
     pub tool_calls: u64,
     pub compaction_tokens: u64,
-    pub review_tokens: u64,
     pub status: u16,
     pub error: Option<String>,
     pub duration_ms: u64,
     pub first_byte_ms: Option<u64>,
-    pub review_run_id: Option<String>,
-    pub review_role: Option<String>,
+    /// Why Vellum itself issued this exchange: `"compaction"` for a context
+    /// compaction call, otherwise `None`.
     pub review_reason: Option<String>,
     /// Correlates with the request that produced this record (E-2 already
     /// surfaces it; this persists it).
@@ -522,13 +521,10 @@ mod tests {
                 reasoning_tokens: 0,
                 tool_calls: 0,
                 compaction_tokens: 0,
-                review_tokens: 0,
                 status: 200,
                 error: None,
                 duration_ms: 20,
                 first_byte_ms: Some(4),
-                review_run_id: None,
-                review_role: None,
                 review_reason: None,
                 ..Default::default()
             })
@@ -544,13 +540,10 @@ mod tests {
                 reasoning_tokens: 0,
                 tool_calls: 0,
                 compaction_tokens: 0,
-                review_tokens: 0,
                 status: 200,
                 error: None,
                 duration_ms: 1,
                 first_byte_ms: None,
-                review_run_id: None,
-                review_role: None,
                 review_reason: None,
                 ..Default::default()
             })
@@ -576,13 +569,10 @@ mod tests {
             reasoning_tokens: 2,
             tool_calls: 1,
             compaction_tokens: 0,
-            review_tokens: 0,
             status: 200,
             error: None,
             duration_ms: 7,
             first_byte_ms: Some(2),
-            review_run_id: None,
-            review_role: None,
             review_reason: None,
             ..Default::default()
         };

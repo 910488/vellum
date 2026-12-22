@@ -80,9 +80,6 @@ impl RouteCatalog for LiveCatalog {
             route: self.route.clone(),
         })
     }
-    fn resolve_review_model(&self, catalog_id: &str) -> Option<ResolvedRoute> {
-        self.resolve_model(catalog_id)
-    }
 }
 
 fn runtime(key: &str) -> ProxyRuntime {
@@ -108,9 +105,6 @@ fn request(body: Value) -> RuntimeRequest {
         metadata: RequestMetadata {
             request_id: "req_live_qwen".into(),
             received_at_ms: 0,
-            review_run_id: None,
-            review_role: None,
-            primary_failure_reason: None,
             connection_id: None,
             ..Default::default()
         },

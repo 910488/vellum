@@ -135,13 +135,9 @@ struct ProxyControl {
 struct Inner {
     #[serde(default = "seed_routes")]
     routes: Vec<Route>,
-    #[serde(default)]
-    review: ReviewSettings,
     /// route_id → 手動覆寫的 token 數。
     #[serde(default)]
     overrides: HashMap<String, u64>,
-    #[serde(default)]
-    findings: Vec<Finding>,
     /// Third-party (non-OpenAI) web search configuration exposed at
     /// `POST /v1/alpha/search`. Default for a fresh install: OFF.
     #[serde(default)]
@@ -244,13 +240,7 @@ impl AppState {
             && crate::codex::has_active_lease(&crate::codex::CodexPaths::discover(&root));
         let mut inner = load_inner(&root)?.unwrap_or_else(|| Inner {
             routes: seed_routes(),
-            review: ReviewSettings {
-                route_id: "grok-cli".to_string(),
-                model: "grok-4.5".to_string(),
-                ..ReviewSettings::default()
-            },
             overrides: HashMap::new(),
-            findings: Vec::new(),
             web_search: crate::web_search::WebSearchSettings::default(),
             remote_sidebar_forced: false,
             remote_sidebar_hidden: false,
@@ -922,58 +912,6 @@ impl AppState {
         self.routes()
     }
 
-    pub fn review_settings(&self) -> ReviewSettings {
-        let mut settings = { self.inner.lock().expect("state poisoned").review.clone() };
-        let routes = self.routes();
-        if !settings.route_id.is_empty()
-            && !routes.iter().any(|route| route.id == settings.route_id)
-        {
-            settings.route_id.clear();
-        }
-        // Migrate settings written before provider selection was explicit.
-        if settings.route_id.is_empty() && !settings.model.is_empty() {
-            let mut matches = routes.into_iter().filter(|route| {
-                route
-                    .models
-                    .iter()
-                    .any(|model| model.eq_ignore_ascii_case(&settings.model))
-                    || route.model.eq_ignore_ascii_case(&settings.model)
-            });
-            if let Some(route) = matches.next().filter(|_| matches.next().is_none()) {
-                settings.route_id = route.id;
-            }
-        }
-        settings
-    }
-
-    /// Validate then atomically commit new Auto Review settings.
-    ///
-    /// `Always`/`Failover` must resolve to an enabled review-capable model
-    /// (and, for `Failover`, an existing fallback on a different Provider)
-    /// *before* anything is written — a half-valid save that only fails at
-    /// the next Guardian request would surface as a confusing runtime error
-    /// far from the settings screen that caused it. Skipped when none of
-    /// `on_edit`/`before_send`/`before_compact` are set: Guardian can never
-    /// dispatch in that state, so there is nothing to validate eagerly, and
-    /// a user turning the feature off entirely must not be blocked by a
-    /// stale or never-configured route/model.
-    pub fn set_review_settings(&self, settings: ReviewSettings) -> AppResult<ReviewSettings> {
-        if settings.on_edit || settings.before_send || settings.before_compact {
-            let paths = crate::codex::CodexPaths::discover(&self.data_root);
-            let official_catalog = crate::catalog::read_official_catalog(&paths.models_cache);
-            let models = crate::catalog::review_model_routes_with_official_catalog(
-                &self.routes(),
-                official_catalog.as_ref(),
-            );
-            crate::review::resolve_guardian_route_plan(&settings, &models)?;
-        }
-        let mut guard = self.inner.lock().expect("state poisoned");
-        guard.review = settings;
-        persist_inner(&self.data_root, &guard);
-        drop(guard);
-        Ok(self.review_settings())
-    }
-
     /// Read-only snapshot of the third-party web search configuration.
     pub fn web_search_settings(&self) -> crate::web_search::WebSearchSettings {
         self.inner
@@ -1018,9 +956,8 @@ impl AppState {
         &self,
         route: &Route,
         upstream_model: &str,
-        is_review: bool,
     ) -> ResolvedCompactionPolicy {
-        self.resolve_compaction_policy_for_session(route, upstream_model, None, is_review)
+        self.resolve_compaction_policy_for_session(route, upstream_model, None)
     }
 
     /// Resolve with an optional session id.
@@ -1033,14 +970,12 @@ impl AppState {
         route: &Route,
         upstream_model: &str,
         _session_id: Option<&str>,
-        is_review: bool,
     ) -> ResolvedCompactionPolicy {
         let mut resolved = resolve_route_policy(
             route,
             upstream_model,
             &PolicyResolutionInput {
                 route_default: self.eval_route_compaction_policy(&route.id),
-                is_review,
             },
         );
         if route.provider_kind == ProviderKind::Official {
@@ -1155,16 +1090,6 @@ impl AppState {
         Arc::clone(&self.remote)
     }
 
-    pub fn findings(&self) -> Vec<Finding> {
-        self.inner.lock().expect("state poisoned").findings.clone()
-    }
-
-    pub fn set_findings(&self, findings: Vec<Finding>) {
-        let mut guard = self.inner.lock().expect("state poisoned");
-        guard.findings = findings;
-        persist_inner(&self.data_root, &guard);
-    }
-
     pub fn model_routes(&self) -> Vec<ModelRoute> {
         let paths = crate::codex::CodexPaths::discover(&self.data_root);
         let official = crate::catalog::read_official_catalog(&paths.models_cache);
@@ -1186,12 +1111,6 @@ impl AppState {
             }
         }
         models
-    }
-
-    pub fn review_model_routes(&self) -> Vec<ModelRoute> {
-        let paths = crate::codex::CodexPaths::discover(&self.data_root);
-        let official = crate::catalog::read_official_catalog(&paths.models_cache);
-        crate::catalog::review_model_routes_with_official_catalog(&self.routes(), official.as_ref())
     }
 
     pub fn route_for_catalog_model(&self, catalog_id: &str) -> Option<(Route, ModelRoute)> {
@@ -1253,7 +1172,10 @@ impl AppState {
             .clone()
     }
 
-    pub fn active_review_model_routes(&self) -> Vec<ModelRoute> {
+    /// Every model of the routes the proxy is serving, including the ones the
+    /// user deselected. A thread started before a model was deselected still
+    /// names it, so the proxy has to keep resolving it.
+    pub fn active_model_routes_including_deselected(&self) -> Vec<ModelRoute> {
         let routes = self
             .proxy
             .lock()
@@ -1262,7 +1184,7 @@ impl AppState {
             .clone();
         let paths = crate::codex::CodexPaths::discover(&self.data_root);
         let official = crate::catalog::read_official_catalog(&paths.models_cache);
-        crate::catalog::review_model_routes_with_official_catalog(&routes, official.as_ref())
+        crate::catalog::model_routes_including_deselected(&routes, official.as_ref())
     }
 
     pub fn refresh_active_route_models(&self, route_id: &str) {
@@ -1540,22 +1462,6 @@ impl AppState {
         let route = routes
             .into_iter()
             .find(|route| route.id == model.route_id)?;
-        Some((route, model))
-    }
-
-    pub fn route_for_active_review_model(&self, catalog_id: &str) -> Option<(Route, ModelRoute)> {
-        let model = self
-            .active_review_model_routes()
-            .into_iter()
-            .find(|model| model.catalog_id == catalog_id)?;
-        let route = self
-            .proxy
-            .lock()
-            .expect("proxy state poisoned")
-            .active_routes
-            .iter()
-            .find(|route| route.id == model.route_id)?
-            .clone();
         Some((route, model))
     }
 
@@ -2443,25 +2349,13 @@ fn load_inner(root: &std::path::Path) -> AppResult<Option<Inner>> {
 }
 
 fn parse_inner(bytes: &[u8]) -> Option<Inner> {
-    let mut value: serde_json::Value = match serde_json::from_slice(bytes) {
+    let value: serde_json::Value = match serde_json::from_slice(bytes) {
         Ok(value) => value,
         Err(error) => {
             log::warn!("[State] 忽略損壞的設定檔：{error}");
             return None;
         }
     };
-    // Migration: `ReviewPolicy::Follow` was removed. A settings file written
-    // before this had to have persisted the literal string `"follow"` here,
-    // which no longer deserializes -- and since `Inner` deserializes as one
-    // JSON blob, that one bad field would otherwise fail the whole file and
-    // silently reseed every route/override/finding, not just Guardian
-    // policy. Clearing it lets `#[serde(default)]` fall through to `None`,
-    // which resolves to `Always` (see `effective_review_policy`).
-    if value.pointer("/review/policy").and_then(|v| v.as_str()) == Some("follow") {
-        if let Some(review) = value.get_mut("review").and_then(|v| v.as_object_mut()) {
-            review.remove("policy");
-        }
-    }
     match serde_json::from_value(value) {
         Ok(inner) => Some(inner),
         Err(error) => {
@@ -2571,9 +2465,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut inner = Inner {
             routes: seed_routes(),
-            review: ReviewSettings::default(),
             overrides: HashMap::new(),
-            findings: Vec::new(),
             web_search: crate::web_search::WebSearchSettings::default(),
             remote_sidebar_forced: false,
             remote_sidebar_hidden: false,
@@ -2658,229 +2550,44 @@ mod tests {
         {
             let state = AppState::with_data_dir(temp.path().to_path_buf());
             state.set_budget_override("openai-official", Some(42_000));
-            state
-                .set_review_settings(ReviewSettings {
-                    before_send: false,
-                    before_compact: false,
-                    ..ReviewSettings::default()
-                })
-                .unwrap();
         }
         let reopened = AppState::with_data_dir(temp.path().to_path_buf());
         assert_eq!(reopened.budget_override("openai-official"), Some(42_000));
-        assert!(!reopened.review_settings().before_send);
     }
 
-    /// Reproduces the Auto Review breakage from a real installation, using that
-    /// machine's actual providers: an OpenCode Zen route offering the free
-    /// models, and a separate local Qwen route.
-    ///
-    /// Two distinct faults were stacked in the persisted settings, and the first
-    /// one hid the second:
-    ///
-    /// 1. `route_id` named a provider that no longer exists (`opencode-zen-2`
-    ///    after the route had been recreated as `opencode-zen`). Resolution
-    ///    failed before any reviewer was contacted, which is why the symptom was
-    ///    "Auto Review does nothing" rather than a bad review.
-    /// 2. Once the route id is recovered, primary and fallback both land on
-    ///    OpenCode Zen — `mimo-v2.5-free` and `nemotron-3.5-lightning-free` are
-    ///    the same provider — so Failover is still refused. A fallback on the
-    ///    same provider is not a fallback.
-    ///
-    /// Moving the fallback to the Qwen route is what actually makes it run.
+    /// A settings file from an older Vellum may hold settings that no longer
+    /// exist, in shapes nothing can parse any more. They must not cost the
+    /// user the settings that do exist, and the next save drops them.
     #[test]
-    fn auto_review_recovers_a_renamed_provider_but_still_requires_two_of_them() {
+    fn settings_that_no_longer_exist_are_ignored_and_dropped_on_save() {
         let temp = tempfile::tempdir().unwrap();
-        let state = AppState::with_data_dir(temp.path().to_path_buf());
-        state.create_route(
-            CreateRouteInput {
-                name: "OpenCode Zen".into(),
-                base_url: "https://opencode.invalid/v1".into(),
-                model: "big-pickle".into(),
-                wire: WireFormat::Responses,
-                streaming: true,
-                reasoning: true,
-                server_side_resume: false,
-                provider_kind: Some(ProviderKind::OpenAiCompatible),
-                api_key: None,
-                models: Some(vec![
-                    "big-pickle".into(),
-                    "mimo-v2.5-free".into(),
-                    "nemotron-3.5-lightning-free".into(),
-                ]),
-                selected_models: Some(vec![
-                    "big-pickle".into(),
-                    "mimo-v2.5-free".into(),
-                    "nemotron-3.5-lightning-free".into(),
-                ]),
-                context_window: Some(128_000),
-                model_capabilities: Vec::new(),
-            },
-            ProviderKind::OpenAiCompatible,
-            AuthKind::None,
-        );
-        state.create_route(
-            CreateRouteInput {
-                name: "Qwen".into(),
-                base_url: "http://127.0.0.1:8062/v1".into(),
-                model: "qwen".into(),
-                wire: WireFormat::Responses,
-                streaming: true,
-                reasoning: true,
-                server_side_resume: false,
-                provider_kind: Some(ProviderKind::OpenAiCompatible),
-                api_key: None,
-                models: Some(vec!["qwen".into()]),
-                selected_models: Some(vec!["qwen".into()]),
-                context_window: Some(128_000),
-                model_capabilities: Vec::new(),
-            },
-            ProviderKind::OpenAiCompatible,
-            AuthKind::None,
-        );
-        let routes = state.routes();
-        let opencode = routes
-            .iter()
-            .find(|route| route.name == "OpenCode Zen")
-            .expect("opencode route");
-        let qwen = routes
-            .iter()
-            .find(|route| route.name == "Qwen")
-            .expect("qwen route");
-        let models = state.model_routes();
-        let catalog_of = |upstream: &str| {
-            models
-                .iter()
-                .find(|model| model.upstream_model == upstream)
-                .unwrap_or_else(|| panic!("no catalog entry for {upstream}"))
-                .catalog_id
-                .clone()
-        };
-
-        // Fault 1, as persisted on the real machine.
-        let stale = ReviewSettings {
-            before_send: true,
-            route_id: format!("{}-2", opencode.id),
-            model: "mimo-v2.5-free".into(),
-            policy: Some(ReviewPolicy::Failover),
-            fallback_catalog_id: Some(catalog_of("nemotron-3.5-lightning-free")),
-            ..ReviewSettings::default()
-        };
         {
-            let mut guard = state.inner.lock().expect("state poisoned");
-            guard.review = stale.clone();
+            let state = AppState::with_data_dir(temp.path().to_path_buf());
+            state.set_budget_override("openai-official", Some(42_000));
         }
-        let recovered = state.review_settings();
-        assert_eq!(
-            recovered.route_id, opencode.id,
-            "a renamed provider must be recovered from its unambiguous model"
-        );
-
-        // Fault 2 is only visible once fault 1 is out of the way.
-        let same_provider = crate::review::resolve_guardian_route_plan(&recovered, &models)
-            .expect_err("a fallback on the primary's own provider is not a fallback");
-        assert!(
-            same_provider.to_string().contains("不同 Provider"),
-            "the error must name the real cause: {same_provider}"
-        );
-
-        // OpenCode primary, Qwen fallback: the configuration that actually runs.
-        let working = ReviewSettings {
-            fallback_catalog_id: Some(catalog_of("qwen")),
-            ..recovered
+        let path = settings_path(temp.path());
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
         };
-        let plan = crate::review::resolve_guardian_route_plan(&working, &models).unwrap();
-        assert_eq!(plan.primary_catalog_id, catalog_of("mimo-v2.5-free"));
-        assert_eq!(plan.fallback_catalog_id, Some(catalog_of("qwen")));
-        let plan_routes = |catalog: &str| {
-            models
-                .iter()
-                .find(|model| model.catalog_id == catalog)
-                .map(|model| model.route_id.clone())
-                .expect("planned catalog id must belong to a route")
-        };
-        assert_eq!(plan_routes(&plan.primary_catalog_id), opencode.id);
-        assert_eq!(
-            plan_routes(plan.fallback_catalog_id.as_deref().unwrap()),
-            qwen.id
-        );
-    }
+        let mut stored = read();
+        stored["review"] = serde_json::json!({
+            "onEdit": true, "beforeSend": true, "beforeCompact": true,
+            "routeId": "gone", "model": "gone", "policy": "follow",
+        });
+        stored["subagent"] = serde_json::json!({
+            "mode": "custom", "model": "vlm-gone", "reasoningEffort": "high",
+        });
+        stored["findings"] = serde_json::json!([{"id": "1", "severity": "unknown"}]);
+        std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
 
-    /// `Always`/`Failover` must resolve to an enabled review-capable model
-    /// *before* anything is written; an unresolvable selection is rejected
-    /// rather than persisted and only failing later at the next Guardian
-    /// request.
-    #[test]
-    fn review_settings_always_rejects_a_route_that_does_not_resolve() {
-        let temp = tempfile::tempdir().unwrap();
         let state = AppState::with_data_dir(temp.path().to_path_buf());
-        let error = state
-            .set_review_settings(ReviewSettings {
-                before_send: true,
-                route_id: "no-such-route".into(),
-                model: "no-such-model".into(),
-                policy: Some(ReviewPolicy::Always),
-                fallback_catalog_id: None,
-                ..ReviewSettings::default()
-            })
-            .unwrap_err();
-        assert!(format!("{error}").contains("找不到可用的主要模型"));
-        // The rejected save must not have touched the persisted settings.
-        assert_eq!(state.review_settings().policy, None);
-    }
-
-    /// `Failover` additionally requires an existing fallback on a *different*
-    /// Provider — the same invariant the runtime enforces per-request
-    /// (`resolve_guardian_route_plan`), just checked eagerly at save time.
-    #[test]
-    fn review_settings_failover_rejects_a_same_provider_fallback() {
-        let temp = tempfile::tempdir().unwrap();
-        let state = AppState::with_data_dir(temp.path().to_path_buf());
-        state.create_route(
-            CreateRouteInput {
-                name: "Reviewer Provider".into(),
-                base_url: "http://reviewer.test/v1".into(),
-                model: "review-model-a".into(),
-                wire: WireFormat::Chat,
-                streaming: true,
-                reasoning: true,
-                server_side_resume: false,
-                provider_kind: Some(ProviderKind::OpenAiCompatible),
-                api_key: None,
-                models: Some(vec!["review-model-a".into(), "review-model-b".into()]),
-                selected_models: Some(vec!["review-model-a".into(), "review-model-b".into()]),
-                context_window: Some(128_000),
-                model_capabilities: Vec::new(),
-            },
-            ProviderKind::OpenAiCompatible,
-            AuthKind::None,
-        );
-        let route_id = state
-            .routes()
-            .into_iter()
-            .find(|route| route.name == "Reviewer Provider")
-            .unwrap()
-            .id;
-        let models = state.model_routes();
-        let primary = models
-            .iter()
-            .find(|model| model.upstream_model == "review-model-a")
-            .unwrap();
-        let same_provider_fallback = models
-            .iter()
-            .find(|model| model.upstream_model == "review-model-b")
-            .unwrap();
-        let error = state
-            .set_review_settings(ReviewSettings {
-                before_send: true,
-                route_id: route_id.clone(),
-                model: primary.catalog_id.clone(),
-                policy: Some(ReviewPolicy::Failover),
-                fallback_catalog_id: Some(same_provider_fallback.catalog_id.clone()),
-                ..ReviewSettings::default()
-            })
-            .unwrap_err();
-        assert!(format!("{error}").contains("不同 Provider"));
+        assert_eq!(state.budget_override("openai-official"), Some(42_000));
+        assert!(!state.routes().is_empty());
+        state.set_budget_override("openai-official", Some(43_000));
+        let saved = read();
+        for removed in ["review", "subagent", "findings"] {
+            assert!(saved.get(removed).is_none(), "{removed} was written back");
+        }
     }
 
     /// Legacy shape from before Brave-only consolidation: an explicit
@@ -4464,7 +4171,7 @@ mod tests {
             .into_iter()
             .find(|route| route.id == "grok-cli")
             .unwrap();
-        let resolved = state.resolve_compaction_policy(&route, "grok-4.5", false);
+        let resolved = state.resolve_compaction_policy(&route, "grok-4.5");
         assert_eq!(
             resolved.strategy,
             crate::policy::CompactionStrategy::Disabled
@@ -4498,7 +4205,7 @@ mod tests {
             .into_iter()
             .find(|route| route.id == "grok-cli")
             .unwrap();
-        let resolved = state.resolve_compaction_policy_for_session(&route, "grok-4.5", None, false);
+        let resolved = state.resolve_compaction_policy_for_session(&route, "grok-4.5", None);
         assert_eq!(
             resolved.pipeline,
             crate::policy::RequestPipeline::VellumCanonical

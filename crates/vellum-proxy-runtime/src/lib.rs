@@ -217,14 +217,7 @@ pub use resource::{
     DEFAULT_THIRD_PARTY_STREAMS,
 };
 pub use response::normalize_non_streaming_response;
-pub use review::{
-    build_review_prompt, default_review_settings_source, effective_review_policy, findings_schema,
-    guardian_assessment, guardian_assessment_from_chat_body, has_guardian_assessment,
-    is_guardian_request, is_guardian_request_with_upstream_model, parse_findings, parse_severity,
-    prepare_guardian_request, resolve_guardian_route_plan, severity_rank, sort_and_dedupe_findings,
-    Finding, ReviewModelRoute, ReviewPolicy, ReviewRoutePlan, ReviewSettings, ReviewSettingsSource,
-    Severity, StaticReviewSettingsSource, AUTO_REVIEW_MODEL,
-};
+pub use review::{is_guardian_request, AUTO_REVIEW_MODEL};
 pub use route::{
     grok_responses_readiness, projected_wire, rewrite_grok_chat_routes, ContinuationTail,
     GrokWireRoute, ReasoningReplay, ResolvedRoute, RouteCatalog, RuntimeAccessMode,
@@ -243,7 +236,7 @@ pub use server::{
     version_payload,
 };
 pub use snapshot::{
-    CompactionPolicySnapshot, ReviewPolicySnapshot, RuntimePolicySnapshot, RuntimeRouteSnapshot,
+    CompactionPolicySnapshot, RuntimePolicySnapshot, RuntimeRouteSnapshot,
     RuntimeSnapshot, ShellContractSnapshot, WebSearchPolicySnapshot,
 };
 pub use sse::{

@@ -108,8 +108,6 @@ impl OfficialRoutingContext {
                     .get("model")
                     .and_then(serde_json::Value::as_str)
                     == Some("codex-auto-review")
-                    || request.metadata.review_run_id.is_some()
-                    || request.metadata.review_official_account_id.is_some()
                 {
                     "review"
                 } else {
@@ -168,35 +166,12 @@ pub trait OfficialAuthProvider: Send + Sync {
     }
     async fn authorize(&self, route_id: &str) -> Result<OfficialAuthDecision, String>;
 
-    /// Ordinary requests may use session-aware allocation. Explicit review
-    /// billing remains authoritative, including on hosts with one credential.
+    /// Lets a host with several credentials allocate one per session. Hosts
+    /// with one credential ignore the context.
     async fn authorize_with_context(
         &self,
         route_id: &str,
-        account_id: Option<&str>,
         _context: &OfficialRoutingContext,
-    ) -> Result<OfficialAuthDecision, String> {
-        self.authorize_as(route_id, account_id).await
-    }
-
-    /// Authorize against a *named* managed account instead of whichever one
-    /// is currently the default. Used by the Auto Review pipeline so a
-    /// review that runs on the Official plane can be billed to an account
-    /// the user picked for reviewing, without moving their normal turns.
-    ///
-    /// The default implementation ignores `account_id` and delegates, which
-    /// is the honest answer for every host that has exactly one managed
-    /// grant (the headless daemon, the remote agent, the unconfigured and
-    /// native-Codex providers): it cannot choose, so it does not pretend
-    /// to. Callers must not assume the request was honoured -- the returned
-    /// `Managed` decision carries the account that actually paid, and
-    /// `ResolvedAuth::resolve` refuses the request when that is not the
-    /// account that was asked for. Silently billing a different account is
-    /// worse than failing.
-    async fn authorize_as(
-        &self,
-        route_id: &str,
-        _account_id: Option<&str>,
     ) -> Result<OfficialAuthDecision, String> {
         self.authorize(route_id).await
     }

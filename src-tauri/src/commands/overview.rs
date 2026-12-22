@@ -239,19 +239,6 @@ fn get_sessions_inner(state: &AppState) -> AppResult<Vec<SessionStatus>> {
                         .unwrap_or(crate::budget::FALLBACK_TOKENS),
                     crate::budget::DEFAULT_COMPACT_THRESHOLD,
                 ));
-            // Releases before the Auto Review isolation fix persisted every
-            // Guardian assessment as a synthetic response-history session.
-            // Such rows have no matching Codex rollout runtime and use the
-            // configured reviewer route/model.  Hide only that legacy shape;
-            // real Codex sessions still have a rollout runtime entry.
-            if is_legacy_review_snapshot(
-                &snapshot.route_id,
-                model_name,
-                session_runtime,
-                &state.review_settings(),
-            ) {
-                return None;
-            }
             let window_tokens = session_runtime
                 .and_then(|runtime| runtime.window_tokens)
                 .unwrap_or(configured_window);
@@ -310,21 +297,6 @@ fn is_user_facing_session_key(
         }
         _ => true,
     }
-}
-
-fn is_legacy_review_snapshot(
-    route_id: &str,
-    model: &str,
-    runtime: Option<&crate::codex::CodexSessionRuntime>,
-    review: &ReviewSettings,
-) -> bool {
-    let has_codex_runtime = runtime.is_some_and(|runtime| {
-        runtime.label.is_some() || runtime.used_tokens.is_some() || runtime.window_tokens.is_some()
-    });
-    !has_codex_runtime
-        && !review.route_id.is_empty()
-        && route_id == review.route_id
-        && model.eq_ignore_ascii_case(&review.model)
 }
 
 #[tauri::command]
@@ -947,7 +919,7 @@ async fn build_overview(state: &AppState, force_refresh: bool) -> AppResult<Over
                 last_journal_retention_deleted: telemetry.last_journal_retention_deleted,
             }),
         },
-        findings: state.findings(),
+        findings: Vec::new(),
     })
 }
 
@@ -1320,35 +1292,6 @@ mod tests {
         let mut deleted = "退租的供應商".to_string();
         resolve_provider_name(&names, "gone", &mut deleted);
         assert_eq!(deleted, "退租的供應商");
-    }
-
-    #[test]
-    fn legacy_auto_review_snapshot_is_not_a_work_session() {
-        let review = ReviewSettings {
-            route_id: "weikuwu".into(),
-            model: "nemotron-3-ultra".into(),
-            ..ReviewSettings::default()
-        };
-        assert!(is_legacy_review_snapshot(
-            "weikuwu",
-            "nemotron-3-ultra",
-            None,
-            &review
-        ));
-
-        let runtime = crate::codex::CodexSessionRuntime {
-            label: Some("real task".into()),
-            ..crate::codex::CodexSessionRuntime::default()
-        };
-        assert!(!is_legacy_review_snapshot(
-            "weikuwu",
-            "nemotron-3-ultra",
-            Some(&runtime),
-            &review
-        ));
-        assert!(!is_legacy_review_snapshot(
-            "weikuwu", "GLM-5.2", None, &review
-        ));
     }
 
     #[test]

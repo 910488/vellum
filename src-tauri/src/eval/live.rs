@@ -207,11 +207,6 @@ pub fn stage_production_desktop_state() -> AppResult<(tempfile::TempDir, AppStat
     }
     let state = AppState::with_data_dir(dst.to_path_buf());
     state.activate_proxy_routes();
-    let mut review = state.review_settings();
-    review.before_send = false;
-    review.on_edit = false;
-    review.before_compact = false;
-    state.set_review_settings(review)?;
     Ok((temp, state))
 }
 
@@ -947,9 +942,6 @@ async fn grok_direct_responses_sse(
         metadata: RequestMetadata {
             request_id: format!("grok-direct-{}", ulid::Ulid::new()),
             received_at_ms: 0,
-            review_run_id: None,
-            review_role: None,
-            primary_failure_reason: None,
             connection_id: None,
             ..Default::default()
         },

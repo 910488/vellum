@@ -39,11 +39,6 @@ pub fn list_model_routes(state: State<'_, AppState>) -> AppResult<Vec<ModelRoute
     Ok(state.model_routes())
 }
 
-#[tauri::command]
-pub fn list_review_model_routes(state: State<'_, AppState>) -> AppResult<Vec<ModelRoute>> {
-    Ok(state.review_model_routes())
-}
-
 #[tauri::command(rename_all = "camelCase")]
 pub fn get_context_budget(
     catalog_id: String,

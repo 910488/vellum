@@ -60,29 +60,6 @@ pub struct RequestMetadata {
     pub official_cache_affinity: OfficialCacheAffinity,
     pub request_id: String,
     pub received_at_ms: u64,
-    /// Auto Review run id when this request is a guardian execution (M9);
-    /// used for review usage attribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_run_id: Option<String>,
-    /// `"primary"` or `"fallback"` when this request is one leg of a
-    /// guardian dispatch; `None` for every non-guardian request. Threaded
-    /// into the [`crate::usage::UsageRecord`] this exchange produces so
-    /// review usage stats can tell primary and fallback attempts apart
-    /// instead of collapsing them into whichever ran last.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_role: Option<String>,
-    /// Proxy-internal marker for a request already projected as one Guardian
-    /// reviewer leg. This is distinct from `review_role`: inner attempt usage
-    /// deliberately leaves attribution unset until the winning leg is known.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub guardian_dispatch: bool,
-    /// A short, human-readable reason the primary reviewer was unavailable,
-    /// set only on the fallback leg of a guardian dispatch. Deliberately
-    /// bounded (a route name plus a status/category, never the raw upstream
-    /// error body) so a verbose or adversarial provider response can never
-    /// balloon a usage record.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub primary_failure_reason: Option<String>,
     /// WebSocket connection identity for this exchange, assigned once per
     /// client socket by the Responses WebSocket bridge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,12 +80,6 @@ pub struct RequestMetadata {
     /// id to the newly selected account.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_portable_official_handoff: bool,
-    /// The managed ChatGPT account this request must bill to, set only on
-    /// the legs of a guardian dispatch whose Auto Review policy names a
-    /// review-specific account. An account id, never a token -- the same
-    /// identifier the accounts list already shows in the UI.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_official_account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,16 +194,11 @@ mod tests {
                 official_cache_affinity: Default::default(),
                 request_id: "req-1".into(),
                 received_at_ms: 1_700_000_000_000,
-                review_run_id: None,
-                review_role: None,
-                guardian_dispatch: false,
-                primary_failure_reason: None,
                 connection_id: None,
                 official_socket_affinity: None,
                 codex_identity: None,
                 codex_capabilities: None,
                 force_portable_official_handoff: false,
-                review_official_account_id: None,
             },
         };
         let encoded = serde_json::to_value(&request).unwrap();
@@ -257,16 +223,11 @@ mod tests {
             official_cache_affinity: Default::default(),
             request_id: "req-2".into(),
             received_at_ms: 1_700_000_000_000,
-            review_run_id: None,
-            review_role: None,
-            guardian_dispatch: false,
-            primary_failure_reason: None,
             connection_id: None,
             official_socket_affinity: None,
             codex_identity: Some(identity),
             codex_capabilities: None,
             force_portable_official_handoff: false,
-            review_official_account_id: None,
         };
 
         assert!(metadata.has_exact_codex_parent());
