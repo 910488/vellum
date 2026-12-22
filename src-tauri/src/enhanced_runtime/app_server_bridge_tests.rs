@@ -799,6 +799,42 @@ fn server_request_ids_are_namespaced_and_routed_back() {
 }
 
 #[test]
+fn a_new_style_dynamic_tool_reply_is_rewritten_only_for_the_enhanced_core() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = state(&temp);
+    let mut reply_on = |plane: ExecutionPlane| {
+        let actions = state
+            .on_child_line(
+                plane,
+                r#"{"id":7,"method":"item/tool/call","params":{"tool":"browser"}}"#,
+            )
+            .unwrap();
+        let BridgeAction::ToClient(request) = &actions[0] else {
+            panic!("expected client request")
+        };
+        let response = json!({
+            "id": request["id"],
+            "result": {"success": false, "errorMessage": "browser is closed"}
+        });
+        let actions = state.on_client_line(&response.to_string()).unwrap();
+        let BridgeAction::ToChild(_, response) = &actions[0] else {
+            panic!("expected child response")
+        };
+        response["result"].clone()
+    };
+
+    assert_eq!(
+        reply_on(ExecutionPlane::EnhancedCodex)["contentItems"][0]["text"],
+        "browser is closed"
+    );
+    // The official core speaks the same protocol version as Desktop.
+    assert_eq!(
+        reply_on(ExecutionPlane::OfficialCodex),
+        json!({"success": false, "errorMessage": "browser is closed"})
+    );
+}
+
+#[test]
 fn initialize_reaches_both_children_and_only_ready_after_both_answer() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
