@@ -327,7 +327,7 @@ pub fn broadcast_environment_change() {
 /// Unit tests get a per-thread stand-in for the per-user environment.
 ///
 /// The real one is shared with the developer's own Codex Desktop. A test that
-/// disabled Enhanced in a temp data root found no lease there, read the real
+/// released the lease in a temp data root found no lease there, read the real
 /// `CODEX_CLI_PATH`, saw a Vellum bridge, and deleted it, so `cargo test`
 /// quietly disarmed the Vellum the developer was running.
 #[cfg(test)]

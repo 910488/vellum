@@ -69,11 +69,6 @@ export const OFFLINE_COMMANDS = Object.freeze([
     ],
     log: "logs/app-replay-compaction.txt",
   },
-  {
-    id: "offline.enhanced-gate-status",
-    argv: ["node", "scripts/enhanced-gate.mjs", "status"],
-    log: "logs/enhanced-gate-status.txt",
-  },
 ]);
 
 /** Offline contract cases that are covered by the command group above rather than extra shells. */

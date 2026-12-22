@@ -1,18 +1,11 @@
 ; Codex Desktop, not Vellum, starts the bundled bridge (through CODEX_CLI_PATH),
-; and the bridge starts the Enhanced core and relay. They can outlive Vellum
-; and keep their executables open, so the installer stops them before it
-; overwrites or removes the files.
+; and the bridge starts the relay. They can outlive Vellum and keep their
+; executables open, so the installer stops them before it overwrites or removes
+; the files.
 !include "LogicLib.nsh"
 Var VellumRetiredMask
 Var VellumRetiredSuffix
 
-!ifndef VELLUM_INSTALL_CORE
-  !if /FileExists "${__FILEDIR__}\..\binaries\vellum-enhanced-codex.exe"
-    !define VELLUM_INSTALL_CORE 1
-  !else
-    !define VELLUM_INSTALL_CORE 0
-  !endif
-!endif
 !ifndef VELLUM_INSTALL_BRIDGE
   !if /FileExists "${__FILEDIR__}\..\binaries\vellum-codex-app-server.exe"
     !define VELLUM_INSTALL_BRIDGE 1
@@ -42,13 +35,13 @@ Var VellumRetiredSuffix
 Function VellumRollbackRetiredImages
   Push $R2
   !insertmacro VELLUM_RESTORE_IMAGE "vellum-codex-relay.exe" 32
-  !insertmacro VELLUM_RESTORE_IMAGE "vellum-enhanced-codex.exe" 16
   !insertmacro VELLUM_RESTORE_IMAGE "vellum-codex-app-server.exe" 8
   !insertmacro VELLUM_RESTORE_IMAGE "binaries\vellum-codex-relay.exe" 4
-  !insertmacro VELLUM_RESTORE_IMAGE "binaries\vellum-enhanced-codex.exe" 2
   !insertmacro VELLUM_RESTORE_IMAGE "binaries\vellum-codex-app-server.exe" 1
   Pop $R2
 FunctionEnd
+; A bridge from an earlier version may still be running its own core, named
+; vellum-enhanced-codex.exe.
 !macro VELLUM_STOP_SIDECARS
   Push $R2
   nsExec::Exec 'taskkill /F /T /IM vellum-codex-app-server.exe'
@@ -84,9 +77,6 @@ FunctionEnd
 !if ${VELLUM_INSTALL_BRIDGE} == 1
   !insertmacro VELLUM_RETIRE_IMAGE "binaries\vellum-codex-app-server.exe" 1
 !endif
-!if ${VELLUM_INSTALL_CORE} == 1
-  !insertmacro VELLUM_RETIRE_IMAGE "binaries\vellum-enhanced-codex.exe" 2
-!endif
 !if ${VELLUM_INSTALL_RELAY} == 1
   !insertmacro VELLUM_RETIRE_IMAGE "binaries\vellum-codex-relay.exe" 4
 !endif
@@ -110,10 +100,8 @@ FunctionEnd
 !macro NSIS_HOOK_POSTINSTALL
   Push $R2
   !insertmacro VELLUM_RESTORE_UNREPLACED_IMAGE "vellum-codex-relay.exe" 32
-  !insertmacro VELLUM_RESTORE_UNREPLACED_IMAGE "vellum-enhanced-codex.exe" 16
   !insertmacro VELLUM_RESTORE_UNREPLACED_IMAGE "vellum-codex-app-server.exe" 8
   !insertmacro VELLUM_RESTORE_UNREPLACED_IMAGE "binaries\vellum-codex-relay.exe" 4
-  !insertmacro VELLUM_RESTORE_UNREPLACED_IMAGE "binaries\vellum-enhanced-codex.exe" 2
   !insertmacro VELLUM_RESTORE_UNREPLACED_IMAGE "binaries\vellum-codex-app-server.exe" 1
   Pop $R2
 !macroend

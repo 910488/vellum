@@ -1,4 +1,4 @@
-//! Independently releasable updates for desktop and Enhanced core.
+//! Signed updates for the desktop app.
 //!
 //! Trust is Ed25519 over the raw manifest bytes, then SHA-256 of each asset.
 //! SHA-256 alone is never a source of trust. Live GitHub auto-update stays
@@ -6,8 +6,6 @@
 
 mod apply;
 mod cache;
-mod core_package;
-mod core_slots;
 mod desktop_install;
 mod engine;
 mod github;
@@ -22,18 +20,9 @@ mod select;
 mod trust;
 
 pub use apply::{
-    core_may_promote, desktop_may_apply, download_does_not_clear_restart_reasons,
-    idle_handoff_decision, ApplyDecision, CorePromoteInput, DesktopApplyInput, IdleEvidence,
+    desktop_may_apply, download_does_not_clear_restart_reasons, ApplyDecision, DesktopApplyInput,
 };
-pub use cache::{extract_verified_archive, stage_bytes, CacheError};
-pub use core_package::stage_verified_core;
-pub use core_slots::{
-    arm_core_pending_apply, conclude_pending_core, consume_core_pending_apply,
-    next_start_should_apply_pending, pending_core, persist_signed_core_trust, persist_slots,
-    promote_pending, resolve_enhanced_runtime, rollback_to_previous, signed_core_digest,
-    signed_core_digest_with, signed_core_identity, signed_core_identity_with, slot_tree_root,
-    CoreConclude, CoreSlot, CoreSlotFile, CoreSlots, ResolvedCore, RuntimeSource,
-};
+pub use cache::{stage_bytes, CacheError};
 pub use engine::{
     apply_staged_on_exit, apply_update, cancel_download, check_updates, download_update,
     get_status, progress_from, reconcile_desktop_after_restart, rollback_update, set_preferences,
@@ -42,14 +31,14 @@ pub use engine::{
 pub use github::{
     parse_github_releases, GithubAsset, GithubRelease, ListedReleases, MemorySource, ReleaseSource,
 };
-pub use observe::{desktop_apply_input, live_idle_evidence, live_idle_evidence_from};
+pub use observe::{desktop_apply_input, live_open_turns};
 pub use schedule::{cancel_scheduled_restart, restart_schedule, schedule_restart, RestartSchedule};
 
 pub use journal::{Journal, JournalEntry};
 pub use machine::{UpdateEvent, UpdatePhase};
 pub use manifest::{
-    sign_raw, verify_asset_sha256, verify_signed_manifest, AssetRef, CompatRange, CoreFile,
-    CoreManifest, CoreTarget, UpdateManifest, MANIFEST_SCHEMA_VERSION,
+    sign_raw, verify_asset_sha256, verify_signed_manifest, AssetRef, CompatRange, UpdateManifest,
+    MANIFEST_SCHEMA_VERSION,
 };
 pub use resume::{remember_running_proxy, take_proxy_resume};
 pub use select::{select_compatible, Channel, ReleaseCandidate, SelectContext, Selection};
@@ -178,35 +167,31 @@ const AUTO_CHECK_JITTER_SECS: u64 = 5 * 60;
 #[serde(rename_all = "camelCase")]
 pub enum UpdateComponent {
     Desktop,
-    Core,
 }
 
 impl UpdateComponent {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Desktop => "desktop",
-            Self::Core => "core",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "desktop" => Some(Self::Desktop),
-            "core" => Some(Self::Core),
             _ => None,
         }
     }
 
     pub fn github_repo(self) -> &'static str {
         match self {
-            Self::Desktop | Self::Core => "910488/vellum",
+            Self::Desktop => "910488/vellum",
         }
     }
 
     pub fn tag_prefix(self) -> &'static str {
         match self {
             Self::Desktop => "desktop-v",
-            Self::Core => "core-v",
         }
     }
 }
@@ -217,8 +202,6 @@ pub struct UpdatePreferences {
     pub channel: Channel,
     pub auto_check: bool,
     pub auto_download: bool,
-    /// Preview-only Enhanced idle handoff. Default off; v1 stays on next-start.
-    pub core_idle_handoff: bool,
 }
 
 impl Default for UpdatePreferences {
@@ -227,7 +210,6 @@ impl Default for UpdatePreferences {
             channel: Channel::Stable,
             auto_check: true,
             auto_download: true,
-            core_idle_handoff: false,
         }
     }
 }
@@ -255,8 +237,6 @@ pub struct LayerStatus {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatusSnapshot {
     pub desktop: LayerStatus,
-    pub core: LayerStatus,
-    pub core_runtime: CoreRuntimeStatus,
     pub preferences: UpdatePreferences,
     pub live_auto_update: bool,
     pub attention: UpdateAttention,
@@ -266,14 +246,6 @@ pub struct UpdateStatusSnapshot {
     /// A Desktop restart that waits for running work to finish.
     #[serde(default)]
     pub restart_schedule: Option<RestartSchedule>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CoreRuntimeStatus {
-    pub active_version: Option<String>,
-    pub pending_version: Option<String>,
-    pub missing: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -346,8 +318,7 @@ pub fn spawn_auto_check(app: AppHandle, data_root: PathBuf) {
 /// One "update Vellum": check, then fetch what this machine needs.
 ///
 /// Desktop is only staged; it installs when Vellum quits or on an explicit
-/// restart. A downloaded core is pending and the next Codex launch takes it.
-/// A failure in one part is recorded on its layer and does not stop the other.
+/// restart. A failed download is recorded on its layer.
 pub async fn update_vellum(state: &AppState) -> crate::error::AppResult<UpdateStatusSnapshot> {
     let snapshot = check_updates(state, None).await?;
     let root = state.data_root();
@@ -355,15 +326,9 @@ pub async fn update_vellum(state: &AppState) -> crate::error::AppResult<UpdateSt
     if !snapshot.live_auto_update {
         return Ok(snapshot);
     }
-    for component in [UpdateComponent::Desktop, UpdateComponent::Core] {
-        let layer = match component {
-            UpdateComponent::Desktop => &snapshot.desktop,
-            _ => &snapshot.core,
-        };
-        if layer.phase == UpdatePhase::Available {
-            if let Err(error) = download_update(state, component).await {
-                log::warn!("[Updates] {} download failed: {error}", component.as_str());
-            }
+    if snapshot.desktop.phase == UpdatePhase::Available {
+        if let Err(error) = download_update(state, UpdateComponent::Desktop).await {
+            log::warn!("[Updates] desktop download failed: {error}");
         }
     }
     Ok(get_status(state))

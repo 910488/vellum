@@ -3,7 +3,7 @@
 //! Desktop's main process sends every renderer backend request (`/wham/*`,
 //! `/accounts/*`, ...) to its workspace's backend origin and attaches the
 //! signed-in account's token to it. That origin comes from the app-server's
-//! `account/read` (`workspaceRouting.backendOrigin`), and the Enhanced bridge
+//! `account/read` (`workspaceRouting.backendOrigin`), and the bridge
 //! points it here so Vellum can answer one question differently: Desktop
 //! disables its composer when `/wham/usage` says the *signed-in* account is
 //! out of quota, even though the turn itself goes through this proxy and is

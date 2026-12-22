@@ -1,217 +1,6 @@
 use super::*;
 
 #[test]
-fn async_compaction_config_downgrades_only_enhanced_thread_methods() {
-    for method in ["thread/start", "thread/resume", "thread/fork"] {
-        for (config, expected) in [
-            (
-                json!({"features.async_compaction":{"enabled":true,"future":42}}),
-                json!({"features.async_compaction":true}),
-            ),
-            (
-                json!({"features.async_compaction":{"enabled":false}}),
-                json!({"features.async_compaction":false}),
-            ),
-            (
-                json!({"features.async_compaction":{}}),
-                json!({"features.async_compaction":false}),
-            ),
-            (
-                json!({"features.async_compaction":{"enabled":"true"}}),
-                json!({"features.async_compaction":false}),
-            ),
-            (
-                json!({"features.async_compaction":true}),
-                json!({"features.async_compaction":true}),
-            ),
-            (
-                json!({"features.async_compaction":false}),
-                json!({"features.async_compaction":false}),
-            ),
-            (
-                json!({"features":{"async_compaction":{"enabled":true},"guardianv2":{"enabled":true},"multi_agent_v2":{"enabled":true}}}),
-                json!({"features":{"async_compaction":true,"guardianv2":{"enabled":true},"multi_agent_v2":{"enabled":true}}}),
-            ),
-            (
-                json!({"features":{"async_compaction":{"enabled":false}}}),
-                json!({"features":{"async_compaction":false}}),
-            ),
-            (
-                json!({"features":{"async_compaction":true}}),
-                json!({"features":{"async_compaction":true}}),
-            ),
-            (
-                json!({"features":{"async_compaction":false}}),
-                json!({"features":{"async_compaction":false}}),
-            ),
-            (
-                json!({"features.async_compaction.enabled":true,"features.async_compaction.future":{"nested":true}}),
-                json!({"features.async_compaction":true}),
-            ),
-            (
-                json!({"features.async_compaction.enabled":false,"features.async_compaction.future":true}),
-                json!({"features.async_compaction":false}),
-            ),
-            (
-                json!({"features.async_compaction.enabled":{"enabled":true}}),
-                json!({}),
-            ),
-            (json!({"features.async_compaction.future":false}), json!({})),
-            (
-                json!({"features.async_compaction":false,"features.async_compaction.enabled":true}),
-                json!({"features.async_compaction":false}),
-            ),
-        ] {
-            let original = json!({"id":1,"method":method,"params":{"config":config,"baseInstructions":"features.async_compaction stays literal"}});
-            let mut official = original.clone();
-            normalize_enhanced_guardian_config(ExecutionPlane::OfficialCodex, &mut official);
-            assert_eq!(official, original);
-            let mut enhanced = original;
-            normalize_enhanced_guardian_config(ExecutionPlane::EnhancedCodex, &mut enhanced);
-            assert_eq!(enhanced["params"]["config"], expected, "{method}");
-            assert_eq!(
-                enhanced["params"]["baseInstructions"],
-                "features.async_compaction stays literal"
-            );
-        }
-    }
-    let mut other = json!({"method":"config/write","params":{"config":{"features.async_compaction":{"enabled":true}}}});
-    let before = other.clone();
-    normalize_enhanced_guardian_config(ExecutionPlane::EnhancedCodex, &mut other);
-    assert_eq!(other, before);
-}
-
-#[test]
-fn async_compaction_is_normalized_on_real_start_resume_and_fork_routes() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut bridge = state(&temp);
-    let start = json!({"id":201,"method":"thread/start","params":{"modelProvider":"qwen","model":"qwen3-coder",
-        "config":{"features.async_compaction":{"enabled":true},"features.guardianv2":{"enabled":true,"thread_context":true}}}});
-    let actions = bridge.on_client_line(&start.to_string()).unwrap();
-    let BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, forwarded) = &actions[0] else {
-        panic!("expected Enhanced");
-    };
-    assert_eq!(
-        forwarded["params"]["config"]["features.async_compaction"],
-        true
-    );
-    assert_eq!(
-        forwarded["params"]["config"]["features.guardianv2"],
-        json!({"enabled":true})
-    );
-    bridge
-        .on_child_line(
-            ExecutionPlane::EnhancedCodex,
-            &json!({"id":201,"result":{"thread":{"id":"async-thread"}}}).to_string(),
-        )
-        .unwrap();
-    for method in ["thread/resume", "thread/fork"] {
-        let request = json!({"id":202,"method":method,"params":{"threadId":"async-thread",
-            "config":{"features":{"async_compaction":{"enabled":true},"multi_agent_v2":{"enabled":true}}}}});
-        let actions = bridge.on_client_line(&request.to_string()).unwrap();
-        let BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, forwarded) = &actions[0] else {
-            panic!("expected Enhanced");
-        };
-        assert_eq!(
-            forwarded["params"]["config"]["features"]["async_compaction"],
-            true
-        );
-        assert_eq!(
-            forwarded["params"]["config"]["features"]["multi_agent_v2"],
-            json!({"enabled":true})
-        );
-    }
-    let request = json!({"id":203,"method":"thread/start","params":{"modelProvider":"openai","model":"gpt-5",
-        "config":{"features.async_compaction":{"enabled":true},"features.async_compaction.future":true}}});
-    let actions = bridge.on_client_line(&request.to_string()).unwrap();
-    let BridgeAction::ToChild(ExecutionPlane::OfficialCodex, forwarded) = &actions[0] else {
-        panic!("expected Official");
-    };
-    assert_eq!(forwarded["params"]["config"], request["params"]["config"]);
-}
-
-
-#[test]
-fn guardian_deprecated_context_is_translated_only_for_enhanced_config() {
-    for method in ["thread/start", "thread/resume", "thread/fork"] {
-        for config in [
-            json!({"features.guardianv2": {"enabled": true, "thread_context": true, "review_threshold": 0.7}}),
-            json!({"features": {"guardianv2": {"enabled": true, "thread_context": false, "review_threshold": 0.7}}}),
-            json!({"features.guardianv2.enabled": true, "features.guardianv2.thread_context": true,
-                "features.guardianv2.review_threshold": 0.7}),
-        ] {
-            let original = json!({"id":1,"method":method,"params":{"config":config,"approvalPolicy":"on-request"}});
-            let mut official = original.clone();
-            normalize_enhanced_guardian_config(ExecutionPlane::OfficialCodex, &mut official);
-            assert_eq!(official, original);
-            let mut enhanced = original;
-            normalize_enhanced_guardian_config(ExecutionPlane::EnhancedCodex, &mut enhanced);
-            assert!(!enhanced.to_string().contains("thread_context"));
-            assert!(enhanced.to_string().contains("review_threshold"));
-            assert_eq!(enhanced["params"]["approvalPolicy"], "on-request");
-            assert!(enhanced.to_string().contains("true"));
-        }
-    }
-}
-
-#[test]
-fn guardian_active_settings_and_nonconfig_content_are_never_removed() {
-    for enabled in [true, false] {
-        let mut request = json!({"method":"thread/start","params":{
-            "config":{"features.guardianv2":{"enabled":enabled,"thread_context":true,
-                "review_scope":{"computer_use_only":false},"unknown_future_setting":42}},
-            "baseInstructions":"thread_context must remain literal text"}});
-        normalize_enhanced_guardian_config(ExecutionPlane::EnhancedCodex, &mut request);
-        assert_eq!(request["params"]["config"]["features.guardianv2"], json!({
-            "enabled":enabled,"review_scope":{"computer_use_only":false},"unknown_future_setting":42}));
-        assert_eq!(request["params"]["baseInstructions"], "thread_context must remain literal text");
-    }
-    let mut boolean = json!({"method":"thread/start","params":{"config":{"features.guardianv2":false}}});
-    let before = boolean.clone();
-    normalize_enhanced_guardian_config(ExecutionPlane::EnhancedCodex, &mut boolean);
-    assert_eq!(boolean, before);
-}
-
-#[test]
-fn guardian_config_is_normalized_on_the_real_third_party_route() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut bridge = state(&temp);
-    let guardian = json!({"enabled":true,"thread_context":true,"review_threshold":0.7});
-    let start = json!({"id":101,"method":"thread/start","params":{
-        "modelProvider":"qwen","model":"qwen3-coder","config":{"features.guardianv2":guardian}}});
-    let actions = bridge.on_client_line(&start.to_string()).unwrap();
-    let BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, forwarded) = &actions[0] else {
-        panic!("third-party thread must use Enhanced")
-    };
-    assert_eq!(
-        forwarded["params"]["config"]["features.guardianv2"],
-        json!({"enabled":true,"review_threshold":0.7})
-    );
-    bridge
-        .on_child_line(
-            ExecutionPlane::EnhancedCodex,
-            &json!({"id":101,"result":{"thread":{"id":"guardian-thread"}}}).to_string(),
-        )
-        .unwrap();
-    for method in ["thread/resume", "thread/fork"] {
-        let request = json!({"id":102,"method":method,"params":{"threadId":"guardian-thread",
-            "config":{"features.guardianv2":{"enabled":true,"thread_context":true,"review_threshold":0.7}}}});
-        let actions = bridge.on_client_line(&request.to_string()).unwrap();
-        let BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, forwarded) = &actions[0] else {
-            panic!("bound third-party thread must stay on Enhanced")
-        };
-        assert!(forwarded.pointer("/params/config/features.guardianv2/thread_context").is_none());
-    }
-    let official = json!({"id":103,"method":"thread/start","params":{"modelProvider":"openai","model":"gpt-5",
-        "config":{"features.guardianv2":{"thread_context":true}}}});
-    let actions = bridge.on_client_line(&official.to_string()).unwrap();
-    let BridgeAction::ToChild(ExecutionPlane::OfficialCodex, forwarded) = &actions[0] else {
-        panic!("official thread must stay on Official")
-    };
-    assert_eq!(forwarded["params"]["config"], official["params"]["config"]);
-}
-
-#[test]
 fn native_computer_use_helpers_bypass_the_desktop_relay() {
     for name in [
         "codex-computer-use.exe",
@@ -288,7 +77,10 @@ fn native_tool_delegation_preserves_native_auth_and_policy_without_remote_owners
     let browser = native_tool_app_server_command(&official, &browser_args);
     assert_eq!(
         browser.get_args().collect::<Vec<_>>(),
-        browser_args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>()
+        browser_args
+            .iter()
+            .map(std::ffi::OsStr::new)
+            .collect::<Vec<_>>()
     );
     assert_eq!(browser.get_envs().collect::<HashMap<_, _>>(), overrides);
 }
@@ -342,36 +134,8 @@ fn desktops_startup_config_read_runs_once_on_the_core_it_names() {
     assert_eq!(overrides[std::ffi::OsStr::new("CODEX_CLI_PATH")], None);
 }
 
-#[test]
-fn desktop_feature_flags_map_to_the_session_loader_profile() {
-    for profile in [
-        AblationProfile::E0,
-        AblationProfile::E1,
-        AblationProfile::E2,
-        AblationProfile::E3,
-        AblationProfile::E4,
-        AblationProfile::E5,
-    ] {
-        assert_eq!(
-            ablation_profile_label(profile.features()),
-            Some(profile.as_str()),
-            "the bridge and the Enhanced session loader must select the same hooks"
-        );
-    }
-    assert_eq!(
-        ablation_profile_label(EnhancedRuntimeFeatures {
-            qwen_tool_reliability: true,
-            deepseek_context_recovery: false,
-            qwen_bounded_continuation: true,
-            repetition_notice: false,
-            intent_continuation: false,
-        }),
-        None,
-        "a custom JSON feature set must not be overwritten by an E0 compatibility selector"
-    );
-}
 use crate::enhanced_runtime::backend_relay;
-use crate::enhanced_runtime::qualification::{JournalEntry, ENHANCED_EVENT_NOTIFICATION};
+use crate::enhanced_runtime::bridge_journal::JournalEntry;
 use crate::enhanced_runtime::ModelProviderRoute;
 
 fn state(temp: &tempfile::TempDir) -> BridgeState {
@@ -385,23 +149,14 @@ fn state(temp: &tempfile::TempDir) -> BridgeState {
             runtime_digest: "official-digest".into(),
             ..ChildAttestation::default()
         },
-        ChildAttestation {
-            binary_sha256: "sha256:enhanced".into(),
-            runtime_digest: "enhanced-digest".into(),
-            ..ChildAttestation::default()
-        },
     );
     BridgeState::new(
         ThreadRuntimeBindingStore::open(temp.path().join("bindings.sqlite")).unwrap(),
-        TrustedProviderSet::new(
-            vec!["openai".into()],
-            vec!["qwen".into(), "deepseek".into(), "grok".into()],
-        ),
+        TrustedProviderSet::new(vec!["qwen".into(), "deepseek".into(), "grok".into()]),
         "official-digest".into(),
-        "enhanced-digest".into(),
         TrustedModelProviderMap::default(),
         attestation,
-        QualificationJournal::new(temp.path().join("journal.jsonl"), "launch-test".into()),
+        BridgeJournal::new(temp.path().join("journal.jsonl"), "launch-test".into()),
     )
 }
 
@@ -419,9 +174,7 @@ fn desktop_rate_limit_snapshot_does_not_block_provider_turns() {
         }))]
     );
     assert!(bridge
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"secondary":{"usedPercent":100}}}}"#,
+        .on_child_line(r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"secondary":{"usedPercent":100}}}}"#,
         )
         .unwrap()
         .is_empty());
@@ -431,39 +184,39 @@ fn desktop_rate_limit_snapshot_does_not_block_provider_turns() {
             r#"{"id":8,"method":"thread/start","params":{"modelProvider":"qwen","model":"qwen3-coder"}}"#,
         )
         .unwrap();
-    assert!(matches!(
-        &actions[0],
-        BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, _)
-    ));
+    assert!(matches!(&actions[0], BridgeAction::ToChild(_)));
 
     let actions = bridge
         .on_client_line(
             r#"{"id":9,"method":"thread/start","params":{"modelProvider":"openai","model":"gpt-5"}}"#,
         )
         .unwrap();
-    assert!(matches!(
-        &actions[0],
-        BridgeAction::ToChild(ExecutionPlane::OfficialCodex, _)
-    ));
+    assert!(matches!(&actions[0], BridgeAction::ToChild(_)));
     let upstream_error = json!({"id": 9, "error": {"code": 429, "message": "quota exceeded"}});
     assert_eq!(
-        bridge
-            .on_child_line(ExecutionPlane::OfficialCodex, &upstream_error.to_string())
-            .unwrap(),
+        bridge.on_child_line(&upstream_error.to_string()).unwrap(),
         vec![BridgeAction::ToClient(upstream_error)]
     );
 }
 
-fn start_enhanced_thread(state: &mut BridgeState, provider: &str, model: &str, thread: &str) {
+/// Lists a third-party model in the launch's trusted map, as arming does.
+fn map_third_party_model(state: &mut BridgeState, provider: &str, model: &str) {
+    state.model_provider_map.models.insert(
+        model.into(),
+        ModelProviderRoute {
+            provider_id: provider.into(),
+            child_provider_id: "vellum".into(),
+        },
+    );
+}
+
+fn start_thread(state: &mut BridgeState, provider: &str, model: &str, thread: &str) {
     let request =
         json!({"id": 1, "method": "thread/start", "params": {"modelProvider": provider, "model": model}})
             .to_string();
     state.on_client_line(&request).unwrap();
     state
-        .on_child_line(
-            ExecutionPlane::EnhancedCodex,
-            &json!({"id": 1, "result": {"thread": {"id": thread}}}).to_string(),
-        )
+        .on_child_line(&json!({"id": 1, "result": {"thread": {"id": thread}}}).to_string())
         .unwrap();
 }
 
@@ -475,20 +228,14 @@ fn start_routes_by_trusted_provider_and_binds_returned_thread() {
     let actions = state.on_client_line(input).unwrap();
     assert_eq!(
         actions[0],
-        BridgeAction::ToChild(
-            ExecutionPlane::EnhancedCodex,
-            serde_json::from_str(input).unwrap()
-        )
+        BridgeAction::ToChild(serde_json::from_str(input).unwrap())
     );
     state
-        .on_child_line(
-            ExecutionPlane::EnhancedCodex,
-            r#"{"id":1,"result":{"thread":{"id":"thread-1"}}}"#,
-        )
+        .on_child_line(r#"{"id":1,"result":{"thread":{"id":"thread-1"}}}"#)
         .unwrap();
     let binding = state.store.get("thread-1").unwrap().unwrap();
-    assert_eq!(binding.plane, ExecutionPlane::EnhancedCodex);
-    assert_eq!(binding.runtime_digest, "enhanced-digest");
+    assert_eq!(binding.plane, ExecutionPlane::OfficialCodex);
+    assert_eq!(binding.runtime_digest, "official-digest");
     assert_eq!(binding.provider_id, "qwen");
 }
 
@@ -502,19 +249,13 @@ fn resume_cancel_and_approval_stay_on_bound_runtime() {
         )
         .unwrap();
     state
-        .on_child_line(
-            ExecutionPlane::EnhancedCodex,
-            r#"{"id":1,"result":{"thread":{"id":"thread-1"}}}"#,
-        )
+        .on_child_line(r#"{"id":1,"result":{"thread":{"id":"thread-1"}}}"#)
         .unwrap();
     for method in ["thread/resume", "turn/interrupt", "command/exec/approve"] {
         let line =
             json!({"id": 2, "method": method, "params": {"threadId": "thread-1"}}).to_string();
         let actions = state.on_client_line(&line).unwrap();
-        assert!(matches!(
-            &actions[0],
-            BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, _)
-        ));
+        assert!(matches!(&actions[0], BridgeAction::ToChild(_)));
     }
 }
 
@@ -535,36 +276,18 @@ fn remote_control_management_is_owned_by_the_transport_not_an_execution_core() {
 }
 
 #[test]
-fn a_build_without_the_relay_keeps_mobile_control_on_official() {
-    // Desktop creates native conversations on Official. Enhanced can discover
-    // their files through the shared CODEX_HOME, but it cannot read or resume
-    // an Official process's active writer. The no-sidecar runtime therefore
-    // has to keep the one available Remote Control owner on Official.
-    assert_eq!(FALLBACK_REMOTE_CONTROL_PLANE, ExecutionPlane::OfficialCodex);
-    assert!(owns_fallback_remote_control(ExecutionPlane::OfficialCodex));
-    assert!(!owns_fallback_remote_control(ExecutionPlane::EnhancedCodex));
-
+fn a_build_without_the_relay_keeps_mobile_control_on_desktops_bridge() {
     let mut official = std::process::Command::new("official");
-    configure_fallback_remote_control(&mut official, ExecutionPlane::OfficialCodex, true);
+    configure_fallback_remote_control(&mut official, true);
     assert!(official
         .get_envs()
         .all(|(name, _)| name != REMOTE_CONTROL_DISABLED_ENV));
-
-    let mut enhanced = std::process::Command::new("enhanced");
-    configure_fallback_remote_control(&mut enhanced, ExecutionPlane::EnhancedCodex, true);
-    assert!(enhanced.get_envs().any(|(name, value)| {
-        name == REMOTE_CONTROL_DISABLED_ENV && value == Some(std::ffi::OsStr::new("1"))
-    }));
 
     // User-scoped CODEX_CLI_PATH also reaches short-lived helpers. They are
     // not the Desktop Remote Control owner and must never open a competing
     // connection with the same installation id.
     let mut transient_official = std::process::Command::new("official");
-    configure_fallback_remote_control(
-        &mut transient_official,
-        ExecutionPlane::OfficialCodex,
-        false,
-    );
+    configure_fallback_remote_control(&mut transient_official, false);
     assert!(transient_official.get_envs().any(|(name, value)| {
         name == REMOTE_CONTROL_DISABLED_ENV && value == Some(std::ffi::OsStr::new("1"))
     }));
@@ -578,14 +301,12 @@ fn a_build_without_the_relay_keeps_mobile_control_on_official() {
 /// the one its config selects. Vellum's config selects `vellum`, so the Official
 /// child has to be told it serves `vellum-official`.
 #[test]
-fn each_child_selects_the_provider_its_plane_binds_threads_to() {
+fn the_child_selects_the_provider_official_threads_are_bound_to() {
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join("config.toml");
 
     // No config at all: selecting a missing table would stop the App Server.
-    for plane in [ExecutionPlane::OfficialCodex, ExecutionPlane::EnhancedCodex] {
-        assert!(child_model_provider_args(plane, home.path()).is_empty());
-    }
+    assert!(child_model_provider_args(home.path()).is_empty());
 
     std::fs::write(
         &config,
@@ -600,12 +321,8 @@ name = "OpenAI"
     )
     .unwrap();
     assert_eq!(
-        child_model_provider_args(ExecutionPlane::OfficialCodex, home.path()),
+        child_model_provider_args(home.path()),
         ["-c", "model_provider=\"vellum-official\""]
-    );
-    assert_eq!(
-        child_model_provider_args(ExecutionPlane::EnhancedCodex, home.path()),
-        ["-c", "model_provider=\"vellum\""]
     );
 
     // A config without the Official table keeps whatever it selects.
@@ -614,22 +331,15 @@ name = "OpenAI"
         "model_provider = \"vellum\"\n\n[model_providers.vellum]\nname = \"Vellum\"\n",
     )
     .unwrap();
-    assert!(child_model_provider_args(ExecutionPlane::OfficialCodex, home.path()).is_empty());
-    assert_eq!(
-        child_model_provider_args(ExecutionPlane::EnhancedCodex, home.path()),
-        ["-c", "model_provider=\"vellum\""]
-    );
+    assert!(child_model_provider_args(home.path()).is_empty());
 
     // An unreadable config is treated as missing, not as a reason to guess.
     std::fs::write(&config, "model_providers = [").unwrap();
-    assert!(child_model_provider_args(ExecutionPlane::OfficialCodex, home.path()).is_empty());
+    assert!(child_model_provider_args(home.path()).is_empty());
 }
 
-/// The phone failure this branch exists for: `thread/resume` reached the
-/// Enhanced core for a thread Official owns, and the Enhanced core answered
-/// `thread-store conflict: … already has an active writer`. Routing is by the
-/// immutable binding for every frontend, so an Official-bound thread resumes on
-/// Official no matter which client asked.
+/// Every request that names a bound thread reaches the core that holds its
+/// writer.
 #[test]
 fn a_thread_bound_to_official_resumes_on_official_for_any_frontend() {
     let temp = tempfile::tempdir().unwrap();
@@ -640,33 +350,26 @@ fn a_thread_bound_to_official_resumes_on_official_for_any_frontend() {
         )
         .unwrap();
     state
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            r#"{"id":1,"result":{"thread":{"id":"official-thread"}}}"#,
-        )
+        .on_child_line(r#"{"id":1,"result":{"thread":{"id":"official-thread"}}}"#)
         .unwrap();
     for method in ["thread/read", "thread/resume", "turn/start"] {
         let line = json!({"id": 2, "method": method, "params": {"threadId": "official-thread"}})
             .to_string();
         let actions = state.on_client_line(&line).unwrap();
         assert!(
-            matches!(
-                &actions[0],
-                BridgeAction::ToChild(ExecutionPlane::OfficialCodex, _)
-            ),
+            matches!(&actions[0], BridgeAction::ToChild(_)),
             "{method} must reach the core that already holds the writer"
         );
     }
 }
 
-/// Desktop lists attachments for every visible thread. The Enhanced core does
-/// not know the method, and unbound threads have no owner to ask, so both go
-/// to the official core instead of failing.
+/// Desktop lists attachments for every visible thread, including threads
+/// without a binding, so these requests go to Official instead of failing.
 #[test]
 fn thread_attachments_are_answered_by_official_whatever_the_owner() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
+    start_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
     for (method, thread) in [
         ("thread/attachment/list", "thread-1"),
         ("thread/attachment/list", "never-bound"),
@@ -677,19 +380,13 @@ fn thread_attachments_are_answered_by_official_whatever_the_owner() {
         let line = json!({"id": 7, "method": method, "params": {"threadId": thread}}).to_string();
         let actions = state.on_client_line(&line).unwrap();
         assert!(
-            matches!(
-                &actions[0],
-                BridgeAction::ToChild(ExecutionPlane::OfficialCodex, _)
-            ),
+            matches!(&actions[0], BridgeAction::ToChild(_)),
             "{method} for {thread} must reach the official core"
         );
     }
     let turn = json!({"id": 8, "method": "turn/start", "params": {"threadId": "thread-1"}});
     let actions = state.on_client_line(&turn.to_string()).unwrap();
-    assert!(matches!(
-        &actions[0],
-        BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, _)
-    ));
+    assert!(matches!(&actions[0], BridgeAction::ToChild(_)));
 }
 
 /// Official answers every `thread/list`, and Codex fills a missing provider
@@ -704,7 +401,7 @@ fn unfiltered_thread_lists_name_both_vellum_providers() {
     let sent = |state: &mut BridgeState, params: Value| {
         let line = json!({"id": 9, "method": "thread/list", "params": params}).to_string();
         let actions = state.on_client_line(&line).unwrap();
-        let BridgeAction::ToChild(ExecutionPlane::OfficialCodex, request) = &actions[0] else {
+        let BridgeAction::ToChild(request) = &actions[0] else {
             panic!("thread/list must reach the official core: {actions:?}");
         };
         request["params"].clone()
@@ -727,7 +424,10 @@ fn unfiltered_thread_lists_name_both_vellum_providers() {
     );
     // Relation queries are unfiltered in Codex; naming providers would filter them.
     for relation in ["parentThreadId", "ancestorThreadId", "attachedToThreadId"] {
-        let params = sent(&mut state, json!({"modelProviders": null, relation: "thread-1"}));
+        let params = sent(
+            &mut state,
+            json!({"modelProviders": null, relation: "thread-1"}),
+        );
         assert!(params["modelProviders"].is_null(), "{relation}: {params}");
     }
 }
@@ -757,10 +457,7 @@ fn provider_switch_and_unknown_provider_fail_closed() {
         )
         .unwrap();
     state
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            r#"{"id":1,"result":{"thread":{"id":"thread-1"}}}"#,
-        )
+        .on_child_line(r#"{"id":1,"result":{"thread":{"id":"thread-1"}}}"#)
         .unwrap();
     let switched = state.on_client_line(
         r#"{"id":2,"method":"thread/resume","params":{"threadId":"thread-1","modelProvider":"qwen"}}"#,
@@ -772,7 +469,7 @@ fn provider_switch_and_unknown_provider_fail_closed() {
     let unknown = state.on_client_line(
         r#"{"id":3,"method":"thread/start","params":{"modelProvider":"not-trusted","model":"x"}}"#,
     );
-    assert!(matches!(unknown, Err(BridgeError::Router(_))));
+    assert!(matches!(unknown, Err(BridgeError::UntrustedProvider(_))));
 }
 
 #[test]
@@ -780,10 +477,7 @@ fn server_request_ids_are_namespaced_and_routed_back() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
     let actions = state
-        .on_child_line(
-            ExecutionPlane::EnhancedCodex,
-            r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{}}"#,
-        )
+        .on_child_line(r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{}}"#)
         .unwrap();
     let BridgeAction::ToClient(request) = &actions[0] else {
         panic!("expected client request")
@@ -791,102 +485,43 @@ fn server_request_ids_are_namespaced_and_routed_back() {
     let translated = request["id"].as_str().unwrap();
     let response = json!({"id": translated, "result": {"decision": "accept"}}).to_string();
     let actions = state.on_client_line(&response).unwrap();
-    let BridgeAction::ToChild(plane, response) = &actions[0] else {
+    let BridgeAction::ToChild(response) = &actions[0] else {
         panic!("expected child response")
     };
-    assert_eq!(*plane, ExecutionPlane::EnhancedCodex);
     assert_eq!(response["id"], 7);
 }
 
 #[test]
-fn a_new_style_dynamic_tool_reply_is_rewritten_only_for_the_enhanced_core() {
+fn initialize_is_forwarded_once_and_ready_only_after_the_child_answers() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    let mut reply_on = |plane: ExecutionPlane| {
-        let actions = state
-            .on_child_line(
-                plane,
-                r#"{"id":7,"method":"item/tool/call","params":{"tool":"browser"}}"#,
-            )
-            .unwrap();
-        let BridgeAction::ToClient(request) = &actions[0] else {
-            panic!("expected client request")
-        };
-        let response = json!({
-            "id": request["id"],
-            "result": {"success": false, "errorMessage": "browser is closed"}
-        });
-        let actions = state.on_client_line(&response.to_string()).unwrap();
-        let BridgeAction::ToChild(_, response) = &actions[0] else {
-            panic!("expected child response")
-        };
-        response["result"].clone()
-    };
-
+    let initialize = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"desktop","title":"Desktop","version":"1"}}}"#;
     assert_eq!(
-        reply_on(ExecutionPlane::EnhancedCodex)["contentItems"][0]["text"],
-        "browser is closed"
+        state.on_client_line(initialize).unwrap(),
+        vec![BridgeAction::ToChild(
+            serde_json::from_str(initialize).unwrap()
+        )]
     );
-    // The official core speaks the same protocol version as Desktop.
-    assert_eq!(
-        reply_on(ExecutionPlane::OfficialCodex),
-        json!({"success": false, "errorMessage": "browser is closed"})
-    );
-}
-
-#[test]
-fn initialize_reaches_both_children_and_only_ready_after_both_answer() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut state = state(&temp);
-    let actions = state
-        .on_client_line(
-            r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"desktop","title":"Desktop","version":"1"}}}"#,
-        )
-        .unwrap();
-    assert_eq!(actions.len(), 2);
-    assert!(matches!(
-        &actions[0],
-        BridgeAction::ToChild(ExecutionPlane::OfficialCodex, _)
-    ));
-    let BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, shadow) = &actions[1] else {
-        panic!("expected enhanced initialize")
-    };
-    let shadow_id = shadow["id"].clone();
-    assert_ne!(shadow_id, 1);
-
-    state
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            r#"{"id":1,"result":{"userAgent":"codex"}}"#,
-        )
-        .unwrap();
     assert_eq!(
         state.attestation.snapshot().state,
         crate::enhanced_runtime::BridgeLifecycle::Starting
     );
 
-    let response = json!({"id": shadow_id, "result": {}}).to_string();
-    assert!(state
-        .on_child_line(ExecutionPlane::EnhancedCodex, &response)
-        .unwrap()
-        .is_empty());
+    state
+        .on_child_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#)
+        .unwrap();
     assert_eq!(
         state.attestation.snapshot().state,
         crate::enhanced_runtime::BridgeLifecycle::Ready
     );
-
-    let initialized = state.on_client_line(r#"{"method":"initialized"}"#).unwrap();
-    assert_eq!(initialized.len(), 2);
-    for action in initialized {
-        let BridgeAction::ToChild(_, notification) = action else {
-            panic!("expected initialized notification for each child")
-        };
-        assert_eq!(notification, json!({"method": "initialized"}));
-    }
+    assert_eq!(
+        state.on_client_line(r#"{"method":"initialized"}"#).unwrap(),
+        vec![BridgeAction::ToChild(json!({"method": "initialized"}))]
+    );
 }
 
 #[test]
-fn trusted_catalog_map_splits_models_behind_the_shared_vellum_gateway() {
+fn trusted_catalog_map_names_each_models_own_provider_table() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
     state.model_provider_map.models.insert(
@@ -909,145 +544,53 @@ fn trusted_catalog_map_splits_models_behind_the_shared_vellum_gateway() {
             r#"{"id":1,"method":"thread/start","params":{"modelProvider":"vellum","model":"gpt-catalog"}}"#,
         )
         .unwrap();
-    let BridgeAction::ToChild(plane, request) = &official[0] else {
+    let BridgeAction::ToChild(request) = &official[0] else {
         panic!("expected child request")
     };
-    assert_eq!(*plane, ExecutionPlane::OfficialCodex);
     assert_eq!(request["params"]["modelProvider"], "vellum-official");
 
-    let enhanced = state
+    let third_party = state
         .on_client_line(
             r#"{"id":2,"method":"thread/start","params":{"modelProvider":"vellum","model":"qwen-catalog"}}"#,
         )
         .unwrap();
-    let BridgeAction::ToChild(plane, request) = &enhanced[0] else {
+    let BridgeAction::ToChild(request) = &third_party[0] else {
         panic!("expected child request")
     };
-    assert_eq!(*plane, ExecutionPlane::EnhancedCodex);
     assert_eq!(request["params"]["modelProvider"], "vellum");
 }
 
 #[test]
-fn a_dead_enhanced_child_fails_third_party_turns_closed_and_leaves_official_alone() {
+fn a_dead_child_fails_every_request_instead_of_leaving_it_unanswered() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
-    state
-        .on_client_line(
-            r#"{"id":2,"method":"thread/start","params":{"modelProvider":"openai","model":"gpt-5"}}"#,
-        )
-        .unwrap();
-    state
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            r#"{"id":2,"result":{"thread":{"id":"thread-official"}}}"#,
-        )
-        .unwrap();
-
-    state.mark_child_exited(ExecutionPlane::EnhancedCodex, "app-server exited");
+    start_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
+    state.mark_child_exited("app-server exited");
 
     for line in [
         r#"{"id":3,"method":"thread/resume","params":{"threadId":"thread-1"}}"#,
         r#"{"id":4,"method":"thread/start","params":{"modelProvider":"qwen","model":"qwen3-coder"}}"#,
         r#"{"id":5,"method":"turn/create","params":{"threadId":"thread-1"}}"#,
+        r#"{"id":6,"method":"thread/start","params":{"modelProvider":"openai","model":"gpt-5"}}"#,
     ] {
         assert!(
             matches!(
                 state.on_client_line(line),
-                Err(BridgeError::RuntimeUnavailable {
-                    plane: ExecutionPlane::EnhancedCodex
-                })
+                Err(BridgeError::RuntimeUnavailable)
             ),
-            "{line} must fail closed instead of falling back to Official"
+            "{line} must fail while no core can answer it"
         );
     }
-
-    let official = state
-        .on_client_line(
-            r#"{"id":6,"method":"turn/create","params":{"threadId":"thread-official"}}"#,
-        )
-        .unwrap();
-    assert!(matches!(
-        &official[0],
-        BridgeAction::ToChild(ExecutionPlane::OfficialCodex, _)
-    ));
-    assert_eq!(
-        state.attestation.snapshot().state,
-        crate::enhanced_runtime::BridgeLifecycle::Degraded
-    );
+    assert!(!state.attestation.snapshot().is_serving());
 }
 
 #[test]
-fn enhanced_notifications_are_absorbed_and_never_reach_desktop() {
+fn notifications_reserved_for_vellum_never_reach_desktop() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    let journal_path = temp.path().join("journal.jsonl");
-
-    let identity = json!({
-        "method": ENHANCED_IDENTITY_NOTIFICATION,
-        "params": {
-            "enhancedCommit": "c".repeat(40),
-            "runtimeDigest": "sha256:enhanced",
-            "featureProfile": "E5",
-            "ports": {
-                "qwenToolReliability": true,
-                "deepseekContextRecovery": true,
-                "qwenBoundedContinuation": true
-            }
-        }
-    })
-    .to_string();
-    assert!(state
-        .on_child_line(ExecutionPlane::EnhancedCodex, &identity)
-        .unwrap()
-        .is_empty());
-    assert!(state.attestation.snapshot().enhanced_identity.is_some());
-
-    let event = json!({
-        "method": ENHANCED_EVENT_NOTIFICATION,
-        "params": {
-            "name": "enhanced.tool.duplicate_suppressed",
-            "fields": {"callIdHash": "sha256:abc"}
-        }
-    })
-    .to_string();
-    assert!(state
-        .on_child_line(ExecutionPlane::EnhancedCodex, &event)
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        state.journal.counts()["enhanced.tool.duplicate_suppressed"],
-        1
-    );
-
-    let session_features = json!({
-        "method": ENHANCED_EVENT_NOTIFICATION,
-        "params": {
-            "name": "enhanced.session.features_applied",
-            "fields": {"featureProfile": "E5"}
-        }
-    })
-    .to_string();
-    assert!(state
-        .on_child_line(ExecutionPlane::EnhancedCodex, &session_features)
-        .unwrap()
-        .is_empty());
-    assert_eq!(state.attestation.snapshot().session_features_applied, 1);
-    assert_eq!(
-        state.journal.counts()["enhanced.session.features_applied"],
-        1
-    );
-
     let unknown = json!({"method": "vellum/somethingNew", "params": {}}).to_string();
-    assert!(state
-        .on_child_line(ExecutionPlane::EnhancedCodex, &unknown)
-        .unwrap()
-        .is_empty());
-
-    let entries = QualificationJournal::read(&journal_path);
-    assert!(entries
-        .iter()
-        .any(|entry| matches!(entry, JournalEntry::Identity { .. })));
+    assert!(state.on_child_line(&unknown).unwrap().is_empty());
+    let entries = BridgeJournal::read(&temp.path().join("journal.jsonl"));
     assert!(entries
         .iter()
         .any(|entry| matches!(entry, JournalEntry::Rejected { method, .. } if method == "vellum/somethingNew")));
@@ -1057,7 +600,7 @@ fn enhanced_notifications_are_absorbed_and_never_reach_desktop() {
 fn native_spawn_lifecycle_is_forwarded_verbatim_and_binds_its_child() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "parent-thread");
+    start_thread(&mut state, "qwen", "qwen3-coder", "parent-thread");
     let notification = json!({
         "method": "item/completed",
         "params": {
@@ -1079,16 +622,14 @@ fn native_spawn_lifecycle_is_forwarded_verbatim_and_binds_its_child() {
         }
     });
 
-    let actions = state
-        .on_child_line(ExecutionPlane::EnhancedCodex, &notification.to_string())
-        .unwrap();
+    let actions = state.on_child_line(&notification.to_string()).unwrap();
     assert_eq!(actions, vec![BridgeAction::ToClient(notification)]);
 
     let child = state.store.get("child-thread").unwrap().unwrap();
-    assert_eq!(child.plane, ExecutionPlane::EnhancedCodex);
+    assert_eq!(child.plane, ExecutionPlane::OfficialCodex);
     assert_eq!(child.provider_id, "qwen");
     assert_eq!(child.model_id, "qwen3-coder");
-    assert_eq!(child.runtime_digest, "enhanced-digest");
+    assert_eq!(child.runtime_digest, "official-digest");
 
     let child_item = json!({
         "method": "item/started",
@@ -1099,9 +640,7 @@ fn native_spawn_lifecycle_is_forwarded_verbatim_and_binds_its_child() {
         }
     });
     assert_eq!(
-        state
-            .on_child_line(ExecutionPlane::EnhancedCodex, &child_item.to_string())
-            .unwrap(),
+        state.on_child_line(&child_item.to_string()).unwrap(),
         vec![BridgeAction::ToClient(child_item)]
     );
 
@@ -1111,10 +650,7 @@ fn native_spawn_lifecycle_is_forwarded_verbatim_and_binds_its_child() {
                 .to_string(),
         )
         .unwrap();
-    assert!(matches!(
-        &read[0],
-        BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, _)
-    ));
+    assert!(matches!(&read[0], BridgeAction::ToChild(_)));
 
     // The Desktop child inspector may submit a follow-up directly to the
     // spawned thread. Binding only thread/read is not enough: the composer
@@ -1132,10 +668,7 @@ fn native_spawn_lifecycle_is_forwarded_verbatim_and_binds_its_child() {
         state
             .on_client_line(&follow_up.to_string())
             .expect("a direct child follow-up must remain routable"),
-        vec![BridgeAction::ToChild(
-            ExecutionPlane::EnhancedCodex,
-            follow_up
-        )]
+        vec![BridgeAction::ToChild(follow_up)]
     );
 }
 
@@ -1143,7 +676,8 @@ fn native_spawn_lifecycle_is_forwarded_verbatim_and_binds_its_child() {
 fn child_thread_started_binds_before_spawn_completion_and_routes_follow_up() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "parent-thread");
+    map_third_party_model(&mut state, "qwen", "qwen3-coder");
+    start_thread(&mut state, "qwen", "qwen3-coder", "parent-thread");
 
     let started = json!({
         "method": "thread/started",
@@ -1156,14 +690,12 @@ fn child_thread_started_binds_before_spawn_completion_and_routes_follow_up() {
         }
     });
     assert_eq!(
-        state
-            .on_child_line(ExecutionPlane::EnhancedCodex, &started.to_string())
-            .unwrap(),
+        state.on_child_line(&started.to_string()).unwrap(),
         vec![BridgeAction::ToClient(started)]
     );
 
     let binding = state.store.get("child-thread").unwrap().unwrap();
-    assert_eq!(binding.plane, ExecutionPlane::EnhancedCodex);
+    assert_eq!(binding.plane, ExecutionPlane::OfficialCodex);
     assert_eq!(binding.provider_id, "qwen");
     assert_eq!(binding.model_id, "qwen3-coder");
 
@@ -1174,10 +706,7 @@ fn child_thread_started_binds_before_spawn_completion_and_routes_follow_up() {
     });
     assert_eq!(
         state.on_client_line(&follow_up.to_string()).unwrap(),
-        vec![BridgeAction::ToChild(
-            ExecutionPlane::EnhancedCodex,
-            follow_up
-        )]
+        vec![BridgeAction::ToChild(follow_up)]
     );
 }
 
@@ -1194,7 +723,7 @@ fn later_spawn_confirmation_is_idempotent_for_a_same_route_model_override() {
             },
         );
     }
-    start_enhanced_thread(&mut state, "qwen", "qwen-parent", "parent-thread");
+    start_thread(&mut state, "qwen", "qwen-parent", "parent-thread");
     let started = json!({
         "method": "thread/started",
         "params": {"thread": {
@@ -1203,9 +732,7 @@ fn later_spawn_confirmation_is_idempotent_for_a_same_route_model_override() {
             "modelProvider": "vellum"
         }}
     });
-    state
-        .on_child_line(ExecutionPlane::EnhancedCodex, &started.to_string())
-        .unwrap();
+    state.on_child_line(&started.to_string()).unwrap();
     let completed = json!({
         "method": "item/completed",
         "params": {
@@ -1219,11 +746,14 @@ fn later_spawn_confirmation_is_idempotent_for_a_same_route_model_override() {
             }
         }
     });
-    state
-        .on_child_line(ExecutionPlane::EnhancedCodex, &completed.to_string())
-        .unwrap();
+    state.on_child_line(&completed.to_string()).unwrap();
     assert_eq!(
-        state.store.get("child-thread").unwrap().unwrap().provider_id,
+        state
+            .store
+            .get("child-thread")
+            .unwrap()
+            .unwrap()
+            .provider_id,
         "qwen"
     );
 }
@@ -1232,7 +762,8 @@ fn later_spawn_confirmation_is_idempotent_for_a_same_route_model_override() {
 fn parallel_and_nested_children_inherit_their_own_parent_route() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "deepseek", "deepseek-v4", "root");
+    map_third_party_model(&mut state, "deepseek", "deepseek-v4");
+    start_thread(&mut state, "deepseek", "deepseek-v4", "root");
 
     for (child, parent) in [
         ("child-a", "root"),
@@ -1247,14 +778,12 @@ fn parallel_and_nested_children_inherit_their_own_parent_route() {
                 "modelProvider": "vellum"
             }}
         });
-        state
-            .on_child_line(ExecutionPlane::EnhancedCodex, &started.to_string())
-            .unwrap();
+        state.on_child_line(&started.to_string()).unwrap();
     }
 
     for child in ["child-a", "child-b", "grandchild"] {
         let binding = state.store.get(child).unwrap().unwrap();
-        assert_eq!(binding.plane, ExecutionPlane::EnhancedCodex);
+        assert_eq!(binding.plane, ExecutionPlane::OfficialCodex);
         assert_eq!(binding.provider_id, "deepseek");
         assert_eq!(binding.model_id, "deepseek-v4");
     }
@@ -1264,7 +793,8 @@ fn parallel_and_nested_children_inherit_their_own_parent_route() {
 fn child_thread_started_with_a_different_provider_fails_closed() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "parent-thread");
+    map_third_party_model(&mut state, "qwen", "qwen3-coder");
+    start_thread(&mut state, "qwen", "qwen3-coder", "parent-thread");
     let started = json!({
         "method": "thread/started",
         "params": {"thread": {
@@ -1275,7 +805,7 @@ fn child_thread_started_with_a_different_provider_fails_closed() {
     });
 
     assert!(matches!(
-        state.on_child_line(ExecutionPlane::EnhancedCodex, &started.to_string()),
+        state.on_child_line(&started.to_string()),
         Err(BridgeError::ProviderSwitchForbidden { .. })
     ));
     assert!(state.store.get("leaked-child").unwrap().is_none());
@@ -1294,7 +824,7 @@ fn child_thread_started_without_a_bound_parent_fails_closed() {
         }}
     });
     assert!(matches!(
-        state.on_child_line(ExecutionPlane::EnhancedCodex, &started.to_string()),
+        state.on_child_line(&started.to_string()),
         Err(BridgeError::UnboundThread(thread)) if thread == "missing-parent"
     ));
     assert!(state.store.get("orphan-child").unwrap().is_none());
@@ -1304,7 +834,7 @@ fn child_thread_started_without_a_bound_parent_fails_closed() {
 fn legacy_subagent_lifecycle_also_binds_the_real_child_thread() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "parent-thread");
+    start_thread(&mut state, "qwen", "qwen3-coder", "parent-thread");
     let notification = json!({
         "method": "item/completed",
         "params": {
@@ -1322,9 +852,7 @@ fn legacy_subagent_lifecycle_also_binds_the_real_child_thread() {
     });
 
     assert_eq!(
-        state
-            .on_child_line(ExecutionPlane::EnhancedCodex, &notification.to_string())
-            .unwrap(),
+        state.on_child_line(&notification.to_string()).unwrap(),
         vec![BridgeAction::ToClient(notification)]
     );
     assert_eq!(
@@ -1342,7 +870,7 @@ fn legacy_subagent_lifecycle_also_binds_the_real_child_thread() {
 fn forged_spawn_sender_cannot_create_a_child_binding() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "parent-thread");
+    start_thread(&mut state, "qwen", "qwen3-coder", "parent-thread");
     let notification = json!({
         "method": "item/completed",
         "params": {
@@ -1360,31 +888,10 @@ fn forged_spawn_sender_cannot_create_a_child_binding() {
     });
 
     assert!(matches!(
-        state.on_child_line(ExecutionPlane::EnhancedCodex, &notification.to_string()),
+        state.on_child_line(&notification.to_string()),
         Err(BridgeError::Protocol(_))
     ));
     assert!(state.store.get("forged-child").unwrap().is_none());
-}
-
-#[test]
-fn an_enhanced_event_carrying_a_secret_field_is_rejected_not_recorded() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut state = state(&temp);
-    let event = json!({
-        "method": ENHANCED_EVENT_NOTIFICATION,
-        "params": {
-            "name": "enhanced.tool.duplicate_suppressed",
-            "fields": {"authorization": "Bearer secret"}
-        }
-    })
-    .to_string();
-    assert!(state
-        .on_child_line(ExecutionPlane::EnhancedCodex, &event)
-        .unwrap()
-        .is_empty());
-    assert!(state.journal.counts().is_empty());
-    let journal = std::fs::read_to_string(temp.path().join("journal.jsonl")).unwrap();
-    assert!(!journal.contains("Bearer secret"));
 }
 
 #[test]
@@ -1404,17 +911,11 @@ fn only_legacy_resume_without_routing_hints_discovers_official() {
     let resume_line =
         r#"{"id":2,"method":"thread/resume","params":{"threadId":"thread-unbound-1"}}"#;
     let actions = state.on_client_line(resume_line).unwrap();
-    assert!(matches!(
-        &actions[0],
-        BridgeAction::ToChild(ExecutionPlane::OfficialCodex, _)
-    ));
+    assert!(matches!(&actions[0], BridgeAction::ToChild(_)));
 
     // Failed discovery is not an immutable binding.
     state
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            r#"{"id":2,"error":{"code":-32000,"message":"thread not found"}}"#,
-        )
+        .on_child_line(r#"{"id":2,"error":{"code":-32000,"message":"thread not found"}}"#)
         .unwrap();
     assert!(state.store.get("thread-unbound-1").unwrap().is_none());
 
@@ -1426,7 +927,7 @@ fn only_legacy_resume_without_routing_hints_discovers_official() {
 }
 
 #[test]
-fn mapped_third_party_start_without_model_provider_routes_enhanced() {
+fn mapped_third_party_start_without_model_provider_names_its_table() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
     let model = "mapped-qwen".to_string();
@@ -1441,7 +942,7 @@ fn mapped_third_party_start_without_model_provider_routes_enhanced() {
     let actions = state.on_client_line(&line.to_string()).unwrap();
     assert!(matches!(
         &actions[0],
-        BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, _)
+        BridgeAction::ToChild(request) if request["params"]["modelProvider"] == "vellum"
     ));
 }
 
@@ -1459,7 +960,6 @@ fn start_with_openai_model_provider_routes_to_official_through_vellum() {
     assert_eq!(
         actions[0],
         BridgeAction::ToChild(
-            ExecutionPlane::OfficialCodex,
             json!({"id": 1, "method": "thread/start", "params": {"model": "gpt-5.5", "modelProvider": "vellum-official"}})
         )
     );
@@ -1472,7 +972,7 @@ fn start_with_openai_model_provider_routes_to_official_through_vellum() {
 fn a_streaming_turn_is_open_from_the_request_until_the_completed_notification() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
+    start_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
     assert_eq!(state.attestation.snapshot().open_turns, 0);
 
     state
@@ -1486,16 +986,12 @@ fn a_streaming_turn_is_open_from_the_request_until_the_completed_notification() 
 
     // `turn/start` only acknowledges. The turn is still running.
     state
-        .on_child_line(
-            ExecutionPlane::EnhancedCodex,
-            &json!({"id": 2, "result": {}}).to_string(),
-        )
+        .on_child_line(&json!({"id": 2, "result": {}}).to_string())
         .unwrap();
     assert_eq!(state.attestation.snapshot().open_turns, 1);
 
     state
         .on_child_line(
-            ExecutionPlane::EnhancedCodex,
             &json!({"method": "turn/completed", "params": {"threadId": "thread-1"}}).to_string(),
         )
         .unwrap();
@@ -1508,7 +1004,7 @@ fn a_streaming_turn_is_open_from_the_request_until_the_completed_notification() 
 fn a_blocking_turn_closes_when_its_own_response_arrives() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
+    start_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
     state
         .on_client_line(
             &json!({"id": 2, "method": "turn/create", "params": {"threadId": "thread-1"}})
@@ -1517,10 +1013,7 @@ fn a_blocking_turn_closes_when_its_own_response_arrives() {
         .unwrap();
     assert_eq!(state.attestation.snapshot().open_turns, 1);
     state
-        .on_child_line(
-            ExecutionPlane::EnhancedCodex,
-            &json!({"id": 2, "result": {"turn": {"status": "completed"}}}).to_string(),
-        )
+        .on_child_line(&json!({"id": 2, "result": {"turn": {"status": "completed"}}}).to_string())
         .unwrap();
     assert_eq!(state.attestation.snapshot().open_turns, 0);
 }
@@ -1531,7 +1024,7 @@ fn a_blocking_turn_closes_when_its_own_response_arrives() {
 fn a_refused_turn_does_not_leave_the_bridge_looking_busy() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
+    start_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
     state
         .on_client_line(
             &json!({"id": 2, "method": "turn/start", "params": {"threadId": "thread-1"}})
@@ -1540,47 +1033,28 @@ fn a_refused_turn_does_not_leave_the_bridge_looking_busy() {
         .unwrap();
     state
         .on_child_line(
-            ExecutionPlane::EnhancedCodex,
             &json!({"id": 2, "error": {"code": -32000, "message": "refused"}}).to_string(),
         )
         .unwrap();
     assert_eq!(state.attestation.snapshot().open_turns, 0);
 }
 
-/// A dead child cannot still be mid-turn, but the other plane can.
+/// A dead child cannot still be mid-turn.
 #[test]
-fn a_dead_child_takes_only_its_own_turns_with_it() {
+fn a_dead_child_takes_its_open_turns_with_it() {
     let temp = tempfile::tempdir().unwrap();
     let mut state = state(&temp);
-    start_enhanced_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
+    start_thread(&mut state, "qwen", "qwen3-coder", "thread-1");
     state
         .on_client_line(
-            &json!({"id": 5, "method": "thread/start", "params": {"modelProvider": "openai", "model": "gpt-5.6-sol"}})
+            &json!({"id": 6, "method": "turn/start", "params": {"threadId": "thread-1"}})
                 .to_string(),
         )
         .unwrap();
-    state
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            &json!({"id": 5, "result": {"thread": {"id": "thread-official"}}}).to_string(),
-        )
-        .unwrap();
-    for (id, thread) in [(6, "thread-1"), (7, "thread-official")] {
-        state
-            .on_client_line(
-                &json!({"id": id, "method": "turn/start", "params": {"threadId": thread}})
-                    .to_string(),
-            )
-            .unwrap();
-    }
-    assert_eq!(state.attestation.snapshot().open_turns, 2);
+    assert_eq!(state.attestation.snapshot().open_turns, 1);
 
-    state.mark_child_exited(ExecutionPlane::EnhancedCodex, "died");
-    assert_eq!(
-        state.attestation.snapshot().open_turns,
-        1,
-        "the Official turn is still running"
-    );
+    state.mark_child_exited("died");
+    assert_eq!(state.attestation.snapshot().open_turns, 0);
 }
 
 #[test]
@@ -1597,9 +1071,7 @@ fn account_read_names_the_live_relay_as_desktops_backend() {
         bridge
             .on_client_line(&json!({"id": id, "method": "account/read", "params": {}}).to_string())
             .unwrap();
-        let actions = bridge
-            .on_child_line(ExecutionPlane::OfficialCodex, &account(id).to_string())
-            .unwrap();
+        let actions = bridge.on_child_line(&account(id).to_string()).unwrap();
         let BridgeAction::ToClient(response) = &actions[0] else {
             panic!("account/read answers Desktop")
         };
@@ -1625,9 +1097,7 @@ fn account_read_names_the_live_relay_as_desktops_backend() {
     assert_eq!(read(&mut bridge, 3), "https://localhost:8000");
 
     // Only account/read responses are rewritten.
-    let actions = bridge
-        .on_child_line(ExecutionPlane::OfficialCodex, &account(4).to_string())
-        .unwrap();
+    let actions = bridge.on_child_line(&account(4).to_string()).unwrap();
     let BridgeAction::ToClient(response) = &actions[0] else {
         panic!("response passes through")
     };
@@ -1638,35 +1108,22 @@ fn account_read_names_the_live_relay_as_desktops_backend() {
 }
 
 #[test]
-fn bridge_without_enhanced_routes_all_models_to_official_and_preserves_backend_rewrite() {
+fn all_models_are_served_by_one_core_and_the_backend_rewrite_is_kept() {
     let temp = tempfile::tempdir().unwrap();
     let mut bridge = state(&temp);
-    bridge.enhanced_digest.clear();
-    bridge.providers = TrustedProviderSet::new(vec!["openai".into(), "qwen".into()], Vec::new());
-    bridge
-        .attestation
-        .mark_exited(ExecutionPlane::EnhancedCodex);
     let initialize = bridge
         .on_client_line(r#"{"id":1,"method":"initialize","params":{}}"#)
         .unwrap();
     assert_eq!(initialize.len(), 1);
-    assert!(matches!(
-        initialize[0],
-        BridgeAction::ToChild(ExecutionPlane::OfficialCodex, _)
-    ));
-    bridge
-        .on_child_line(ExecutionPlane::OfficialCodex, r#"{"id":1,"result":{}}"#)
-        .unwrap();
+    assert!(matches!(initialize[0], BridgeAction::ToChild(_)));
+    bridge.on_child_line(r#"{"id":1,"result":{}}"#).unwrap();
     assert_eq!(
         bridge.attestation.snapshot().state,
-        crate::enhanced_runtime::BridgeLifecycle::Degraded
+        crate::enhanced_runtime::BridgeLifecycle::Ready
     );
     for (id, provider) in [(2, "openai"), (3, "qwen")] {
         let actions = bridge.on_client_line(&json!({"id":id,"method":"thread/start","params":{"model":"model","modelProvider":provider}}).to_string()).unwrap();
-        assert!(matches!(
-            actions[0],
-            BridgeAction::ToChild(ExecutionPlane::OfficialCodex, _)
-        ));
+        assert!(matches!(actions[0], BridgeAction::ToChild(_)));
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     backend_relay::advertise(
@@ -1682,7 +1139,7 @@ fn bridge_without_enhanced_routes_all_models_to_official_and_preserves_backend_r
     bridge
         .on_client_line(r#"{"id":4,"method":"account/read","params":{}}"#)
         .unwrap();
-    let actions = bridge.on_child_line(ExecutionPlane::OfficialCodex, r#"{"id":4,"result":{"account":{"type":"chatgpt"},"workspaceRouting":{"chatgptAccountId":"fixture","backendOrigin":"https://chatgpt.com"}}}"#).unwrap();
+    let actions = bridge.on_child_line(r#"{"id":4,"result":{"account":{"type":"chatgpt"},"workspaceRouting":{"chatgptAccountId":"fixture","backendOrigin":"https://chatgpt.com"}}}"#).unwrap();
     let BridgeAction::ToClient(response) = &actions[0] else {
         panic!("response")
     };
@@ -1703,14 +1160,12 @@ fn resume_and_refuse_switch(state: &mut BridgeState, id: u64, thread: &str) {
         .unwrap();
     state
         .on_child_line(
-            ExecutionPlane::OfficialCodex,
             &json!({"id": id, "error": {"code": -32600, "message": REFUSED_SWITCH_FROM_OPENAI}})
                 .to_string(),
         )
         .unwrap();
     state
         .on_child_line(
-            ExecutionPlane::OfficialCodex,
             &json!({"id": id, "result": {"thread": {"id": thread, "modelProvider": "openai"}}})
                 .to_string(),
         )
@@ -1733,24 +1188,18 @@ fn a_pre_vellum_openai_thread_resumes_on_its_saved_table_when_official_refuses_t
     });
     assert_eq!(
         state.on_client_line(&resume.to_string()).unwrap(),
-        vec![BridgeAction::ToChild(
-            ExecutionPlane::OfficialCodex,
-            json!({
-                "id": 7,
-                "method": "thread/resume",
-                "params": {"threadId": "legacy-thread", "modelProvider": "vellum-official"}
-            })
-        )]
+        vec![BridgeAction::ToChild(json!({
+            "id": 7,
+            "method": "thread/resume",
+            "params": {"threadId": "legacy-thread", "modelProvider": "vellum-official"}
+        }))]
     );
 
     let refused =
         json!({"id": 7, "error": {"code": -32600, "message": REFUSED_SWITCH_FROM_OPENAI}});
     assert_eq!(
-        state
-            .on_child_line(ExecutionPlane::OfficialCodex, &refused.to_string())
-            .unwrap(),
+        state.on_child_line(&refused.to_string()).unwrap(),
         vec![BridgeAction::ToChild(
-            ExecutionPlane::OfficialCodex,
             json!({"id": 7, "method": "thread/resume", "params": {"threadId": "legacy-thread"}})
         )]
     );
@@ -1759,9 +1208,7 @@ fn a_pre_vellum_openai_thread_resumes_on_its_saved_table_when_official_refuses_t
     let resumed =
         json!({"id": 7, "result": {"thread": {"id": "legacy-thread", "modelProvider": "openai"}}});
     assert_eq!(
-        state
-            .on_child_line(ExecutionPlane::OfficialCodex, &resumed.to_string())
-            .unwrap(),
+        state.on_child_line(&resumed.to_string()).unwrap(),
         vec![BridgeAction::ToClient(resumed)]
     );
     let binding = state.store.get("legacy-thread").unwrap().unwrap();
@@ -1776,9 +1223,7 @@ fn a_pre_vellum_openai_thread_resumes_on_its_saved_table_when_official_refuses_t
             "params": {"thread": {"id": child, "parentThreadId": parent, "modelProvider": "openai"}}
         });
         assert_eq!(
-            state
-                .on_child_line(ExecutionPlane::OfficialCodex, &started.to_string())
-                .unwrap(),
+            state.on_child_line(&started.to_string()).unwrap(),
             vec![BridgeAction::ToClient(started)]
         );
         assert!(state.store.get(child).unwrap().is_some());
@@ -1802,11 +1247,10 @@ fn a_bound_openai_thread_resumed_after_a_restart_still_admits_its_sub_agents() {
     });
     assert_eq!(
         state.on_client_line(&resume.to_string()).unwrap(),
-        vec![BridgeAction::ToChild(ExecutionPlane::OfficialCodex, resume)]
+        vec![BridgeAction::ToChild(resume)]
     );
     state
         .on_child_line(
-            ExecutionPlane::OfficialCodex,
             r#"{"id":2,"result":{"thread":{"id":"legacy-thread","modelProvider":"openai"}}}"#,
         )
         .unwrap();
@@ -1820,9 +1264,7 @@ fn a_bound_openai_thread_resumed_after_a_restart_still_admits_its_sub_agents() {
         }}
     });
     assert_eq!(
-        state
-            .on_child_line(ExecutionPlane::OfficialCodex, &started.to_string())
-            .unwrap(),
+        state.on_child_line(&started.to_string()).unwrap(),
         vec![BridgeAction::ToClient(started)]
     );
 }
@@ -1841,9 +1283,7 @@ fn only_the_builtin_openai_refusal_is_resent_and_routed_threads_keep_their_child
         "message": "failed to load configuration: Cannot change this thread's model provider from `vellum` to `vellum-official` on resume."
     }});
     assert_eq!(
-        state
-            .on_child_line(ExecutionPlane::OfficialCodex, &refused.to_string())
-            .unwrap(),
+        state.on_child_line(&refused.to_string()).unwrap(),
         vec![BridgeAction::ToClient(refused)]
     );
     assert!(state.store.get("other-thread").unwrap().is_none());
@@ -1854,9 +1294,7 @@ fn only_the_builtin_openai_refusal_is_resent_and_routed_threads_keep_their_child
         )
         .unwrap();
     state
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            r#"{"id":4,"result":{"thread":{"id":"routed-thread","modelProvider":"vellum-official"}}}"#,
+        .on_child_line(r#"{"id":4,"result":{"thread":{"id":"routed-thread","modelProvider":"vellum-official"}}}"#,
         )
         .unwrap();
     let leaked = json!({
@@ -1868,7 +1306,7 @@ fn only_the_builtin_openai_refusal_is_resent_and_routed_threads_keep_their_child
         }}
     });
     assert!(matches!(
-        state.on_child_line(ExecutionPlane::OfficialCodex, &leaked.to_string()),
+        state.on_child_line(&leaked.to_string()),
         Err(BridgeError::ProviderSwitchForbidden { .. })
     ));
     assert!(state.store.get("leaked-child").unwrap().is_none());
@@ -1913,7 +1351,6 @@ fn saved_provider(home: &Path, version: u32, thread: &str) -> String {
 fn refuse_switch(state: &mut BridgeState, id: u64) -> Vec<BridgeAction> {
     state
         .on_child_line(
-            ExecutionPlane::OfficialCodex,
             &json!({"id": id, "error": {"code": -32600, "message": REFUSED_SWITCH_FROM_OPENAI}})
                 .to_string(),
         )
@@ -1943,40 +1380,34 @@ fn a_pre_vellum_openai_thread_moves_to_vellum_official_when_official_refuses() {
                 r#"{"id":7,"method":"thread/resume","params":{"threadId":"legacy-thread","modelProvider":"openai"}}"#
             )
             .unwrap(),
-        vec![BridgeAction::ToChild(
-            ExecutionPlane::OfficialCodex,
-            named.clone()
+        vec![BridgeAction::ToChild(named.clone()
         )]
     );
 
     assert_eq!(
         refuse_switch(&mut state, 7),
-        vec![BridgeAction::ToChild(ExecutionPlane::OfficialCodex, named)]
+        vec![BridgeAction::ToChild(named)]
     );
     assert_eq!(saved_provider(&home, 5, "legacy-thread"), "vellum-official");
     assert_eq!(saved_provider(&home, 5, "other-thread"), "openai");
     assert_eq!(saved_provider(&home, 4, "legacy-thread"), "openai");
-    assert!(
-        QualificationJournal::read(&temp.path().join("journal.jsonl"))
-            .iter()
-            .any(|entry| matches!(
-                entry,
-                JournalEntry::ThreadProviderMoved { thread_id, from, to, database, .. }
-                    if thread_id == "legacy-thread"
-                        && from == "openai"
-                        && to == "vellum-official"
-                        && database.ends_with("state_5.sqlite")
-            ))
-    );
+    assert!(BridgeJournal::read(&temp.path().join("journal.jsonl"))
+        .iter()
+        .any(|entry| matches!(
+            entry,
+            JournalEntry::ThreadProviderMoved { thread_id, from, to, database, .. }
+                if thread_id == "legacy-thread"
+                    && from == "openai"
+                    && to == "vellum-official"
+                    && database.ends_with("state_5.sqlite")
+        )));
 
     let resumed = json!({"id": 7, "result": {"thread": {
         "id": "legacy-thread",
         "modelProvider": "vellum-official"
     }}});
     assert_eq!(
-        state
-            .on_child_line(ExecutionPlane::OfficialCodex, &resumed.to_string())
-            .unwrap(),
+        state.on_child_line(&resumed.to_string()).unwrap(),
         vec![BridgeAction::ToClient(resumed)]
     );
     assert_eq!(
@@ -1993,17 +1424,11 @@ fn a_pre_vellum_openai_thread_moves_to_vellum_official_when_official_refuses() {
         .to_string()
     };
     assert!(matches!(
-        state.on_child_line(
-            ExecutionPlane::OfficialCodex,
-            &child("direct-child", "openai")
-        ),
+        state.on_child_line(&child("direct-child", "openai")),
         Err(BridgeError::ProviderSwitchForbidden { .. })
     ));
     state
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            &child("routed-child", "vellum-official"),
-        )
+        .on_child_line(&child("routed-child", "vellum-official"))
         .unwrap();
     assert!(state.store.get("routed-child").unwrap().is_some());
 }
@@ -2018,7 +1443,6 @@ fn a_thread_that_cannot_be_moved_or_is_still_refused_opens_on_its_saved_table() 
     state.official_codex_home = Some(home.clone());
     let unnamed = |id: u64, thread: &str| {
         BridgeAction::ToChild(
-            ExecutionPlane::OfficialCodex,
             json!({"id": id, "method": "thread/resume", "params": {"threadId": thread}}),
         )
     };
@@ -2031,7 +1455,7 @@ fn a_thread_that_cannot_be_moved_or_is_still_refused_opens_on_its_saved_table() 
         .unwrap();
     assert!(matches!(
         refuse_switch(&mut state, 1).as_slice(),
-        [BridgeAction::ToChild(ExecutionPlane::OfficialCodex, _)]
+        [BridgeAction::ToChild(_)]
     ));
     assert_eq!(saved_provider(&home, 5, "legacy-thread"), "vellum-official");
     assert_eq!(
@@ -2040,7 +1464,7 @@ fn a_thread_that_cannot_be_moved_or_is_still_refused_opens_on_its_saved_table() 
     );
     // The row goes back to the table Codex is actually serving it on.
     assert_eq!(saved_provider(&home, 5, "legacy-thread"), "openai");
-    let moves = QualificationJournal::read(&temp.path().join("journal.jsonl"))
+    let moves = BridgeJournal::read(&temp.path().join("journal.jsonl"))
         .into_iter()
         .filter_map(|entry| match entry {
             JournalEntry::ThreadProviderMoved { from, to, .. } => Some((from, to)),
@@ -2097,14 +1521,11 @@ fn a_model_ticked_after_the_bridge_started_routes_once_the_launch_map_moves() {
             runtime_digest: "official-digest".into(),
             codex_home: temp.path().join("home"),
         },
-        enhanced: None,
         model_provider_map_sha256: map_sha256,
         model_provider_map_path: map_path.clone(),
         binding_db: temp.path().join("bindings.sqlite"),
         official_provider_ids: vec!["openai".into()],
         third_party_provider_ids: vec!["qwen".into()],
-        feature_profile: super::super::FEATURE_DEFAULTS_MVP.into(),
-        enhanced_commit: String::new(),
         attestation_path: temp.path().join("attestation.json"),
         qualification_journal_path: temp.path().join("journal.jsonl"),
         relay: None,
@@ -2137,10 +1558,7 @@ fn a_model_ticked_after_the_bridge_started_routes_once_the_launch_map_moves() {
 
     manifest("launch-test", real).write(&manifest_path).unwrap();
     let actions = state.on_client_line(start).unwrap();
-    assert!(matches!(
-        &actions[0],
-        BridgeAction::ToChild(ExecutionPlane::EnhancedCodex, _)
-    ));
+    assert!(matches!(&actions[0], BridgeAction::ToChild(_)));
 }
 
 fn codex_home_with_saved_models(
@@ -2168,9 +1586,7 @@ fn codex_home_with_saved_models(
 
 fn refuse_switch_from(state: &mut BridgeState, id: u64, saved: &str) -> Vec<BridgeAction> {
     state
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            &json!({"id": id, "error": {"code": -32600, "message": format!(
+        .on_child_line(&json!({"id": id, "error": {"code": -32600, "message": format!(
                 "Cannot change this thread's model provider from `{saved}` to `vellum-official` on resume."
             )}})
             .to_string(),
@@ -2204,33 +1620,28 @@ fn an_unbound_third_party_thread_resumes_on_the_route_it_was_saved_under() {
         .unwrap();
     assert!(matches!(
         &first[0],
-        BridgeAction::ToChild(ExecutionPlane::OfficialCodex, request)
+        BridgeAction::ToChild(request)
             if request["params"]["modelProvider"] == "vellum-official"
     ));
 
     let resent = refuse_switch_from(&mut state, 9, "vellum");
     assert_eq!(
         resent,
-        vec![BridgeAction::ToChild(
-            ExecutionPlane::EnhancedCodex,
-            json!({
-                "id": 9,
-                "method": "thread/resume",
-                "params": {
-                    "threadId": "cli-thread",
-                    "model": "vlm-qwen-fast",
-                    "modelProvider": "vellum"
-                }
-            })
-        )]
+        vec![BridgeAction::ToChild(json!({
+            "id": 9,
+            "method": "thread/resume",
+            "params": {
+                "threadId": "cli-thread",
+                "model": "vlm-qwen-fast",
+                "modelProvider": "vellum"
+            }
+        }))]
     );
 
     let resumed =
         json!({"id": 9, "result": {"thread": {"id": "cli-thread", "modelProvider": "vellum"}}});
     assert_eq!(
-        state
-            .on_child_line(ExecutionPlane::EnhancedCodex, &resumed.to_string())
-            .unwrap(),
+        state.on_child_line(&resumed.to_string()).unwrap(),
         vec![BridgeAction::ToClient(resumed)]
     );
     let binding = state.store.get("cli-thread").unwrap().unwrap();
@@ -2279,13 +1690,8 @@ fn an_unbound_thread_whose_saved_model_has_no_matching_route_keeps_the_refusal()
     }
 }
 
-fn bridge_only_with_qwen_route(temp: &tempfile::TempDir) -> BridgeState {
+fn state_with_qwen_route(temp: &tempfile::TempDir) -> BridgeState {
     let mut bridge = state(temp);
-    bridge.enhanced_digest.clear();
-    bridge.providers = TrustedProviderSet::new(vec!["openai".into(), "qwen".into()], Vec::new());
-    bridge
-        .attestation
-        .mark_exited(ExecutionPlane::EnhancedCodex);
     bridge.model_provider_map.models.insert(
         "vlm-qwen".into(),
         ModelProviderRoute {
@@ -2299,21 +1705,18 @@ fn bridge_only_with_qwen_route(temp: &tempfile::TempDir) -> BridgeState {
 /// Desktop let the user continue an Official thread on a third-party model,
 /// then "fork" failed with "bound to provider openai-official; switching to
 /// 806-2 requires a new thread" -- although a fork is that new thread. The
-/// fork now binds to the model it asks for when both run in the same Codex.
+/// fork now binds to the model it asks for.
 #[test]
 fn forking_an_official_thread_onto_a_third_party_model_binds_the_fork_to_that_route() {
     let temp = tempfile::tempdir().unwrap();
-    let mut bridge = bridge_only_with_qwen_route(&temp);
+    let mut bridge = state_with_qwen_route(&temp);
     bridge
         .on_client_line(
             r#"{"id":1,"method":"thread/start","params":{"model":"gpt-6","modelProvider":"openai"}}"#,
         )
         .unwrap();
     bridge
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            r#"{"id":1,"result":{"thread":{"id":"official-thread"}}}"#,
-        )
+        .on_child_line(r#"{"id":1,"result":{"thread":{"id":"official-thread"}}}"#)
         .unwrap();
 
     let actions = bridge
@@ -2323,14 +1726,11 @@ fn forking_an_official_thread_onto_a_third_party_model_binds_the_fork_to_that_ro
         .unwrap();
     assert!(matches!(
         &actions[0],
-        BridgeAction::ToChild(ExecutionPlane::OfficialCodex, request)
+        BridgeAction::ToChild(request)
             if request["params"]["modelProvider"] == "vellum"
     ));
     bridge
-        .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            r#"{"id":2,"result":{"thread":{"id":"forked-thread"}}}"#,
-        )
+        .on_child_line(r#"{"id":2,"result":{"thread":{"id":"forked-thread"}}}"#)
         .unwrap();
     let fork = bridge.store.get("forked-thread").unwrap().unwrap();
     assert_eq!(fork.provider_id, "qwen");
@@ -2339,35 +1739,40 @@ fn forking_an_official_thread_onto_a_third_party_model_binds_the_fork_to_that_ro
     assert_eq!(source.provider_id, "openai");
 }
 
-/// With an Enhanced core the third-party route runs in a different Codex
-/// than the Official thread's history, so the fork still fails closed.
+/// Earlier versions bound third-party threads to the Enhanced core they
+/// shipped. Those threads open on Official, on the provider table they were
+/// saved under, and the stored binding is left as it was written.
 #[test]
-fn forking_across_planes_still_fails_closed() {
+fn a_thread_bound_to_the_enhanced_core_is_served_by_official() {
     let temp = tempfile::tempdir().unwrap();
-    let mut bridge = state(&temp);
-    bridge.model_provider_map.models.insert(
-        "vlm-qwen".into(),
-        ModelProviderRoute {
-            provider_id: "qwen".into(),
-            child_provider_id: "vellum".into(),
-        },
+    let mut bridge = state_with_qwen_route(&temp);
+    let stored = ThreadRuntimeBinding::new(
+        "old-thread",
+        ExecutionPlane::EnhancedCodex,
+        "enhanced-digest",
+        "qwen",
+        "vlm-qwen",
+        "old-thread",
+        1,
     );
-    bridge
-        .on_client_line(
-            r#"{"id":1,"method":"thread/start","params":{"model":"gpt-6","modelProvider":"openai"}}"#,
-        )
+    bridge.store.insert_immutable(&stored).unwrap();
+
+    let resumed = bridge
+        .on_client_line(r#"{"id":1,"method":"thread/resume","params":{"threadId":"old-thread"}}"#)
         .unwrap();
+    assert!(matches!(
+        &resumed[..],
+        [BridgeAction::ToChild(request)] if request["params"]["modelProvider"] == "vellum"
+    ));
     bridge
         .on_child_line(
-            ExecutionPlane::OfficialCodex,
-            r#"{"id":1,"result":{"thread":{"id":"official-thread"}}}"#,
+            r#"{"id":1,"result":{"thread":{"id":"old-thread","modelProvider":"vellum"}}}"#,
         )
         .unwrap();
-    let forked = bridge.on_client_line(
-        r#"{"id":2,"method":"thread/fork","params":{"threadId":"official-thread","model":"vlm-qwen"}}"#,
+    let turn = json!({"id": 2, "method": "turn/start", "params": {"threadId": "old-thread"}});
+    assert_eq!(
+        bridge.on_client_line(&turn.to_string()).unwrap(),
+        vec![BridgeAction::ToChild(turn)]
     );
-    assert!(matches!(
-        forked,
-        Err(BridgeError::ProviderSwitchForbidden { .. })
-    ));
+    assert_eq!(bridge.store.get("old-thread").unwrap(), Some(stored));
 }

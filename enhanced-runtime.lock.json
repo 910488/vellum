@@ -1,28 +1,19 @@
 {
-  "schemaVersion": 2,
-  "codexUpstreamCommit": "83086188ae0614bd882818ff1aa23f3194962012",
-  "enhancedCodexCommit": "17448b0c9845fc2522da89fa907774140f93cb74",
-  "qwenCodeSourceCommit": "2b8f73c1e9cf8b355ec46c4623398c27b458b076",
-  "deepseekHarnessSourceCommit": "dd6322d604e00eec1ba5e0c8541159906a21094a",
-  "buildProfile": "enhanced-mvp-v1",
-  "protocolVersion": "0.142.5",
-  "protocolSchemaSha256": "sha256:ed3876ba3f0d615256174caa177bfd10feb2e9925de692d01fe900adaacb887e",
+  "schemaVersion": 3,
   "sourceRepository": "https://github.com/910488/enhanced-codex-core",
+  "enhancedCodexCommit": "17448b0c9845fc2522da89fa907774140f93cb74",
   "artifacts": {
     "aarch64-apple-darwin": {
       "archiveName": "enhanced-codex-core-aarch64-apple-darwin.tar.gz",
-      "archiveSha256": "sha256:3ccb9ef35cbd01ccf61f61339cd183239d7c81f233168baeed2e558418e14696",
-      "artifactSha256": "sha256:67cc9e83b7a4bbc3c237f08a81a8e652dd9070a49907857674d90734c80c40ae"
+      "archiveSha256": "sha256:3ccb9ef35cbd01ccf61f61339cd183239d7c81f233168baeed2e558418e14696"
     },
     "x86_64-apple-darwin": {
       "archiveName": "enhanced-codex-core-x86_64-apple-darwin.tar.gz",
-      "archiveSha256": "sha256:8d00690980b45c9b67763fde470014aef4de88502caa2cdb6a0439c15e96c16a",
-      "artifactSha256": "sha256:f6b0e2807b37aa9fbc7af135a27a7641534e661659238eacd51160c994f8e117"
+      "archiveSha256": "sha256:8d00690980b45c9b67763fde470014aef4de88502caa2cdb6a0439c15e96c16a"
     },
     "x86_64-pc-windows-msvc": {
       "archiveName": "enhanced-codex-core-x86_64-pc-windows-msvc.zip",
-      "archiveSha256": "sha256:0dc5a1bd0e2500bbd68f4e521cc993ce15a7d684a7759f970e30f535bc942121",
-      "artifactSha256": "sha256:c4c0c7a6bb656bf56b4dd8478fe162a642b268e349f898d8c4d483bd035a04a8"
+      "archiveSha256": "sha256:0dc5a1bd0e2500bbd68f4e521cc993ce15a7d684a7759f970e30f535bc942121"
     }
   }
 }

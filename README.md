@@ -22,7 +22,6 @@ Connect providers, choose the models available in Codex, and see account allowan
 ## Built around the way you work.
 
 - **Native subagents.** Configure the default model and reasoning effort for delegated work, and follow its progress.
-- **Enhanced Codex Core.** Third-party Desktop tasks gain tool-call safeguards, context recovery, and bounded continuation. Official tasks retain the unmodified Codex core.
 - **Usage visibility.** Inspect context pressure, token totals, and request history.
 
 ## Get started

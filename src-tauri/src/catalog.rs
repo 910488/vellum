@@ -76,7 +76,7 @@ fn apply_codex_catalog_schema_defaults(
     object.insert("supports_search_tool".into(), json!(true));
     object.remove("comp_hash");
     object.remove("tool_mode");
-    // Native multi-agent V2 is executed by the qualified Enhanced Codex host;
+    // Native multi-agent V2 is executed by the Codex host;
     // child requests still traverse this entry's ordinary provider adapter.
     object.insert("multi_agent_version".into(), json!("v2"));
 }

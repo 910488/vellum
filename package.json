@@ -22,10 +22,6 @@
     "preview": "vite preview",
     "qa": "node scripts/qa/run.mjs",
     "typecheck": "tsc --noEmit",
-    "gate:status": "node scripts/enhanced-gate.mjs status",
-    "gate:bridge": "node scripts/enhanced-gate.mjs bridge",
-    "gate:installed": "node scripts/enhanced-gate.mjs installed",
-    "gate:live": "node scripts/enhanced-gate.mjs live",
     "test": "vitest run",
     "test:watch": "vitest watch"
   },

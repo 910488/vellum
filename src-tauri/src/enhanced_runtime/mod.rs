@@ -1,9 +1,14 @@
-//! Dual Codex runtime routing for Vellum Desktop.
+//! The app-server bridge between Codex Desktop and Official Codex.
 //!
-//! Official OpenAI / GPT traffic stays on the unmodified Codex binary.
-//! Trusted third-party providers bind to Enhanced Codex. This module must not
-//! import Canonical compaction, Action Conversion, loop guard, or any other
-//! historical Vellum agent-loop implementation.
+//! Desktop starts the bridge through `CODEX_CLI_PATH`, and the bridge serves
+//! every thread, Official and third-party, from the Official core Desktop
+//! ships. This module must not import Canonical compaction, Action Conversion,
+//! loop guard, or any other agent-loop implementation: the bridge routes
+//! App Server traffic and never changes what a turn does.
+//!
+//! The module and its directory on disk keep the name `enhanced_runtime` from
+//! the time it also ran a second core, because installed launches, leases and
+//! bindings are found by that path.
 
 pub mod app_server_bridge;
 mod artifact_digests;
@@ -11,56 +16,45 @@ pub(crate) mod atomic;
 pub mod attestation;
 pub mod backend_relay;
 mod binding_store;
+mod bridge_journal;
 mod child_reaper;
 pub mod contracts;
 pub(crate) mod desktop_manager;
 pub mod env_lease;
 pub mod launch_manifest;
-mod manifest;
 mod model_provider_map;
 pub mod observations;
 pub mod official_drift;
-mod process;
 pub mod process_info;
-pub mod protocol_compat;
-pub mod qualification;
-mod registry;
-mod router;
-mod schema_contract;
 pub mod steer_repair;
+mod trusted_providers;
 #[cfg(any(target_os = "macos", test))]
 pub mod macos_send_repair;
 
 pub use attestation::{
     AttestationError, AttestationWriter, BridgeAttestationV1, BridgeLifecycle, ChildAttestation,
-    EnhancedRuntimeIdentity,
 };
 pub use binding_store::{BindingStoreError, ThreadRuntimeBindingStore};
 pub use desktop_manager::{
-    adopted_by_codex_desktop, configure_desktop_runtime, desktop_runtime_status,
-    disable_desktop_runtime, live_bridge_attestation, observed_launch, packaged_bridge_executable,
-    prepare_desktop_launch, release_desktop_launch, superseded_launch_repair, sync_desktop_launch,
-    DesktopLaunchDesire, DesktopRuntimeLaunch, DesktopRuntimeManagerError, DesktopRuntimeStatus,
+    adopted_by_codex_desktop, desktop_runtime_status, live_bridge_attestation, observed_launch,
+    packaged_bridge_executable, release_desktop_launch, superseded_launch_repair,
+    sync_desktop_launch, DesktopBridgeStatus, DesktopLaunchDesire, DesktopRuntimeLaunch,
+    DesktopRuntimeManagerError, DesktopRuntimeStatus,
 };
 pub use launch_manifest::{
     LaunchManifestError, LaunchManifestV1, RuntimeBinaryIdentity, LAUNCH_MANIFEST_ENV,
 };
-pub use manifest::{
-    EnhancedRuntimeManifest, FeatureFlags, ManifestError, RuntimeKind, FEATURE_DEFAULTS_MVP,
-};
 pub use model_provider_map::{
     ModelProviderRoute, TrustedModelProviderMap, MODEL_PROVIDER_MAP_SCHEMA_VERSION,
 };
-pub use process::{
-    write_enhanced_runtime_config, EnhancedProcessError, RuntimeLaunchSpec, RuntimeProcessLauncher,
-    CODEX_HOME_DIR,
-};
 pub use process_info::pid_is_alive;
-pub use registry::{RuntimeInstall, RuntimeKey, RuntimeRegistry, RuntimeRegistryError};
-pub use router::{ProviderClass, RouterError, RuntimeRouter, TrustedProviderSet};
+pub use trusted_providers::{TrustedProviderSet, UntrustedProvider};
 
 pub const BINDING_VERSION: u16 = 1;
 
+/// Which core a stored binding was written for. New bindings are always
+/// Official; `EnhancedCodex` is only read back from bindings that earlier
+/// versions stored, and Official serves those threads too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ExecutionPlane {

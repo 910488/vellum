@@ -1,11 +1,11 @@
 //! Executable digests the bridge already computed on an earlier launch.
 //!
-//! Codex Desktop starts the bridge on every launch, and the bridge checks about
-//! 1 GB of executables before its first core may start: Desktop's shipped core,
-//! the pinned Official core, the Enhanced core and the relay. Desktop's sidebar
-//! does not wait for that. On Codex Desktop 26.1103 its project list is read
-//! once, before the signed-in account is known, so a slow first `initialize`
-//! leaves the sidebar empty until a project is added again.
+//! Codex Desktop starts the bridge on every launch, and the bridge checks several
+//! hundred MB of executables before its first core may start: Desktop's shipped
+//! core, the pinned Official core and the relay. Desktop's sidebar does not
+//! wait for that. On Codex Desktop 26.1103 its project list is read once,
+//! before the signed-in account is known, so a slow first `initialize` leaves
+//! the sidebar empty until a project is added again.
 //!
 //! A digest is reused only for a file NTFS reports unchanged since it was
 //! hashed: same volume, same file id, same update sequence number (USN), same

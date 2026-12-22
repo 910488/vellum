@@ -5,7 +5,7 @@
 //! Tauri bundle's resources sit beside the executable. A macOS `.app` keeps
 //! them in `Contents/Resources`, one directory over from `Contents/MacOS`, and
 //! each copy missed that on its own: a 0.2.6 DMG that contained both the bridge
-//! and the Enhanced core reported both missing. The layout is learned here,
+//! and the core it then shipped reported both missing. The layout is learned here,
 //! once.
 //!
 //! The `*_in`/`*_for` forms take their inputs so the macOS layout is testable

@@ -29,18 +29,9 @@ const EXPLICIT = {
     action: { kind: "invoke", control: "重新整理", controlType: "Button", process: "Vellum" },
     verify: { kind: "field-changed", field: "refreshedAt" },
   },
-  "tab.enhanced.recheck": {
-    action: { kind: "invoke", control: "重新檢查相容性", controlType: "Button", process: "Vellum" },
-    verify: { kind: "field-changed", field: "compatibilityCheckedAt" },
-  },
-  "tab.enhanced.export": {
-    action: { kind: "invoke", control: "匯出診斷", controlType: "Button", process: "Vellum" },
-    verify: { kind: "file-diff" },
-  },
 };
 
 const CONTROL_BY_ID = {
-  "tab.today.findings-adjust-context": "調整上下文視窗",
   "tab.models.add-provider-probe": "探測",
   "tab.models.add-provider-save": "儲存",
   "tab.models.add-provider-cancel": "取消",
@@ -54,13 +45,6 @@ const CONTROL_BY_ID = {
   "tab.settings.restart-anyway": "仍要重啟",
   "tab.settings.exit": "結束 Vellum",
   "tab.settings.websearch-toggle": "第三方網頁搜尋",
-  "onboarding.step-next": "下一步",
-  "onboarding.connect-chatgpt": "連線 ChatGPT",
-  "onboarding.connect-chatgpt-cancel": "取消",
-  "onboarding.connect-grok": "連線 Grok",
-  "onboarding.connect-grok-cancel": "取消",
-  "onboarding.start-proxy": "啟動 Proxy",
-  "onboarding.finish": "完成",
   "dialog.confirm-ok": "確認",
   "dialog.confirm-cancel": "取消",
   "tray.show": "顯示 Vellum",
@@ -72,7 +56,7 @@ const CONTROL_BY_ID = {
 function actionKind(item) {
   if (item.automation === "live-session") return "live-session";
   if (item.automation === "desktop-ui-manual-checkpoint") return "manual-checkpoint";
-  if (/\.navigate$/.test(item.id) || item.id === "onboarding.start") return "navigate";
+  if (/\.navigate$/.test(item.id)) return "navigate";
   const tab = TAB_CONTROL[item.surface];
   const named = CONTROL_BY_ID[item.id] || (item.control && item.control !== tab ? item.control : null);
   if (!named) return "observe";
@@ -80,15 +64,14 @@ function actionKind(item) {
 }
 
 function verifyFor(item, kind) {
-  if (item.id.includes("proxy-start") || item.id === "onboarding.start-proxy") {
+  if (item.id.includes("proxy-start")) {
     return { kind: "process-running", name: "vellum-proxy-desktop" };
   }
   if (item.id.includes("proxy-stop") || item.id === "tab.settings.exit" || item.id === "tray.exit") {
     return { kind: "process-stopped", name: "Vellum" };
   }
-  if (item.id === "enhanced.core.attestation-pin") return { kind: "attestation-pin" };
-  if (item.id.startsWith("enhanced.core.")) return { kind: "file-diff" };
-  if (item.domain === "subagents" || item.domain === "guardian-review") {
+  if (item.id.startsWith("third-party.task.")) return { kind: "file-diff" };
+  if (item.domain === "subagents") {
     return { kind: "usage-source", source: "provider" };
   }
   if (kind === "navigate") return { kind: "field-changed", field: "activeTab" };

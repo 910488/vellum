@@ -20,8 +20,6 @@ export function buildAfterFromDump({ clickedControl, dump } = {}) {
     fileChanged: Boolean(src.fileChanged),
     unit: src.unit ?? null,
     usageSource: src.usageSource ?? null,
-    attestation: src.attestation ?? null,
-    digest: src.digest ?? src.attestation?.digest ?? null,
     backendSources: Array.isArray(src.backendSources) ? [...src.backendSources] : [],
     window: src.window ?? null,
   };

@@ -1724,7 +1724,7 @@ impl AppState {
         baseline.contract_loaded = true;
         let confirmed = persist.then(|| baseline.clone());
         // A successful unchanged transport does not acknowledge a real catalog
-        // change or Enhanced adoption; clear only the transport restart reasons.
+        // change or bridge adoption; clear only the transport restart reasons.
         proxy.restart_reasons.retain(|reason| !matches!(reason.code.as_str(), "codexRunning" | "proxyStoppedCodexRestartRequired"));
         if proxy.restart_reasons.is_empty() {
             proxy.restart_process_identity = None;
@@ -1766,9 +1766,9 @@ impl AppState {
         proxy.restart_process_identity = Some(process_identity);
     }
 
-    /// A verified live launch satisfies only the Enhanced adoption notice.
+    /// A verified live launch satisfies only the bridge adoption notice.
     /// Catalog/config changes still require their own restart acknowledgement.
-    pub fn reconcile_enhanced_adoption(&self, adopted: bool) {
+    pub fn reconcile_bridge_adoption(&self, adopted: bool) {
         if !adopted {
             return;
         }
@@ -1778,7 +1778,7 @@ impl AppState {
             .restart_reasons
             .retain(|reason| reason.code != "enhancedDesktopRuntimeChanged");
         if proxy.restart_reasons.len() != before {
-            log::info!("[Restart] Enhanced launch adoption verified; cleared runtime change notice");
+            log::info!("[Restart] bridge launch adoption verified; cleared runtime change notice");
         }
         if proxy.restart_reasons.is_empty() {
             proxy.restart_process_identity = None;
@@ -2837,10 +2837,10 @@ mod tests {
 
     /// 2026-10-16 boot: Codex Desktop autostarted before Vellum, so the Proxy
     /// start recorded `codexRunning` against it. The user restarted Codex, and
-    /// the Enhanced arming that followed recorded its own notice against the
+    /// the bridge arming that followed recorded its own notice against the
     /// new Codex before any status poll had seen the restart. That rebound
     /// `codexRunning` to the new Codex too; adoption then cleared only the
-    /// Enhanced notice, and the badge asked for a restart that had happened.
+    /// arming notice, and the badge asked for a restart that had happened.
     #[test]
     fn a_new_reason_does_not_rebind_reasons_an_earlier_restart_satisfied() {
         let temp = tempfile::tempdir().unwrap();
@@ -2858,7 +2858,7 @@ mod tests {
             state.runtime_status().restart_reasons,
             vec![RuntimeNotice::new("enhancedDesktopRuntimeChanged")]
         );
-        state.reconcile_enhanced_adoption(true);
+        state.reconcile_bridge_adoption(true);
         state.reconcile_codex_restart(Some("pid:13732".into()));
         assert!(!state.runtime_status().restart_required);
 
@@ -2866,7 +2866,7 @@ mod tests {
         for code in ["codexRunning", "enhancedDesktopRuntimeChanged"] {
             state.mark_restart_required_for_process(RuntimeNotice::new(code), "pid:1".into());
         }
-        state.reconcile_enhanced_adoption(true);
+        state.reconcile_bridge_adoption(true);
         assert_eq!(
             state.runtime_status().restart_reasons,
             vec![RuntimeNotice::new("codexRunning")]
@@ -2894,7 +2894,7 @@ mod tests {
         // Only the bridge changes during the handover; the Desktop identity
         // stays put. A verified adoption clears just the runtime notice.
         state.reconcile_codex_restart(Some("desktop:current".into()));
-        state.reconcile_enhanced_adoption(true);
+        state.reconcile_bridge_adoption(true);
         assert_eq!(
             state.runtime_status().restart_reasons,
             vec![RuntimeNotice::new("catalogChanged")]
@@ -2944,29 +2944,29 @@ mod tests {
     }
 
     #[test]
-    fn enhanced_adoption_clears_delayed_start_notice_without_another_restart() {
+    fn bridge_adoption_clears_delayed_start_notice_without_another_restart() {
         let temp = tempfile::tempdir().unwrap();
         let state = AppState::with_data_dir(temp.path().to_path_buf());
         state.mark_restart_required_for_process(
             RuntimeNotice::new("enhancedDesktopRuntimeChanged"),
             "100:1000".into(),
         );
-        state.reconcile_enhanced_adoption(false);
+        state.reconcile_bridge_adoption(false);
         assert!(state.runtime_status().restart_required);
-        state.reconcile_enhanced_adoption(true);
+        state.reconcile_bridge_adoption(true);
         assert!(!state.runtime_status().restart_required);
         state.reconcile_codex_restart(Some("100:1000".into()));
         assert!(!state.runtime_status().restart_required);
     }
 
     #[test]
-    fn enhanced_adoption_preserves_catalog_restart_and_process_binding() {
+    fn bridge_adoption_preserves_catalog_restart_and_process_binding() {
         let temp = tempfile::tempdir().unwrap();
         let state = AppState::with_data_dir(temp.path().to_path_buf());
         for code in ["enhancedDesktopRuntimeChanged", "catalogUpdated"] {
             state.mark_restart_required_for_process(RuntimeNotice::new(code), "100:1000".into());
         }
-        state.reconcile_enhanced_adoption(true);
+        state.reconcile_bridge_adoption(true);
         assert_eq!(
             state.runtime_status().restart_reasons,
             vec![RuntimeNotice::new("catalogUpdated")]

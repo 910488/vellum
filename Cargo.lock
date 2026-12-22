@@ -5539,7 +5539,6 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "url",
- "vellum-enhanced-codex",
  "vellum-proxy-runtime",
  "vellum-proxy-testkit",
  "vellum-zcode-desktop",
@@ -5582,25 +5581,6 @@ dependencies = [
  "uuid",
  "vellum-harness-protocol",
  "vellum-harness-runtime",
-]
-
-[[package]]
-name = "vellum-codex-gate-child"
-version = "0.2.4"
-dependencies = [
- "vellum",
-]
-
-[[package]]
-name = "vellum-enhanced-codex"
-version = "0.1.0"
-dependencies = [
- "hex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.19",
 ]
 
 [[package]]

@@ -12,13 +12,11 @@
 //! Most updates are known in advance: the Store stages the next package long
 //! before Desktop restarts into it. Vellum checks that core against the launch
 //! and lists it in the manifest as an approved successor, and the bridge then
-//! runs it with the full Enhanced plane as though it had been pinned.
+//! runs it as though it had been pinned.
 //!
-//! Anything else falls back to the core Desktop itself ships, run as plain
-//! Official Codex with no Enhanced plane, and leaves a record here so Vellum can
-//! rebuild the launch. That widens nothing: the fallback is the binary Desktop
-//! would run if Vellum were not installed. The Enhanced core is still only ever
-//! started beside a core Vellum verified.
+//! Anything else falls back to the core Desktop itself ships and leaves a
+//! record here so Vellum can rebuild the launch. That widens nothing: the
+//! fallback is the binary Desktop would run if Vellum were not installed.
 
 use std::path::{Path, PathBuf};
 
@@ -74,10 +72,10 @@ pub enum OfficialSource {
     /// The core this launch was prepared with.
     Pinned,
     /// A core Vellum checked against this launch ahead of Desktop's update. It
-    /// runs with the full Enhanced plane, exactly like the pinned one.
+    /// runs exactly like the pinned one.
     Successor,
-    /// Desktop's current core, which nobody checked. Served as plain Official
-    /// until Vellum rebuilds the launch.
+    /// Desktop's current core, which nobody checked. Served until Vellum
+    /// rebuilds the launch.
     Drifted,
 }
 
@@ -486,7 +484,6 @@ fn desktop_official_candidates() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enhanced_runtime::FeatureFlags;
     use std::fs;
 
     fn manifest(root: &Path, official: PathBuf) -> LaunchManifestV1 {
@@ -496,21 +493,16 @@ mod tests {
             codex_home: root.join("home"),
             executable,
         };
-        let enhanced = root.join("enhanced.exe");
-        fs::write(&enhanced, b"enhanced").unwrap();
         LaunchManifestV1 {
             schema_version: 1,
             launch_id: "01LAUNCH".into(),
             created_at: 1,
             official: identity(official),
-            enhanced: Some(identity(enhanced)),
             model_provider_map_path: root.join("map.json"),
             model_provider_map_sha256: "sha256:map".into(),
             binding_db: root.join("bindings.sqlite3"),
             official_provider_ids: vec!["openai-official".into()],
             third_party_provider_ids: Vec::new(),
-            feature_profile: FeatureFlags::default(),
-            enhanced_commit: "commit".into(),
             attestation_path: root.join("bridge-attestation.json"),
             qualification_journal_path: root.join("journal.jsonl"),
             relay: None,

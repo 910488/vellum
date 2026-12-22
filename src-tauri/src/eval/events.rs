@@ -1,20 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[serde(default)]
-pub struct EnhancedRuntimeObservation {
-    pub enhanced_commit: Option<String>,
-    pub runtime_digest: Option<String>,
-    pub feature_profile: Option<String>,
-    pub qwen_tool_reliability: Option<bool>,
-    pub deepseek_context_recovery: Option<bool>,
-    pub qwen_bounded_continuation: Option<bool>,
-    pub repetition_notice: Option<bool>,
-    pub intent_continuation: Option<bool>,
-}
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,10 +34,6 @@ pub struct EventMetrics {
     pub errors: Vec<String>,
     pub commands: Vec<String>,
     pub changed_files: Vec<String>,
-    /// Observed inside the running Enhanced process. These are never inferred
-    /// from the requested CLI profile or the model name.
-    pub enhanced_runtime: Option<EnhancedRuntimeObservation>,
-    pub enhanced_event_counts: BTreeMap<String, u64>,
 }
 
 pub fn parse_codex_jsonl(text: &str) -> EventMetrics {
@@ -69,50 +51,6 @@ pub fn parse_codex_jsonl(text: &str) -> EventMetrics {
             );
         }
         let raw_event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
-        match value.get("method").and_then(Value::as_str) {
-            Some("vellum/enhancedRuntimeIdentity") => {
-                let params = value.get("params").unwrap_or(&Value::Null);
-                let ports = params.get("ports").unwrap_or(&Value::Null);
-                result.enhanced_runtime = Some(EnhancedRuntimeObservation {
-                    enhanced_commit: params
-                        .get("enhancedCommit")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    runtime_digest: params
-                        .get("runtimeDigest")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    feature_profile: params
-                        .get("featureProfile")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    qwen_tool_reliability: ports
-                        .get("qwenToolReliability")
-                        .and_then(Value::as_bool),
-                    deepseek_context_recovery: ports
-                        .get("deepseekContextRecovery")
-                        .and_then(Value::as_bool),
-                    qwen_bounded_continuation: ports
-                        .get("qwenBoundedContinuation")
-                        .and_then(Value::as_bool),
-                    repetition_notice: ports.get("repetitionNotice").and_then(Value::as_bool),
-                    intent_continuation: ports.get("intentContinuation").and_then(Value::as_bool),
-                });
-            }
-            Some("vellum/enhancedEvent") => {
-                if let Some(name) = value
-                    .pointer("/params/name")
-                    .and_then(Value::as_str)
-                    .filter(|name| name.starts_with("enhanced."))
-                {
-                    *result
-                        .enhanced_event_counts
-                        .entry(name.to_string())
-                        .or_default() += 1;
-                }
-            }
-            _ => {}
-        }
         // `codex exec --json` writes public item.started/item.completed events
         // to stdout, while the durable rollout stores the same activity as
         // response_item payloads. Windows Sandbox can be terminated before a
@@ -597,23 +535,5 @@ mod tests {
             "{\"type\":\"item.completed\",\"item\":{\"type\":\"function_call\",\"arguments\":\"not-json\"}}",
         );
         assert_eq!(malformed.malformed_tool_calls, 1);
-    }
-
-    #[test]
-    fn parses_observed_enhanced_identity_and_events() {
-        let parsed = parse_codex_jsonl(concat!(
-            "{\"method\":\"vellum/enhancedRuntimeIdentity\",\"params\":{\"enhancedCommit\":\"abc\",\"runtimeDigest\":\"sha256:def\",\"featureProfile\":\"E1\",\"ports\":{\"qwenToolReliability\":true,\"deepseekContextRecovery\":false,\"qwenBoundedContinuation\":false}}}\n",
-            "{\"method\":\"vellum/enhancedEvent\",\"params\":{\"name\":\"enhanced.tool.duplicate_suppressed\",\"fields\":{}}}\n",
-            "{\"method\":\"vellum/enhancedEvent\",\"params\":{\"name\":\"enhanced.tool.duplicate_suppressed\",\"fields\":{}}}\n"
-        ));
-        let runtime = parsed.enhanced_runtime.unwrap();
-        assert_eq!(runtime.feature_profile.as_deref(), Some("E1"));
-        assert_eq!(runtime.qwen_tool_reliability, Some(true));
-        assert_eq!(runtime.repetition_notice, None);
-        assert_eq!(runtime.intent_continuation, None);
-        assert_eq!(
-            parsed.enhanced_event_counts["enhanced.tool.duplicate_suppressed"],
-            2
-        );
     }
 }

@@ -15,7 +15,7 @@ default-run = "vellum-proxy-desktop"
 name = "vellum-proxy-desktop"
 path = "src/main.rs"
 
-# Eval CLI, App Server sidecar, and gate-child live in their own packages so
+# The eval CLI and the App Server sidecar live in their own packages so
 # daily `cargo check -p vellum` does not link those binaries.
 
 [lib]
@@ -82,7 +82,6 @@ ed25519-dalek = { version = "2.1", features = ["std"] }
 semver = "1"
 vellum-proxy-runtime = { path = "../crates/vellum-proxy-runtime" }
 vellum-zcode-desktop = { path = "../crates/vellum-zcode-desktop" }
-vellum-enhanced-codex = { path = "../crates/vellum-enhanced-codex" }
 
 # Windows DPAPI（金鑰用目前使用者帳戶包住，見 crypto.rs）。
 # `is_pid_alive` asks the OS whether a recorded eval PID is still running, and

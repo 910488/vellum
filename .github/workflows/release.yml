@@ -6,23 +6,11 @@ name: Publish signed hot update
 # `assets: []` and uploading binaries later would not bind those binaries.
 on:
   workflow_call:
-    outputs:
-      enhanced_core_lock:
-        description: The immutable resolved lock, for a following component release in the same run
-        value: ${{ jobs.resolve.outputs.enhanced_core_lock }}
     inputs:
       tag:
         required: true
         type: string
       source_ref:
-        required: false
-        type: string
-        default: ""
-      enhanced_core_release:
-        required: false
-        type: string
-        default: ""
-      enhanced_core_lock:
         required: false
         type: string
         default: ""
@@ -37,17 +25,15 @@ on:
   push:
     tags:
       - "desktop-v*"
-      - "core-v*"
   workflow_dispatch:
     inputs:
       component:
-        description: "Hot-update component (desktop = Vellum app, core = Enhanced Codex Core)"
+        description: "Hot-update component (desktop = Vellum app)"
         required: true
         default: desktop
         type: choice
         options:
           - desktop
-          - core
       channel:
         description: "GitHub Release channel"
         required: true
@@ -62,10 +48,6 @@ on:
         type: string
       source_ref:
         description: "Git ref to build (defaults to the selected branch)"
-        required: false
-        type: string
-      enhanced_core_release:
-        description: "Enhanced Core tag to embed, e.g. vellum-core-<40-hex>; empty keeps the lockfile"
         required: false
         type: string
       publish:
@@ -94,8 +76,6 @@ jobs:
       component: ${{ steps.tag.outputs.component }}
       prerelease: ${{ steps.tag.outputs.prerelease }}
       source_sha: ${{ steps.tag.outputs.source_sha }}
-      enhanced_core_release: ${{ steps.tag.outputs.enhanced_core_release }}
-      enhanced_core_lock: ${{ steps.core.outputs.enhanced_core_lock }}
       publish: ${{ steps.tag.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
@@ -110,7 +90,6 @@ jobs:
           REQUESTED_CHANNEL: ${{ inputs.channel }}
           REQUESTED_VERSION: ${{ inputs.version }}
           REQUESTED_SOURCE_REF: ${{ inputs.source_ref }}
-          REQUESTED_CORE_RELEASE: ${{ inputs.enhanced_core_release }}
           REQUESTED_PUBLISH: ${{ inputs.publish }}
           RUN_NUMBER: ${{ github.run_number }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -124,7 +103,7 @@ jobs:
           if [ "$EVENT_NAME" = workflow_dispatch ] && [ -z "$REQUESTED_TAG" ]; then
             COMPONENT="$REQUESTED_COMPONENT"
             case "$COMPONENT" in
-              desktop|core) ;;
+              desktop) ;;
               *) echo "unsupported component $COMPONENT" >&2; exit 1 ;;
             esac
             CHANNEL="$REQUESTED_CHANNEL"
@@ -159,7 +138,6 @@ jobs:
             TAG="${REQUESTED_TAG:-$REF_NAME}"
             case "$TAG" in
               desktop-v*) COMPONENT=desktop ;;
-              core-v*) COMPONENT=core ;;
               *) echo "unsupported tag $TAG" >&2; exit 1 ;;
             esac
             VERSION="${TAG#*-v}"
@@ -175,25 +153,11 @@ jobs:
             echo "component=$COMPONENT"
             echo "prerelease=$PRERELEASE"
             echo "source_sha=$SOURCE_SHA"
-            echo "enhanced_core_release=$REQUESTED_CORE_RELEASE"
             echo "publish=${REQUESTED_PUBLISH:-false}"
           } >> "$GITHUB_OUTPUT"
           printf 'component: %s\nchannel: %s\ntag: %s\nsource: %s\npublish: %s\n' \
             "$COMPONENT" "$(if [ "$PRERELEASE" = true ]; then echo pre-release; else echo release; fi)" \
             "$TAG" "$SOURCE_SHA" "${REQUESTED_PUBLISH:-false}" >> "$GITHUB_STEP_SUMMARY"
-      - id: core
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REQUESTED_CORE_RELEASE: ${{ inputs.enhanced_core_release }}
-          PROVIDED_CORE_LOCK: ${{ inputs.enhanced_core_lock }}
-        run: |
-          if [ -n "$PROVIDED_CORE_LOCK" ]; then
-            node -e "require('node:fs').writeFileSync('enhanced-runtime.lock.json', Buffer.from(process.env.PROVIDED_CORE_LOCK, 'base64'))"
-          elif [ -n "$REQUESTED_CORE_RELEASE" ]; then
-            node scripts/sync-enhanced-runtime-lock.mjs --release "$REQUESTED_CORE_RELEASE"
-          fi
-          LOCK_BASE64="$(node -e 'process.stdout.write(require("node:fs").readFileSync("enhanced-runtime.lock.json").toString("base64"))')"
-          echo "enhanced_core_lock=$LOCK_BASE64" >> "$GITHUB_OUTPUT"
 
   windows-updater:
     name: Windows NSIS updater asset
@@ -204,7 +168,6 @@ jobs:
     env:
       VELLUM_UPDATE_PUBLIC_KEY: ${{ vars.VELLUM_UPDATE_PUBLIC_KEY }}
       VELLUM_UPDATE_KEY_ID: ${{ vars.VELLUM_UPDATE_KEY_ID }}
-      VELLUM_DESKTOP_HOT_UPDATE: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -212,7 +175,6 @@ jobs:
       - uses: ./.github/actions/prepare-release-source
         with:
           tag: ${{ needs.resolve.outputs.tag }}
-          enhanced-core-lock: ${{ needs.resolve.outputs.enhanced_core_lock }}
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -241,7 +203,6 @@ jobs:
     env:
       VELLUM_UPDATE_PUBLIC_KEY: ${{ vars.VELLUM_UPDATE_PUBLIC_KEY }}
       VELLUM_UPDATE_KEY_ID: ${{ vars.VELLUM_UPDATE_KEY_ID }}
-      VELLUM_DESKTOP_HOT_UPDATE: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -249,7 +210,6 @@ jobs:
       - uses: ./.github/actions/prepare-release-source
         with:
           tag: ${{ needs.resolve.outputs.tag }}
-          enhanced-core-lock: ${{ needs.resolve.outputs.enhanced_core_lock }}
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -279,116 +239,12 @@ jobs:
           path: updater/*
           if-no-files-found: error
 
-  core-from-lockfile:
-    name: Enhanced core from lockfile (${{ matrix.triple }})
-    needs: resolve
-    if: needs.resolve.outputs.component == 'core'
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - runner: windows-latest
-            triple: x86_64-pc-windows-msvc
-            platform: windows
-          - runner: macos-15
-            triple: aarch64-apple-darwin
-            platform: macos
-          - runner: macos-15-intel
-            triple: x86_64-apple-darwin
-            platform: macos
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.source_sha }}
-      - uses: ./.github/actions/prepare-release-source
-        with:
-          tag: ${{ needs.resolve.outputs.tag }}
-          enhanced-core-lock: ${{ needs.resolve.outputs.enhanced_core_lock }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Download, extract, and probe pinned core archive
-        shell: bash
-        env:
-          CORE_TRIPLE: ${{ matrix.triple }}
-          CORE_PLATFORM: ${{ matrix.platform }}
-        run: |
-          mkdir -p updater
-          node <<'NODE'
-          const { createHash } = require("node:crypto");
-          const { execFileSync } = require("node:child_process");
-          const { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync } = require("node:fs");
-          const { join } = require("node:path");
-          const { tmpdir } = require("node:os");
-          const { pathToFileURL } = require("node:url");
-          const lock = JSON.parse(readFileSync("enhanced-runtime.lock.json", "utf8"));
-          const commit = lock.enhancedCodexCommit;
-          const repo = lock.sourceRepository;
-          const triple = process.env.CORE_TRIPLE;
-          const platform = process.env.CORE_PLATFORM;
-          const artifact = lock.artifacts?.[triple];
-          if (!commit || !repo || !artifact) {
-            throw new Error(`enhanced-runtime.lock.json is missing download pin for ${triple}`);
-          }
-          mkdirSync("updater", { recursive: true });
-          (async () => {
-            const url = `${repo}/releases/download/vellum-core-${commit}/${artifact.archiveName}`;
-            console.log(`fetch ${triple} ${url}`);
-            const response = await fetch(url, { redirect: "follow" });
-            if (!response.ok) {
-              throw new Error(`download ${artifact.archiveName} failed: HTTP ${response.status}`);
-            }
-            const bytes = Buffer.from(await response.arrayBuffer());
-            const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-            if (digest !== artifact.archiveSha256) {
-              throw new Error(`${artifact.archiveName} hash ${digest} != ${artifact.archiveSha256}`);
-            }
-            writeFileSync(`updater/${artifact.archiveName}`, bytes);
-            const extractRoot = mkdtempSync(join(tmpdir(), "vellum-core-probe-"));
-            try {
-              execFileSync(
-                process.platform === "win32" ? "python" : "python3",
-                [join(process.cwd(), "scripts", "extract-core-tree.py"), `updater/${artifact.archiveName}`, extractRoot],
-                { stdio: "inherit" },
-              );
-              const { findCoreBinary, hashSchemaDir } = await import(
-                pathToFileURL(join(process.cwd(), "scripts/lib/core-manifest-protocol.mjs")).href
-              );
-              const binary = findCoreBinary(extractRoot, platform);
-              const schemaRoot = mkdtempSync(join(tmpdir(), "vellum-core-schema-"));
-              try {
-                execFileSync(binary, ["app-server", "generate-json-schema", "--out", schemaRoot], {
-                  stdio: "inherit",
-                  timeout: 30000,
-                });
-                const probed = hashSchemaDir(schemaRoot);
-                writeFileSync(`updater/${artifact.archiveName}.protocol-schema-sha256`, `${probed}\n`);
-                console.log(`probed ${triple} protocol ${probed}`);
-              } finally {
-                rmSync(schemaRoot, { recursive: true, force: true });
-              }
-            } finally {
-              rmSync(extractRoot, { recursive: true, force: true });
-            }
-          })().catch((error) => {
-            console.error(error);
-            process.exit(1);
-          });
-          NODE
-      - uses: actions/upload-artifact@v4
-        with:
-          name: updater-core-${{ matrix.triple }}
-          path: updater/*
-          if-no-files-found: error
-
   sign-and-release:
     name: Hash, sign, and create GitHub Release
     needs:
       - resolve
       - windows-updater
       - macos-updater
-      - core-from-lockfile
     if: |
       always()
       && needs.resolve.result == 'success'
@@ -433,7 +289,6 @@ jobs:
       - uses: ./.github/actions/prepare-release-source
         with:
           tag: ${{ needs.resolve.outputs.tag }}
-          enhanced-core-lock: ${{ needs.resolve.outputs.enhanced_core_lock }}
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -469,10 +324,6 @@ jobs:
           RELEASE_NOTES="$(cat release-notes.md)"
           export RELEASE_NOTES
           node scripts/write-update-manifest.mjs
-      - name: Remove build-only protocol probes
-        if: needs.resolve.outputs.component == 'core'
-        shell: bash
-        run: find release-assets -type f -name '*.protocol-schema-sha256' -delete
       - name: Sign manifest
         env:
           VELLUM_UPDATE_SIGNING_KEY: ${{ secrets.VELLUM_UPDATE_SIGNING_KEY }}

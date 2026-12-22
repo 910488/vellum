@@ -92,7 +92,7 @@ describe("versioned acceptance matrix", () => {
     }
   });
 
-  it("does not treat renderer-mock-only or Broker-as-authority as live Enhanced pass criteria", () => {
+  it("does not treat renderer-mock-only or Broker-as-authority as live pass criteria", () => {
     const live = CASES.filter((item) => item.lane === "live");
     for (const item of live) {
       expect(item.automation).not.toBe("vitest-jsdom");

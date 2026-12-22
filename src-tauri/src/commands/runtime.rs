@@ -44,11 +44,11 @@ pub async fn get_runtime_status(state: State<'_, AppState>) -> AppResult<Runtime
 
 /// Runs `work` off the thread that draws the window.
 ///
-/// Tauri executes a synchronous command on the main thread, and reading this
-/// runtime's status is not cheap work: verifying the settings re-hashes the
-/// Enhanced core, which is a third of a gigabyte. Doing that on the main thread
-/// froze the whole window — and because the status is polled, it froze on every
-/// poll, not only while injecting.
+/// Tauri executes a synchronous command on the main thread, and reading the
+/// bridge status is not cheap work: verifying the settings can hash the core,
+/// which is a third of a gigabyte. Doing that on the main thread froze the
+/// whole window — and because the status is polled, it froze on every poll, not
+/// only while injecting.
 ///
 /// `async` alone would already move the command off the main thread; the
 /// blocking pool is what keeps a second of hashing from also stalling every
@@ -63,14 +63,23 @@ where
         .map_err(|error| AppError::Message(error.to_string()))
 }
 
+/// The bridge Codex Desktop is on, and whether restarting Codex would change
+/// anything. Reading it also repairs what can be repaired without a restart: a
+/// launch naming a core Desktop has replaced, and a cleared `CODEX_CLI_PATH`.
+///
+/// A launch that is armed but not adopted needs a restart only while a Desktop
+/// is running without it. With no Desktop open, opening it is enough.
 #[tauri::command]
-pub async fn get_enhanced_desktop_runtime_status(
+pub async fn get_desktop_bridge_status(
     state: State<'_, AppState>,
-) -> AppResult<crate::enhanced_runtime::DesktopRuntimeStatus> {
-    let status = read_desktop_runtime_status(&state).await?;
+) -> AppResult<crate::enhanced_runtime::DesktopBridgeStatus> {
+    let mut status = read_desktop_runtime_status(&state).await?;
     repair_superseded_launch(&state, &status);
     restore_cleared_lease(&state, &status);
-    Ok(status)
+    if status.restart_required {
+        status.restart_required = off_main_thread(codex_process_identity).await?.is_some();
+    }
+    Ok(status.into())
 }
 
 /// Puts back a `CODEX_CLI_PATH` that something cleared under a held lease.
@@ -80,10 +89,7 @@ pub async fn get_enhanced_desktop_runtime_status(
 /// Desktop onto native Codex. Re-acquiring needs no restart and no consent: an
 /// absent value has no other owner. A foreign value is left alone.
 fn restore_cleared_lease(state: &AppState, status: &crate::enhanced_runtime::DesktopRuntimeStatus) {
-    if !status.enabled
-        || status.environment_state != "leaseValueMissing"
-        || !state.proxy_status().running
-    {
+    if status.environment_state != "leaseValueMissing" || !state.proxy_status().running {
         return;
     }
     let state = state.clone();
@@ -129,9 +135,7 @@ async fn read_desktop_runtime_status(
         let guard = state.lifecycle_lock().try_lock();
         let status = crate::enhanced_runtime::desktop_runtime_status(&data_root);
         if guard.is_ok() {
-            state.reconcile_enhanced_adoption(
-                (status.ready || status.bridge_protection_active) && !status.restart_required,
-            );
+            state.reconcile_bridge_adoption(status.serving && !status.restart_required);
         }
         status
     })
@@ -174,7 +178,7 @@ pub(crate) fn repair_superseded_launch(
     let state = state.clone();
     let generation = state.proxy_status().generation;
     tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::proxy::arm_enhanced_runtime_for_proxy(&state, generation);
+        crate::commands::proxy::arm_bridge_for_proxy(&state, generation);
         let rebuilt = crate::enhanced_runtime::LaunchManifestV1::read(
             &crate::enhanced_runtime::LaunchManifestV1::path_in(&state.data_root()),
         )
@@ -186,48 +190,6 @@ pub(crate) fn repair_superseded_launch(
                 .with("reason", "the launch was not rebuilt")
         });
     });
-}
-
-/// Turns Enhanced off and hands `CODEX_CLI_PATH` back to whoever had it.
-#[tauri::command]
-pub async fn get_enhanced_runtime_overview(
-    state: State<'_, AppState>,
-) -> AppResult<crate::enhanced_runtime::DesktopRuntimeStatus> {
-    get_enhanced_desktop_runtime_status(state).await
-}
-
-#[tauri::command]
-pub async fn list_enhanced_runtime_sessions(
-    state: State<'_, AppState>,
-) -> AppResult<crate::enhanced_runtime::observations::RuntimeObservations> {
-    let root = state.data_root();
-    off_main_thread(move || crate::enhanced_runtime::observations::read(&root)).await
-}
-
-#[tauri::command]
-pub async fn get_enhanced_remote_control_status(
-    state: State<'_, AppState>,
-) -> AppResult<crate::enhanced_runtime::observations::RemoteObservation> {
-    let root = state.data_root();
-    off_main_thread(move || crate::enhanced_runtime::observations::read(&root).remote).await
-}
-
-#[tauri::command]
-pub async fn recheck_enhanced_runtime_compatibility(
-    state: State<'_, AppState>,
-) -> AppResult<crate::enhanced_runtime::DesktopRuntimeStatus> {
-    crate::enhanced_runtime::desktop_manager::invalidate_protocol_cache();
-    get_enhanced_desktop_runtime_status(state).await
-}
-
-#[tauri::command]
-pub async fn export_enhanced_runtime_diagnostics(state: State<'_, AppState>) -> AppResult<PathBuf> {
-    let root = state.data_root();
-    off_main_thread(move || {
-        crate::enhanced_runtime::observations::export(&root)
-            .map_err(|error| AppError::Message(error.to_string()))
-    })
-    .await?
 }
 
 /// Exports every retained text log owned by Vellum into one bounded, redacted
@@ -256,67 +218,6 @@ pub async fn export_vellum_logs(
         .map_err(|error| AppError::Message(error.to_string()))
     })
     .await?
-}
-
-/// Releases only the launch lease; session ownership is unchanged.
-#[tauri::command]
-pub async fn disable_enhanced_desktop_runtime(
-    state: State<'_, AppState>,
-) -> AppResult<crate::enhanced_runtime::DesktopRuntimeStatus> {
-    let data_root = state.data_root();
-    let status = off_main_thread(move || {
-        crate::enhanced_runtime::disable_desktop_runtime(&data_root)
-            .map_err(|error| AppError::Message(error.to_string()))?;
-        Ok::<_, AppError>(crate::enhanced_runtime::desktop_runtime_status(&data_root))
-    })
-    .await??;
-    if let Some(process_identity) = codex_process_identity() {
-        state.mark_restart_required_for_process(
-            crate::model::RuntimeNotice::new("enhancedDesktopRuntimeChanged"),
-            process_identity,
-        );
-    }
-    Ok(status)
-}
-
-/// Runs the installed-Desktop qualification and stores its result.
-#[tauri::command]
-pub async fn run_enhanced_installed_gate(
-    state: State<'_, AppState>,
-) -> AppResult<crate::enhanced_runtime::qualification::QualificationResult> {
-    crate::eval::enhanced_gate::installed_mode::run_from_desktop(&state).await
-}
-
-#[tauri::command(rename_all = "camelCase")]
-pub async fn configure_enhanced_desktop_runtime(
-    official_codex_executable: PathBuf,
-    enabled: bool,
-    state: State<'_, AppState>,
-) -> AppResult<crate::enhanced_runtime::DesktopRuntimeStatus> {
-    // Read the catalog on this thread; the closure below outlives the borrow.
-    let data_root = state.data_root();
-    let routes = state.routes();
-    let models = state.model_routes();
-    let proxy_running = state.proxy_status().running;
-    let status = off_main_thread(move || {
-        crate::enhanced_runtime::configure_desktop_runtime(
-            &data_root,
-            official_codex_executable,
-            enabled,
-        )
-        .map_err(|error| AppError::Message(error.to_string()))?;
-        crate::enhanced_runtime::sync_desktop_launch(&data_root, &routes, &models, proxy_running)
-            .map_err(|error| AppError::Message(error.to_string()))?;
-        Ok::<_, AppError>(crate::enhanced_runtime::desktop_runtime_status(&data_root))
-    })
-    .await??;
-    if let Some(process_identity) = codex_process_identity() {
-        state.mark_restart_required_for_process(
-            crate::model::RuntimeNotice::new("enhancedDesktopRuntimeChanged"),
-            process_identity,
-        );
-    }
-    Ok(status)
 }
 
 #[tauri::command]
@@ -375,14 +276,11 @@ pub async fn restart_codex_safely(
     })
 }
 
-/// What a managed restart actually observed. The bridge attestation is kept so
-/// the installed qualification can assert on the same evidence the UI shows.
+/// What a managed restart actually observed.
 #[derive(Clone)]
 pub(crate) struct ManagedRestart {
     pub restarted: bool,
     pub notice: RuntimeNotice,
-    pub launch: Option<DesktopRuntimeLaunch>,
-    pub attestation: Option<BridgeAttestationV1>,
 }
 
 impl ManagedRestart {
@@ -390,8 +288,6 @@ impl ManagedRestart {
         Self {
             restarted: false,
             notice,
-            launch: None,
-            attestation: None,
         }
     }
 }
@@ -423,12 +319,11 @@ pub(crate) fn codex_turn_refusal(
 
 /// Stops Codex Desktop and starts it again.
 ///
-/// When Enhanced is enabled, "started again" is not "a new Codex PID appeared".
-/// A new PID proves the app relaunched; it says nothing about which runtime the
-/// app is using, and that gap is exactly how Enhanced could report ready while
-/// every turn ran on Official Codex. So the Enhanced path waits for the bridge
+/// With a bridge launch armed, "started again" is not "a new Codex PID
+/// appeared". A new PID proves the app relaunched; it says nothing about whether
+/// the app is using the bridge. So an armed restart waits for the bridge
 /// belonging to *this* launch id to attest that it is ready, and reports
-/// `EnhancedDesktopBridgeNotObserved` if it never does.
+/// `enhancedDesktopBridgeNotObserved` if it never does.
 pub(crate) async fn shared_restart_codex(
     state: &AppState,
     force: bool,
@@ -626,9 +521,6 @@ async fn restart_codex_managed_inner(state: &AppState, force: bool) -> AppResult
     // The launch lease is a Proxy transaction, not a restart side-effect.
     // Preparing it here while the Proxy is stopped would leave CODEX_CLI_PATH
     // armed for the next Desktop launch with no data plane behind it.
-    if crate::updates::next_start_should_apply_pending(&state.data_root()) {
-        crate::updates::arm_core_pending_apply();
-    }
     let launch = match crate::enhanced_runtime::sync_desktop_launch(
         &state.data_root(),
         &state.routes(),
@@ -703,7 +595,7 @@ async fn restart_codex_managed_inner(state: &AppState, force: bool) -> AppResult
     }
 
     let Some(launch) = launch else {
-        // No Enhanced runtime configured, so a new Codex process is the whole
+        // No bridge launch is armed, so a new Codex process is the whole
         // claim being made and a new PID is the right evidence for it.
         for _ in 0..50 {
             if codex_process_identity().is_some_and(|identity| Some(identity) != previous_identity)
@@ -713,8 +605,6 @@ async fn restart_codex_managed_inner(state: &AppState, force: bool) -> AppResult
                 return Ok(ManagedRestart {
                     restarted: true,
                     notice: stopped.annotate(RuntimeNotice::new("restartSucceeded")),
-                    launch: None,
-                    attestation: None,
                 });
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -728,11 +618,7 @@ async fn restart_codex_managed_inner(state: &AppState, force: bool) -> AppResult
     let observed = await_bridge_ready(&launch).await;
     state.set_draining(false);
     match observed {
-        BridgeObservation::Ready(attestation) => {
-            let _ = crate::updates::conclude_pending_core(
-                &state.data_root(),
-                core_promote_input(&state.data_root(), &attestation, &launch.launch_id, true),
-            );
+        BridgeObservation::Ready => {
             state.clear_restart_required();
             Ok(ManagedRestart {
                 restarted: true,
@@ -740,15 +626,9 @@ async fn restart_codex_managed_inner(state: &AppState, force: bool) -> AppResult
                     RuntimeNotice::new("enhancedDesktopBridgeReady")
                         .with("launchId", launch.launch_id.clone()),
                 ),
-                launch: Some(launch),
-                attestation: Some(attestation),
             })
         }
         BridgeObservation::Failed(attestation) => {
-            let _ = crate::updates::conclude_pending_core(
-                &state.data_root(),
-                core_promote_input(&state.data_root(), &attestation, &launch.launch_id, false),
-            );
             let reason = attestation
                 .failure_reason
                 .clone()
@@ -758,69 +638,42 @@ async fn restart_codex_managed_inner(state: &AppState, force: bool) -> AppResult
                 notice: stopped.annotate(
                     RuntimeNotice::new("enhancedDesktopBridgeFailed").with("reason", reason),
                 ),
-                launch: Some(launch),
-                attestation: Some(attestation),
             })
         }
-        BridgeObservation::NotObserved(attestation) => Ok(ManagedRestart {
+        BridgeObservation::NotObserved => Ok(ManagedRestart {
             restarted: false,
             notice: stopped.annotate(
                 RuntimeNotice::new("enhancedDesktopBridgeNotObserved")
                     .with("launchId", launch.launch_id.clone()),
             ),
-            launch: Some(launch),
-            attestation,
         }),
     }
 }
 
 pub(crate) enum BridgeObservation {
-    Ready(BridgeAttestationV1),
-    Failed(BridgeAttestationV1),
-    NotObserved(Option<BridgeAttestationV1>),
-}
-
-fn core_promote_input(
-    data_root: &std::path::Path,
-    attestation: &BridgeAttestationV1,
-    launch_id: &str,
-    ready: bool,
-) -> crate::updates::CorePromoteInput {
-    let pending_verified = crate::updates::pending_core(data_root)
-        .is_some_and(|pending| crate::updates::signed_core_digest(data_root, &pending.digest));
-    crate::updates::CorePromoteInput {
-        pending_verified,
-        bridge_compatible: if ready {
-            attestation.is_active_for(launch_id)
-        } else {
-            attestation.matches_launch(launch_id)
-        },
-        official_protocol_ok: attestation.official.initialized && !attestation.official.exited,
-        attestation_ok: ready,
-        user_turn_accepted: attestation.has_open_turn() || attestation.session_features_applied > 0,
-    }
+    Ready,
+    Failed(Box<BridgeAttestationV1>),
+    NotObserved,
 }
 
 async fn await_bridge_ready(launch: &DesktopRuntimeLaunch) -> BridgeObservation {
     let deadline = std::time::Instant::now() + BRIDGE_READY_TIMEOUT;
-    let mut last = None;
     while std::time::Instant::now() < deadline {
         if let Ok(attestation) = BridgeAttestationV1::read(&launch.attestation_path) {
             if attestation.matches_launch(&launch.launch_id) {
                 if attestation.is_active_for(&launch.launch_id)
                     && adopted_by_codex_desktop(&attestation)
                 {
-                    return BridgeObservation::Ready(attestation);
+                    return BridgeObservation::Ready;
                 }
                 if attestation.state == BridgeLifecycle::Failed {
-                    return BridgeObservation::Failed(attestation);
+                    return BridgeObservation::Failed(Box::new(attestation));
                 }
-                last = Some(attestation);
             }
         }
         tokio::time::sleep(BRIDGE_POLL_INTERVAL).await;
     }
-    BridgeObservation::NotObserved(last)
+    BridgeObservation::NotObserved
 }
 
 #[cfg(target_os = "windows")]
@@ -1035,7 +888,7 @@ fn aumid_only_target(app_id: String) -> CodexLaunchTarget {
     }
 }
 
-// The durable user environment lease lets later user launches keep Enhanced.
+// The durable user environment lease lets later user launches keep the bridge.
 // A packaged Desktop is started through its AUMID and reads that lease; a
 // repair copy or an unpackaged install is started by path with the verified
 // bridge bound directly. Either way a restart claims success only from the
@@ -1750,12 +1603,9 @@ mod restart_guard_tests {
             updated_at: 0,
             state: BridgeLifecycle::Ready,
             official: ChildAttestation::default(),
-            enhanced: ChildAttestation::default(),
             model_provider_map_sha256: String::new(),
             binding_db: std::path::PathBuf::new(),
             binding_db_identity: String::new(),
-            enhanced_identity: None,
-            session_features_applied: 0,
             open_turns,
             fallback: None,
             incomplete_official: Vec::new(),
@@ -1778,7 +1628,7 @@ mod restart_guard_tests {
         assert!(codex_turn_refusal(Some(&attestation(0)), false).is_none());
     }
 
-    /// Enhanced switched off, or no bridge running: there is nothing to ask,
+    /// Proxy stopped, or no bridge running: there is nothing to ask,
     /// and "nothing to ask" must never mean "refuse".
     #[test]
     fn no_bridge_is_not_a_reason_to_refuse() {
@@ -1920,7 +1770,7 @@ mod restart_guard_tests {
     }
 
     #[test]
-    fn stopped_msix_launch_uses_aumid_even_with_enhanced_lease() {
+    fn stopped_msix_launch_uses_aumid_even_with_a_bridge_lease() {
         let target = aumid_only_target("OpenAI.Codex_2p2nqsd0c76g0!App".into());
         let launch = DesktopRuntimeLaunch {
             bridge_executable: PathBuf::from("bridge.exe"),

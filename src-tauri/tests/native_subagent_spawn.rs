@@ -487,8 +487,8 @@ async fn ui_selected_third_party_model_is_used_by_a_real_native_codex_spawn() {
     };
     write_catalog_with_model_routes(&paths.catalog, &state.routes(), &models, None)
         .expect("write fresh model catalog");
-    // Production catalog generation must expose the real Enhanced Codex V2
-    // loop. The gate must not patch the catalog into passing first.
+    // Production catalog generation must expose the real Codex V2
+    // loop. The test must not patch the catalog into passing first.
     let catalog: Value =
         serde_json::from_slice(&std::fs::read(&paths.catalog).expect("read generated catalog"))
             .expect("parse generated catalog");

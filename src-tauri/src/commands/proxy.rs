@@ -219,7 +219,7 @@ pub(crate) async fn start_proxy_with_host<H: PrepareHost + ?Sized>(
     result
 }
 
-/// Lease, bind, readiness, then diversion. Does not re-run schema / capability
+/// Lease, bind, readiness, then diversion. Does not re-run capability
 /// / catalog prepare when `prepared` is still valid.
 async fn start_proxy_transaction_on(
     state: &AppState,
@@ -230,11 +230,10 @@ async fn start_proxy_transaction_on(
     if !state.is_generation_current(generation) {
         return Err(AppError::Message("user stopped proxy".into()));
     }
-    if prepared.schema_ran && prepared.capability_ran && prepared.catalog_ran {
+    if prepared.capability_ran && prepared.catalog_ran {
         // Transaction path: those stages already ran (or were reused).
         log::info!(
-            "[Proxy] start transaction after prepare schema_ok={} capability_ok={}",
-            prepared.schema_ok,
+            "[Proxy] start transaction after prepare capability_ok={}",
             prepared.capability_ok
         );
     }
@@ -427,23 +426,14 @@ async fn start_proxy_transaction_on(
             relay_stop_rx,
         ));
     }
-    if !prepared.schema_ok {
-        state.record_live_applied(
-            crate::model::RuntimeNotice::new("enhancedDesktopRuntimeNotArmed").with(
-                "detail",
-                "schema prepare did not verify; Enhanced is not armed",
-            ),
-        );
-    } else {
-        // Enhanced arm is warning-not-fatal and may spawn/process-probe. Keep it
-        // off the authenticated-readiness + diversion return path so Start can
-        // meet 500ms after prepare. Stop bumps generation first, so a late arm
-        // must not write over a newer lifecycle. Schema failure must not arm.
-        let arm_state = (*state).clone();
-        tokio::task::spawn_blocking(move || {
-            arm_enhanced_runtime_for_proxy(&arm_state, generation);
-        });
-    }
+    // Arming the bridge is warning-not-fatal and may spawn/process-probe. Keep
+    // it off the authenticated-readiness + diversion return path so Start can
+    // meet 500ms after prepare. Stop bumps generation first, so a late arm must
+    // not write over a newer lifecycle.
+    let arm_state = (*state).clone();
+    tokio::task::spawn_blocking(move || {
+        arm_bridge_for_proxy(&arm_state, generation);
+    });
     Ok(state.proxy_status())
 }
 
@@ -458,21 +448,9 @@ fn update_codex_restart_after_stop(state: &AppState, process_identity: Option<St
     }
 }
 
-/// Arms the Enhanced launch behind a running Proxy, or gives it up cleanly.
-///
-/// This used to take the whole Proxy down with it, on the reasoning that Proxy
-/// and bridge launch ownership are one transaction. The ownership part is real;
-/// the conclusion was not. Enhanced only decides *which Codex runtime executes*
-/// a third-party thread — the Proxy decides whether that thread reaches its
-/// provider at all. Tying the second to the first meant a stale bridge path
-/// cost the user every third-party model, to protect a change that would only
-/// have altered how those models ran.
-///
-/// So a failure here is reported, not propagated. What must not be skipped is
-/// the release: leaving `CODEX_CLI_PATH` pointing at a launch we could not
-/// prepare is the half-state the teardown was actually guarding, and releasing
-/// it is enough to rule that out.
-fn enhanced_commit_guard(
+/// Holds the lifecycle lock for a write that belongs to `generation`, or
+/// refuses it because the Proxy has been stopped or started again since.
+fn bridge_commit_guard(
     state: &AppState,
     generation: u64,
 ) -> Result<tokio::sync::MutexGuard<'_, ()>, crate::enhanced_runtime::DesktopRuntimeManagerError> {
@@ -487,38 +465,38 @@ fn enhanced_commit_guard(
     Ok(guard)
 }
 
-pub(crate) fn arm_enhanced_runtime_for_proxy(state: &AppState, generation: u64) {
+/// Arms the bridge launch behind a running Proxy, or gives it up cleanly.
+///
+/// A failure here is reported, not propagated: the Proxy decides whether a
+/// thread reaches its provider at all, and must stay up without the bridge.
+/// What must not be skipped is the release. Leaving `CODEX_CLI_PATH` pointing
+/// at a launch we could not prepare is a half-state that breaks the next
+/// Codex launch.
+pub(crate) fn arm_bridge_for_proxy(state: &AppState, generation: u64) {
     if !state.is_generation_current(generation) {
-        log::warn!("[Enhanced] arming cancelled kind=StaleProxyGeneration generation={generation}");
+        log::warn!("[Bridge] arming cancelled kind=StaleProxyGeneration generation={generation}");
         return;
     }
     let armed = crate::enhanced_runtime::desktop_manager::sync_proxy_desktop_launch(
         &state.data_root(),
         &state.routes(),
         &state.model_routes(),
-        || enhanced_commit_guard(state, generation),
+        || bridge_commit_guard(state, generation),
     );
     // Notices and failure cleanup belong to the same generation too. In
     // particular, an old failure must not release a newer start's lease.
-    let Ok(_guard) = enhanced_commit_guard(state, generation) else {
+    let Ok(_guard) = bridge_commit_guard(state, generation) else {
         log::warn!(
-            "[Enhanced] arming not committed kind=StaleProxyGeneration generation={generation}"
+            "[Bridge] arming not committed kind=StaleProxyGeneration generation={generation}"
         );
         return;
     };
     match armed {
-        Ok(launch) => {
+        Ok(_) => {
             let status = crate::enhanced_runtime::desktop_runtime_status(&state.data_root());
-            if status.enhanced_core == "missing" {
-                log::warn!(
-                    "[Enhanced] Official-only bridge prepared; core=missing protection_active={}",
-                    status.bridge_protection_active
-                );
-            }
-            let adopted =
-                (status.ready || status.bridge_protection_active) && !status.restart_required;
-            state.reconcile_enhanced_adoption(adopted);
-            if let Some(process_identity) = (launch.is_some() && !adopted)
+            let adopted = status.serving && !status.restart_required;
+            state.reconcile_bridge_adoption(adopted);
+            if let Some(process_identity) = (!adopted)
                 .then(crate::commands::runtime::codex_process_identity)
                 .flatten()
             {
@@ -529,9 +507,9 @@ pub(crate) fn arm_enhanced_runtime_for_proxy(state: &AppState, generation: u64) 
             }
         }
         Err(error) => {
-            log::warn!("[Enhanced] bridge not armed kind={error:?}");
+            log::warn!("[Bridge] bridge not armed kind={error:?}");
             if let Err(cleanup) = crate::enhanced_runtime::release_desktop_launch(&state.data_root()) {
-                log::warn!("[Enhanced] failed arming cleanup kind={cleanup:?}");
+                log::warn!("[Bridge] failed arming cleanup kind={cleanup:?}");
             }
             state.record_live_applied(
                 crate::model::RuntimeNotice::new("enhancedDesktopRuntimeNotArmed")
@@ -544,7 +522,7 @@ pub(crate) fn arm_enhanced_runtime_for_proxy(state: &AppState, generation: u64) 
 /// Sends Codex Desktop's own backend requests through the proxy, so its usage
 /// check sees the account Vellum routes turns to rather than the signed-in one
 /// alone. The relay serves `https://localhost` under a certificate the user
-/// trusts once; the Enhanced bridge then names it as Desktop's backend origin
+/// trusts once; the bridge then names it as Desktop's backend origin
 /// in `account/read`, which Desktop reads at launch and on account changes.
 /// Any failure leaves Desktop talking to ChatGPT directly, which is how it ran
 /// before; it is logged, not fatal.
@@ -571,7 +549,7 @@ async fn run_desktop_backend_relay(
         {
             log::warn!("[Proxy] earlier Desktop backend lease not released: {error}");
         }
-        if let Ok(_guard) = enhanced_commit_guard(&cleanup_state, generation) {
+        if let Ok(_guard) = bridge_commit_guard(&cleanup_state, generation) {
             if let Err(error) = crate::enhanced_runtime::backend_relay::withdraw(&lease_root) {
                 log::warn!("[Proxy] earlier Desktop backend relay not withdrawn: {error}");
             }
@@ -622,7 +600,7 @@ async fn run_desktop_backend_relay(
     };
     let advertise_state = state.clone();
     let advertised = tokio::task::spawn_blocking(move || {
-        let Ok(_guard) = enhanced_commit_guard(&advertise_state, generation) else {
+        let Ok(_guard) = bridge_commit_guard(&advertise_state, generation) else {
             return false;
         };
         match crate::enhanced_runtime::backend_relay::advertise(
@@ -653,7 +631,7 @@ async fn run_desktop_backend_relay(
     // start may have advertised by now, and its file must stay.
     let withdraw_state = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(_guard) = enhanced_commit_guard(&withdraw_state, generation) {
+        if let Ok(_guard) = bridge_commit_guard(&withdraw_state, generation) {
             let _ = crate::enhanced_runtime::backend_relay::withdraw(&withdraw_state.data_root());
         }
     })
@@ -759,7 +737,7 @@ async fn stop_proxy_locked(state: &AppState) -> AppResult<()> {
         (Err(config), Ok(_)) => Err(config),
         (Ok(_), Err(bridge)) => Err(AppError::Message(bridge.to_string())),
         (Err(config), Err(bridge)) => Err(AppError::Message(format!(
-            "proxy restore failed: {config}; Enhanced bridge release also failed: {bridge}"
+            "proxy restore failed: {config}; bridge release also failed: {bridge}"
         ))),
     };
     if state.is_generation_current(generation.id) {
@@ -826,19 +804,19 @@ pub async fn exit_vellum(app: tauri::AppHandle, state: State<'_, AppState>) -> A
         .await
         .map_err(crate::error::AppError::Message)?;
     let _ = stop_proxy_gracefully(&state).await;
-    stop_enhanced_sidecars();
+    stop_bundled_sidecars();
     app.exit(0);
     Ok(())
 }
 
 /// Codex Desktop owns the bridge it launched through `CODEX_CLI_PATH`, so the
-/// Enhanced core outlives Vellum unless it is stopped here. Run this after the
-/// lease is released: a bridge Desktop respawns then serves Official only.
-pub(crate) fn stop_enhanced_sidecars() {
+/// bridge outlives Vellum unless it is stopped here. Run this after the lease
+/// is released: a bridge Desktop respawns then leaves Desktop's traffic alone.
+pub(crate) fn stop_bundled_sidecars() {
     let stopped = crate::enhanced_runtime::process_info::terminate_bundled_sidecars();
     if !stopped.is_empty() {
         log::info!(
-            "[Enhanced] stopped sidecars on exit: {}",
+            "[Bridge] stopped sidecars on exit: {}",
             crate::enhanced_runtime::process_info::format_process_images(&stopped)
         );
     }
@@ -1044,17 +1022,13 @@ mod tests {
         std::fs::write(catalog_path, "{\"models\":[]}").unwrap();
         PrepareSnapshot {
             executable: None,
-            lockfile: None,
-            packaged_lockfile_digest: None,
             protocol_version: vellum_proxy_runtime::PROXY_RUNTIME_VERSION.to_string(),
             settings_fingerprint: "test".into(),
             capability_ok: true,
-            schema_ok: true,
-            schema_ran: true,
             capability_ran: true,
             catalog_ran: true,
             stages: vec![crate::proxy_prepare::PrepareStage {
-                name: "schema",
+                name: "capability",
                 elapsed_ms: 1,
             }],
         }
@@ -1074,7 +1048,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stopped_generation_cannot_commit_enhanced_or_release_new_launch() {
+    async fn stopped_generation_cannot_commit_bridge_or_release_new_launch() {
         let (_temp, state) = isolated_state();
         let old = state.bump_proxy_generation();
         state.set_proxy_running(true, None, true, None);
@@ -1084,7 +1058,7 @@ mod tests {
         let worker = tokio::task::spawn_blocking(move || {
             prepared_tx.send(()).unwrap();
             resume_rx.recv().unwrap();
-            enhanced_commit_guard(&worker_state, old.id).is_ok()
+            bridge_commit_guard(&worker_state, old.id).is_ok()
         });
         prepared_rx.await.unwrap();
         stop_proxy_gracefully(&state).await.unwrap();
@@ -1097,6 +1071,64 @@ mod tests {
         );
         assert_eq!(state.proxy_status().generation, new.id);
         assert!(state.proxy_status().running);
+    }
+
+    fn codex_cli_path() -> Option<String> {
+        use crate::enhanced_runtime::env_lease;
+        env_lease::read_user_environment(env_lease::CODEX_CLI_PATH).unwrap()
+    }
+
+    fn lease_bridge(state: &AppState) -> String {
+        let bridge = state.data_root().join("vellum-codex-app-server.exe");
+        let bridge = bridge.to_string_lossy().into_owned();
+        crate::enhanced_runtime::env_lease::acquire(&state.data_root(), &bridge, "launch-1")
+            .unwrap();
+        assert_eq!(codex_cli_path().as_ref(), Some(&bridge));
+        bridge
+    }
+
+    #[test]
+    fn a_failed_bridge_arming_leaves_the_proxy_running_and_the_lease_released() {
+        let (_temp, state) = isolated_state();
+        lease_bridge(&state);
+        // Arming has to write the launch manifest here, so it cannot succeed
+        // whatever Codex or sidecar this machine has.
+        std::fs::create_dir_all(crate::enhanced_runtime::LaunchManifestV1::path_in(
+            &state.data_root(),
+        ))
+        .unwrap();
+        let generation = state.bump_proxy_generation();
+        state.set_proxy_running(true, None, true, None);
+
+        arm_bridge_for_proxy(&state, generation.id);
+
+        let status = state.proxy_status();
+        assert!(status.running, "{status:?}");
+        assert_eq!(status.last_error, None);
+        assert_eq!(codex_cli_path(), None);
+        assert!(state
+            .runtime_status()
+            .live_applied
+            .iter()
+            .any(|notice| notice.code == "enhancedDesktopRuntimeNotArmed"));
+    }
+
+    // The per-user environment under test belongs to the calling thread, so
+    // this runs on a current-thread runtime.
+    #[tokio::test]
+    async fn stopping_the_proxy_releases_the_bridge_lease() {
+        let (_temp, state) = isolated_state();
+        lease_bridge(&state);
+        state.set_proxy_running(true, None, true, None);
+
+        stop_proxy_gracefully(&state).await.unwrap();
+
+        assert!(!state.proxy_status().running);
+        assert_eq!(codex_cli_path(), None);
+        assert!(
+            crate::enhanced_runtime::env_lease::EnvironmentLease::read(&state.data_root())
+                .is_none()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1129,9 +1161,6 @@ mod tests {
         fn executable_path(&self) -> Option<std::path::PathBuf> {
             self.inner.executable_path()
         }
-        fn lockfile_path(&self) -> Option<std::path::PathBuf> {
-            self.inner.lockfile_path()
-        }
         fn protocol_version(&self) -> String {
             self.inner.protocol_version()
         }
@@ -1141,9 +1170,6 @@ mod tests {
         fn discover_capability(&self) -> Result<(), String> {
             std::thread::sleep(self.delay);
             self.inner.discover_capability()
-        }
-        fn probe_schema(&self) -> Result<(), String> {
-            self.inner.probe_schema()
         }
         fn precompute_catalog(&self) -> Result<(), String> {
             self.inner.precompute_catalog()
@@ -1159,7 +1185,7 @@ mod tests {
     }
 
     /// Prepared start/stop against the real bind + serve + readiness +
-    /// diversion path. Schema/capability/catalog prepare is not on this
+    /// diversion path. Capability/catalog prepare is not on this
     /// path. Isolated `codex-home` under data_root so the user's `~/.codex`
     /// is not touched. Eleven runs so p50/p95/p99/max/fail-rate are real.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1186,8 +1212,8 @@ mod tests {
             assert!(status.running, "run {run} should be running");
             assert_eq!(status.phase, ProxyPhase::Running);
             assert!(
-                status.stage.as_deref() != Some("schema"),
-                "start transaction must not report a schema stage"
+                status.stage.as_deref() != Some("capability"),
+                "start transaction must not report a prepare stage"
             );
             eprintln!(
                 "prepared-start run={run} start_ms={start_ms} stage={:?} stage_ms={:?}",
@@ -1292,37 +1318,6 @@ mod tests {
         );
         assert!(!state.proxy_status().running);
         assert_eq!(state.proxy_status().phase, ProxyPhase::Failed);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn schema_not_ok_leaves_proxy_running_without_arming_enhanced() {
-        let (_temp, state) = isolated_state();
-        let catalog = state.data_root().join("vellum-model-catalog.json");
-        let mut prepared = prepared_snapshot(&catalog);
-        prepared.schema_ok = false;
-        let generation = state.bump_proxy_generation();
-        let status = start_proxy_transaction_on(&state, &prepared, generation.id, 0)
-            .await
-            .expect("proxy may start when schema is unverified");
-        assert!(status.running);
-        assert_eq!(status.phase, ProxyPhase::Running);
-        let runtime = state.runtime_status();
-        assert!(
-            runtime
-                .live_applied
-                .iter()
-                .any(|notice| notice.code == "enhancedDesktopRuntimeNotArmed"),
-            "schema failure must report Enhanced not armed: {:?}",
-            runtime.live_applied
-        );
-        assert!(
-            !runtime
-                .restart_reasons
-                .iter()
-                .any(|notice| notice.code == "enhancedDesktopRuntimeChanged"),
-            "schema failure must not report Enhanced armed"
-        );
-        stop_proxy_gracefully(&state).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

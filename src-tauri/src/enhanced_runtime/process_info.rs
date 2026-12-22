@@ -147,7 +147,8 @@ pub fn format_process_images(images: &[ProcessImage]) -> String {
 
 /// Sidecars this install ships. Codex Desktop, not Vellum, is their parent:
 /// it runs the bridge through `CODEX_CLI_PATH`, and the bridge starts the
-/// Enhanced core and relay. Nothing about Vellum exiting reaches them.
+/// relay. Nothing about Vellum exiting reaches them. Earlier versions also
+/// shipped the Enhanced core, and one can still be running after an upgrade.
 const BUNDLED_SIDECAR_STEMS: [&str; 3] = [
     super::desktop_manager::BRIDGE_EXECUTABLE_STEM,
     "vellum-enhanced-codex",
@@ -189,14 +190,14 @@ pub fn bundled_sidecars() -> Vec<ProcessImage> {
 }
 
 /// Stops every sidecar of this install, children included, so an exited
-/// Vellum leaves no Enhanced core holding its files open (the installer cannot
-/// overwrite a running `vellum-enhanced-codex.exe`). Returns what it stopped.
+/// Vellum leaves none holding its files open (the installer cannot overwrite
+/// a running executable). Returns what it stopped.
 pub fn terminate_bundled_sidecars() -> Vec<ProcessImage> {
     let sidecars = bundled_sidecars();
     for image in &sidecars {
         if let Err(error) = terminate_tree(image.pid) {
             log::warn!(
-                "[Enhanced] cannot stop sidecar pid {} ({}): {error}",
+                "[Bridge] cannot stop sidecar pid {} ({}): {error}",
                 image.pid,
                 image.executable.display()
             );
@@ -227,7 +228,7 @@ fn process_images() -> Vec<ProcessImage> {
     process_images_matching(is_vellum_host_executable)
 }
 
-fn process_images_matching(matches: fn(&std::path::Path) -> bool) -> Vec<ProcessImage> {
+pub(crate) fn process_images_matching(matches: fn(&std::path::Path) -> bool) -> Vec<ProcessImage> {
     #[cfg(target_os = "windows")]
     {
         windows::process_images(matches)

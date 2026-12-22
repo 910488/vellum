@@ -1,9 +1,11 @@
+// Points `enhanced-runtime.lock.json` at another release of the Remote Control
+// relay: records its commit and the verified digest of each platform archive.
+
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { execFileSync } from "node:child_process";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -23,7 +25,7 @@ const requestedRelease = args.get("release") ?? "latest";
 const lock = JSON.parse(readFileSync(lockPath, "utf8"));
 const repository = new URL(lock.sourceRepository).pathname.replace(/^\//, "").replace(/\/$/, "");
 if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) {
-  throw new Error(`unsupported Enhanced Core repository ${lock.sourceRepository}`);
+  throw new Error(`unsupported relay release repository ${lock.sourceRepository}`);
 }
 
 const headers = {
@@ -58,16 +60,16 @@ const release = requestedRelease === "latest"
   : await githubJson(`/repos/${repository}/releases/tags/${encodeURIComponent(requestedRelease)}`);
 
 if (release.draft || release.prerelease) {
-  throw new Error(`Enhanced Core release ${release.tag_name} must be a published stable release`);
+  throw new Error(`relay release ${release.tag_name} must be a published stable release`);
 }
 const match = /^vellum-core-([0-9a-f]{40})$/.exec(release.tag_name);
-if (!match) throw new Error(`Enhanced Core release tag ${release.tag_name} is not commit-addressed`);
+if (!match) throw new Error(`relay release tag ${release.tag_name} is not commit-addressed`);
 
 const assets = new Map(release.assets.map((asset) => [asset.name, asset]));
 const sumsAsset = assets.get("SHA256SUMS");
-if (!sumsAsset) throw new Error(`Enhanced Core release ${release.tag_name} has no SHA256SUMS`);
+if (!sumsAsset) throw new Error(`relay release ${release.tag_name} has no SHA256SUMS`);
 
-const temporary = mkdtempSync(join(tmpdir(), "vellum-enhanced-lock-"));
+const temporary = mkdtempSync(join(tmpdir(), "vellum-relay-lock-"));
 try {
   const sumsPath = join(temporary, "SHA256SUMS");
   await download(sumsAsset.browser_download_url, sumsPath);
@@ -77,7 +79,7 @@ try {
     if (parsed) sums.set(parsed[2], parsed[1].toLowerCase());
   }
 
-  for (const [triple, artifact] of Object.entries(lock.artifacts ?? {})) {
+  for (const artifact of Object.values(lock.artifacts ?? {})) {
     const asset = assets.get(artifact.archiveName);
     const expectedArchive = sums.get(artifact.archiveName);
     if (!asset || !expectedArchive) {
@@ -92,22 +94,12 @@ try {
     if (asset.digest && asset.digest !== `sha256:${archiveHash}`) {
       throw new Error(`${artifact.archiveName} hash does not match the GitHub asset digest`);
     }
-
-    const extracted = join(temporary, triple);
-    execFileSync(
-      process.platform === "win32" ? "python" : "python3",
-      [join(root, "scripts", "extract-core-tree.py"), archive, extracted],
-      { stdio: "inherit" },
-    );
-    const executable = join(extracted, triple.includes("windows") ? "codex.exe" : "codex");
-    if (!existsSync(executable)) throw new Error(`${artifact.archiveName} does not contain ${basename(executable)}`);
     artifact.archiveSha256 = `sha256:${archiveHash}`;
-    artifact.artifactSha256 = `sha256:${await sha256File(executable)}`;
   }
 
   lock.enhancedCodexCommit = match[1];
   writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`, "utf8");
-  console.log(`resolved Enhanced Core ${release.tag_name}`);
+  console.log(`resolved relay release ${release.tag_name}`);
 } finally {
   rmSync(temporary, { recursive: true, force: true });
 }

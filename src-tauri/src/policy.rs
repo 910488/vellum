@@ -1,9 +1,8 @@
 //! Who owns compaction for a request, and which pipeline the local proxy runs.
 //!
 //! Vellum has no compaction strategy of its own any more. Compaction belongs to
-//! whichever Codex runtime executes the thread: Official Codex compacts the
-//! official path natively, and Enhanced Codex owns local compaction and context
-//! recovery for third-party Providers. The local proxy is a gateway on that
+//! the Codex runtime that executes the thread: remotely for Official models, and
+//! with its own local compaction for third-party Providers. The local proxy is a gateway on that
 //! path — it injects auth, maps endpoints, translates Responses/Chat, normalizes
 //! SSE, maps provider errors and accounts usage, and nothing else.
 //!

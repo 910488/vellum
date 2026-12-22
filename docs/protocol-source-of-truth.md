@@ -17,7 +17,7 @@ These locations own the current behavior:
 | --- | --- |
 | Shared proxy routing, adapters, streaming, errors, continuation, and compaction | `crates/vellum-proxy-runtime` |
 | Compaction engine (Codex Local Compact 0.150 port) and its upstream provenance | `crates/vellum-proxy-runtime/src/codex_local_v0_150.rs`, `third_party/codex-0.150/PROVENANCE.md` |
-| Desktop proxy lifecycle and Enhanced Runtime orchestration | `src-tauri/src/commands/proxy.rs`, `src-tauri/src/enhanced_runtime/` |
+| Desktop proxy lifecycle and App Server bridge orchestration | `src-tauri/src/commands/proxy.rs`, `src-tauri/src/enhanced_runtime/` |
 | Desktop HTTP and WebSocket bridge | `src-tauri/src/proxy.rs`, `src-tauri/src/proxy_runtime_bridge.rs` |
 | Provider configuration and UI | `src/`, `src-tauri/src/commands/` |
 | Cross-provider evaluation gates | `evals/` and `evals/README.md` |
@@ -107,46 +107,39 @@ Desktop's behavior when A is exhausted require live acceptance. Until those
 gates pass, automatic quota-driven cross-account retries are not enabled. See
 `docs/claude-desktop-code.md` for activation, recovery and acceptance steps.
 
-Vellum has two Desktop execution planes:
+Codex Desktop always runs the unmodified Official Codex. While Proxy runs,
+Desktop reaches it through Vellum's verified App Server bridge, which starts
+Official Codex as its only child and handles Remote Control, backend relay
+requests and provider admission.
 
-1. **Native Codex** — the unmodified Codex process and its Official OpenAI
-   connection.
-2. **Enhanced Runtime** — Vellum's verified App Server bridge, used when a task
-   is adopted by the proxy.
+A thread's provider route is settled when the thread starts and must not
+silently change mid-conversation. A failure before Desktop adopts the bridge may
+leave Codex native; a failure after adoption must be surfaced as the real
+failure.
 
-A task is bound to one execution plane. Once adopted, it must not silently
-switch planes mid-conversation. A failure before adoption may leave Codex
-native; a failure after adoption must be surfaced as the real failure.
+Threads that an earlier Vellum bound to its separate Enhanced core are served by
+Official Codex. The stored binding is not rewritten.
 
-### Proxy and Enhanced Runtime lifecycle
+### Proxy and bridge lifecycle
 
-- Starting Proxy automatically attempts to arm Enhanced Runtime.
-- A missing or unverified Enhanced core does not disarm the verified App Server
-  bridge. A bridge-only launch omits the Enhanced binary identity, starts only
-  Official Codex and retains Desktop account/backend relay handling. It reports
-  degraded protection separately from Enhanced readiness. This fallback applies
-  to a new managed launch, never by moving a running turn between children.
-  Existing durable Enhanced bindings retain their history; a bridge-only launch
-  resolves their shared task home through Official until a verified core returns.
-- Stopping Proxy releases Vellum's Enhanced Runtime injection and restores the
-  native launch state.
-- There is no independent user-facing enable/disable switch for Enhanced
-  Runtime. The UI reports whether it is loaded and exposes its status.
+- Starting Proxy automatically attempts to arm the App Server bridge, whether or
+  not a third-party provider is configured.
+- Stopping Proxy releases Vellum's launch injection and restores the native
+  launch state.
+- There is no independent user-facing enable/disable switch for the bridge.
+  Settings saved by older versions that name one are ignored.
 - If arming fails, Proxy may remain running. Vellum releases any launch
   injection it owns, leaves unadopted Codex sessions native, and shows a
   non-blocking warning.
-- An adopted task does not fall back to another execution plane when its bridge,
-  route, provider, continuation, or protocol contract fails.
+- An adopted task does not fall back to another route when its bridge, route,
+  provider, continuation, or protocol contract fails.
 
 Prepare is reusable and is not part of the start transaction:
 
 - Prepare validates the live executable identity, schema compatibility, Codex
   capability discovery, and a settings fingerprint. Reuse is allowed only while
   file identity / change monitoring still prove the artifacts are unchanged —
-  not from path, version text, or a stale hash alone. Desktop prepare reuse is
-  bound to the packaged `enhanced-runtime.lock.json` digest (the same
-  `include_bytes` artifact Enhanced launch uses). An installed Desktop has no
-  source-tree lockfile path; a missing path must not count as a match.
+  not from path, version text, or a stale hash alone.
 - Concurrent prepare requests for the same runtime share one validation.
 - Prepare does not write the live catalog. Catalog history and current search
   settings are committed under the lifecycle lock, so a cancelled prepare
@@ -168,7 +161,7 @@ Prepare is reusable and is not part of the start transaction:
 - Maintenance is admitted only with no active request guards and retains the
   lifecycle lock through completion. A Start overlapping admitted maintenance
   waits for it; that latency must be measured, not counted as a prepared fast
-  start. Enhanced verification runs on a blocking worker; its shared file and
+  start. Bridge verification runs on a blocking worker; its shared file and
   environment writes, error cleanup, and notices must recheck generation under
   the lifecycle lock. A late old-generation result cannot re-arm after Stop or
   release a newer generation's lease.
@@ -193,16 +186,16 @@ Cleanup must be idempotent and scoped to the value Vellum owns.
 
 ### Shared Codex home
 
-Desktop, Enhanced Runtime, and remote-control discovery must resolve the same
+Desktop, the bridge, and remote-control discovery must resolve the same
 effective Codex home. Do not create a second implicit home for the injected
 runtime. Authentication, task metadata, and discovery must remain visible
-across the native and enhanced paths.
+with and without the bridge.
 
 Sharing the Codex home does not transfer an active thread writer between App
 Server processes. A build without the multi-client relay sidecar must leave
 Remote Control on Official Codex so a phone can read and resume Desktop's
 native conversations. A build with the sidecar must route each remote request
-through the thread's immutable execution-plane binding.
+through the thread's stored binding.
 
 The relay must also preserve the native App Server initialization contract:
 after Desktop initializes, it receives the relay's current
@@ -211,7 +204,7 @@ state is not proof that Remote Control is online; the bridge must bootstrap
 the current status so Desktop can restore an enabled preference, and relay
 startup/auth failures must remain visible in Desktop diagnostics.
 The relay uses the same `Codex Desktop` persistence identity as the native
-stdio App Server so an Enhanced bridge restart reconnects the existing mobile
+stdio App Server so a bridge restart reconnects the existing mobile
 environment rather than creating a second empty-key enrollment.
 
 Native Computer Use helpers and Browser Use's native Node REPL (`node_repl`
@@ -234,24 +227,16 @@ stream is otherwise complete.
 
 ### Artifact and protocol verification
 
-Enhanced Runtime activation verifies the actual artifacts being launched:
+Arming the bridge verifies the actual artifacts being launched:
 
-- the bundled runtime artifact digest selected by the build target's pinned
-  entry in `enhanced-runtime.lock.json`;
-- the bridge/facade digest; and
-- the App Server protocol exposed by the resolved runtime binary.
+- the bridge digest recorded by `build.rs`;
+- the relay digest, when the build ships a relay; and
+- the identity of the Official Codex executable the installed Desktop ships.
 
-Protocol compatibility is determined from the actual binary's schema:
-
-- byte-identical schemas are **verified**;
-- schema differences outside methods Vellum routes may be **unverified** but
-  usable;
-- a difference affecting a routed method or shape is **incompatible** and must
-  block adoption.
-
-Do not rely on a stale stored protocol hash as a substitute for checking the
-resolved binary. An unverified runtime may arm, but adoption requires the
-runtime attestation and routed-method compatibility checks to pass.
+The bridge writes an attestation once its Official child has initialized. A
+managed restart counts as adopted only when that attestation belongs to the
+current launch. When Desktop ships a newer Codex than the one the launch was
+prepared with, the bridge records the drift and serves the current one.
 
 ## Inbound proxy contract
 
@@ -654,7 +639,7 @@ Continuation state has an owner:
 - Vellum-owned canonical checkpoints contain portable state and may cross
   providers.
 
-Desktop Enhanced Runtime leaves routine conversation compaction to Codex. The
+Codex Desktop leaves routine conversation compaction to Codex. The
 proxy must not intercept or redirect Official `compaction_trigger` traffic.
 
 Evaluation flows that do not have the same Codex-owned lifecycle may
@@ -697,8 +682,8 @@ Codex schedules its own compaction from the catalog, and what the catalog
 advertises is what decides who compacts:
 
 - Desktop publishes `context_window` and no `auto_compact_token_limit`, so
-  Codex derives its own threshold and compacts the thread locally. This is the
-  Enhanced Runtime path and the reason the local proxy is a gateway here.
+  Codex derives its own threshold and compacts the thread locally. This is
+  the reason the local proxy is a gateway here.
 
 `features.auto_compaction` is not a Codex feature flag -- current Codex answers
 that name with "Unknown feature flag" -- so it is never written. The catalog is
@@ -720,15 +705,6 @@ request with the checkpoint as its assistant tail, and never treat the
 synthetic continuation as the current user query.
 
 ## Auto Review and Guardian
-
-The Desktop bridge translates the deprecated `features.guardianv2.thread_context`
-override only when forwarding thread start, resume and fork requests to the
-pinned Enhanced core. Current Official Codex ignores this setting; the pinned
-Enhanced `FeatureToml` rejects it as an unknown field. Nested and dotted RPC
-config overrides receive the same translation in both stdio and multiplex
-transports. Guardian enablement, thresholds, review scope, approval policy and
-unknown active settings remain unchanged; Official requests and persisted user
-config are untouched.
 
 An approval review (model `codex-auto-review`, or the Guardian instruction
 markers on the thread's own model) takes the normal route of the model it
@@ -865,13 +841,13 @@ unbounded upstream body.
 
 ## Identity, native subagents, and accounting
 
-Enhanced Runtime forwards native App Server subagent lifecycle traffic rather
+The bridge forwards native App Server subagent lifecycle traffic rather
 than synthesizing a UI-only substitute. Parent and child identities must remain
 stable across spawn, message, wait, resume, close, and completion.
 
 Required behavior:
 
-- a child inherits the parent's bound execution plane and route;
+- a child inherits the parent's bound route;
 - the bridge commits that inherited binding from the typed `thread/started`
   payload before forwarding it, then treats the later spawn lifecycle item as
   an idempotent confirmation rather than the first routing authority;
@@ -931,6 +907,5 @@ For changes covered by this contract:
 
 Detailed design, operations, and acceptance evidence belong in:
 
-- `docs/enhanced-runtime-mvp.md`
 - `evals/README.md`
 - `BUILDING.md`

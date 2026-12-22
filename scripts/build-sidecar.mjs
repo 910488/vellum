@@ -96,127 +96,65 @@ console.log(`sidecar staged: ${staged}`);
 console.log(`sidecar profile: ${profile}`);
 console.log(`sidecar sha256: ${digest}`);
 
-await stageEnhancedRuntime();
+await stageRelay();
 
-// Stages the Enhanced Codex core and the helper executables Codex looks for
-// beside it.
+// Stages the Remote Control relay the bridge starts for phone sessions.
 //
-// The core is not a user-chosen path — `verify_settings` matches it byte for
-// byte against `artifactSha256` in `enhanced-runtime.lock.json`, so exactly one
-// file can pass and a release has to be the thing that puts it there.
+// It is published in the release archive that `enhanced-runtime.lock.json`
+// pins, together with a Codex build that Vellum does not ship. Only the relay
+// is taken out of that archive.
 //
-// The helpers are not optional extras. Codex resolves them as siblings of its
-// own binary (`<dir>/<name>.exe`, then `<dir>/resources/<name>.exe`); when that
-// misses it falls back to the bare name, Windows searches PATH, and the user
-// gets a "file not found" dialog in the middle of a turn. Shipping the core
-// without them produces a build that verifies, injects, chats — and then fails
-// at the first sandboxed shell command.
-//
-// A debug build stages nothing: the core is a ~300 MB build output and copying
-// it on every `pnpm dev` is not worth it. `binaries/vellum-enhanced-codex.dev-path`
-// names the fork's output instead, and `build.rs` reads that pointer.
-async function stageEnhancedRuntime() {
-  const pointer = join(root, "src-tauri", "binaries", "vellum-enhanced-codex.dev-path");
-  const pointerValue = existsSync(pointer) ? readFileSync(pointer, "utf8").trim() : "";
-  const fromPointer = pointerValue ? dirname(pointerValue) : null;
-  const localOverride = process.env.VELLUM_ENHANCED_CODEX_DIR;
-  let source = localOverride;
-
-  if (profile === "debug") {
-    source ??= fromPointer;
-    const core = source ? join(source, `codex${suffix}`) : null;
-    stageRelay(source, true);
-    console.log(
-      core && existsSync(core)
-        ? `enhanced core (dev, not copied): ${core}`
-        : "enhanced core: not configured; set binaries/vellum-enhanced-codex.dev-path to enable Enhanced locally",
-    );
+// `VELLUM_RELAY_DIR` names a directory with a locally built relay and replaces
+// the download. A debug build never downloads: without that variable it keeps
+// whatever relay an earlier run staged, or runs without one.
+async function stageRelay() {
+  removeUnbundledExecutables();
+  const relayName = `vellum-codex-relay${suffix}`;
+  const local = process.env.VELLUM_RELAY_DIR;
+  const debug = profile === "debug";
+  if (debug && !local) {
+    console.log("Remote Control relay: VELLUM_RELAY_DIR is not set; nothing new staged");
     return;
   }
-
-  const lock = JSON.parse(
-    readFileSync(join(root, "enhanced-runtime.lock.json"), "utf8"),
-  );
-  const platform = lock.artifacts?.[targetTriple];
-  const expected = platform?.artifactSha256
-    ?? (lock.targetTriple === targetTriple ? lock.artifactSha256 : null);
-  if (!expected) {
-    throw new Error(
-      `enhanced-runtime.lock.json has no Enhanced core artifact pin for ${targetTriple}`,
-    );
-  }
-  if (!source) {
-    source = await downloadPinnedRuntime(lock, platform, expected);
-  }
-
-  stageRelay(source, false);
-  if (process.env.VELLUM_DESKTOP_HOT_UPDATE === "1") {
-    console.log("enhanced core: excluded from the Desktop-only hot update");
-    return;
-  }
-
-  const core = join(source, `codex${suffix}`);
-  if (!existsSync(core)) {
-    throw new Error(`Enhanced core not found at ${core}`);
-  }
-  const digest = `sha256:${createHash("sha256").update(readFileSync(core)).digest("hex")}`;
-  if (digest !== expected) {
-    // Failing here is the whole point: the same mismatch found at run time is
-    // a user staring at a settings screen they cannot fix.
-    throw new Error(
-      `Enhanced core does not match the pinned artifact
-  expected ${expected}
-  got      ${digest}
-  from     ${core}`,
-    );
-  }
-  stageUnchangedSkip(core, join(root, "src-tauri", "binaries", `vellum-enhanced-codex${suffix}`));
-  console.log(`enhanced core staged: ${core}`);
-  console.log(`enhanced core sha256: ${digest}`);
-
-  const missing = [];
-  const helpers = targetTriple.includes("windows")
-    ? ["codex-windows-sandbox-setup", "codex-command-runner", "codex-code-mode-host"]
-    : ["codex-code-mode-host"];
-  for (const helper of helpers) {
-    const from = join(source, `${helper}${suffix}`);
-    if (!existsSync(from)) {
-      missing.push(helper);
-      continue;
-    }
-    stageUnchangedSkip(from, join(root, "src-tauri", "binaries", `${helper}${suffix}`));
-    console.log(`enhanced helper staged: ${helper}${suffix}`);
-  }
-  if (missing.length) {
-    throw new Error(`Enhanced helpers missing from ${source}: ${missing.join(", ")}`);
-  }
-}
-
-function stageRelay(source, debug) {
-  const relay = source ? join(source, `vellum-codex-relay${suffix}`) : null;
-  if (!relay || !existsSync(relay)) {
-    if (debug) {
-      console.log("Remote Control relay: not configured for this development build");
-      return;
-    }
+  const source = local ?? (await downloadPinnedArchive());
+  const relay = join(source, relayName);
+  if (!existsSync(relay)) {
     throw new Error(`Remote Control relay missing from ${source}`);
   }
-  const digest = createHash("sha256").update(readFileSync(relay)).digest("hex");
+  const digest = sha256(relay);
   const relative = debug
     ? `binaries/dev/vellum-codex-relay-${digest}${suffix}`
-    : `binaries/vellum-codex-relay${suffix}`;
+    : `binaries/${relayName}`;
   const staged = join(root, "src-tauri", relative);
   mkdirSync(dirname(staged), { recursive: true });
   stageUnchangedSkip(relay, staged);
   if (debug) {
     writeFileSync(
       join(root, "src-tauri", "binaries", "vellum-codex-relay.dev-path"),
-      `${relative.replaceAll("\\", "/")}\n`,
+      `${relative}\n`,
       "utf8",
     );
   }
   console.log(`Remote Control relay staged: ${staged}`);
   console.log(`Remote Control relay sha256: ${digest}`);
+}
+
+// `tauri.conf.json` bundles `binaries/*`, so an executable an earlier checkout
+// staged there would end up in the installer.
+function removeUnbundledExecutables() {
+  for (const name of [
+    `vellum-enhanced-codex${suffix}`,
+    "vellum-enhanced-codex.dev-path",
+    `codex-windows-sandbox-setup${suffix}`,
+    `codex-command-runner${suffix}`,
+    `codex-code-mode-host${suffix}`,
+  ]) {
+    rmSync(join(root, "src-tauri", "binaries", name), { force: true });
+  }
+}
+
+function sha256(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
 // The Windows archive is a zip, which only bsdtar reads, and a Git for Windows
@@ -228,69 +166,53 @@ function bsdtar() {
   if (process.platform !== "win32") {
     return "tar";
   }
-  const system = join(process.env.SystemRoot ?? "C:\Windows", "System32", "tar.exe");
+  const system = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
   return existsSync(system) ? system : "tar";
 }
 
-async function downloadPinnedRuntime(lock, platform, expectedCore) {
-  const repository = lock.sourceRepository;
-  const commit = lock.enhancedCodexCommit;
-  const archiveName = platform?.archiveName;
-  const expectedArchive = platform?.archiveSha256;
-  if (!repository || !commit || !archiveName || !expectedArchive) {
-    throw new Error(
-      `release build has no local Enhanced core and the ${targetTriple} download pin is incomplete`,
-    );
+// Returns a directory holding the pinned archive's contents. The verified
+// archive itself is what stays cached, so every build checks the bytes it is
+// about to unpack against the pin.
+async function downloadPinnedArchive() {
+  const lock = JSON.parse(readFileSync(join(root, "enhanced-runtime.lock.json"), "utf8"));
+  const { sourceRepository: repository, enhancedCodexCommit: commit } = lock;
+  const { archiveName, archiveSha256: expected } = lock.artifacts?.[targetTriple] ?? {};
+  if (!repository || !commit || !archiveName || !expected) {
+    throw new Error(`enhanced-runtime.lock.json has no complete relay pin for ${targetTriple}`);
   }
 
   const cache = join(root, "target", "enhanced-runtime", commit, targetTriple);
-  const cachedCore = join(cache, `codex${suffix}`);
-  if (existsSync(cachedCore)) {
-    const cachedDigest = `sha256:${createHash("sha256").update(readFileSync(cachedCore)).digest("hex")}`;
-    if (cachedDigest === expectedCore) {
-      console.log(`enhanced core cache hit: ${cache}`);
-      return cache;
+  const archive = join(cache, archiveName);
+  mkdirSync(cache, { recursive: true });
+  if (existsSync(archive) && `sha256:${sha256(archive)}` === expected) {
+    console.log(`Remote Control relay archive cache hit: ${archive}`);
+  } else {
+    const url = `${repository}/releases/download/vellum-core-${commit}/${archiveName}`;
+    console.log(`downloading the Remote Control relay archive: ${url}`);
+    const response = await fetch(url, { redirect: "follow" });
+    if (!response.ok) {
+      throw new Error(
+        `download of the Remote Control relay archive failed: HTTP ${response.status} ${response.statusText}`,
+      );
     }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const actual = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+    if (actual !== expected) {
+      throw new Error(
+        `Remote Control relay archive does not match the pinned artifact\n  expected ${expected}\n  got      ${actual}\n  from     ${url}`,
+      );
+    }
+    const temporary = `${archive}.tmp-${process.pid}`;
+    writeFileSync(temporary, bytes);
+    renameSync(temporary, archive);
   }
 
-  const temporary = `${cache}.tmp-${process.pid}`;
-  rmSync(temporary, { recursive: true, force: true });
-  mkdirSync(temporary, { recursive: true });
-  const archive = join(temporary, archiveName);
-  const tag = `vellum-core-${commit}`;
-  const url = `${repository}/releases/download/${tag}/${archiveName}`;
-  console.log(`downloading Enhanced core: ${url}`);
-  const response = await fetch(url, { redirect: "follow" });
-  if (!response.ok) {
-    throw new Error(`download Enhanced core failed: HTTP ${response.status} ${response.statusText}`);
-  }
-  const bytes = Buffer.from(await response.arrayBuffer());
-  const archiveDigest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-  if (archiveDigest !== expectedArchive) {
-    throw new Error(
-      `Enhanced core archive does not match the pinned artifact\n  expected ${expectedArchive}\n  got      ${archiveDigest}\n  from     ${url}`,
-    );
-  }
-  writeFileSync(archive, bytes);
-  // Both paths are passed as the working directory and a bare file name: a
-  // repository checked out under a path the active ANSI code page cannot
-  // encode reaches a non-Unicode `tar.exe` as mojibake if it arrives in argv.
-  execFileSync(bsdtar(), ["-xf", archiveName], { cwd: temporary, stdio: "inherit" });
-  rmSync(archive, { force: true });
-
-  const core = join(temporary, `codex${suffix}`);
-  if (!existsSync(core)) {
-    throw new Error(`Enhanced core archive ${archiveName} did not contain codex${suffix}`);
-  }
-  const coreDigest = `sha256:${createHash("sha256").update(readFileSync(core)).digest("hex")}`;
-  if (coreDigest !== expectedCore) {
-    throw new Error(
-      `downloaded Enhanced core does not match the pinned artifact\n  expected ${expectedCore}\n  got      ${coreDigest}`,
-    );
-  }
-
-  rmSync(cache, { recursive: true, force: true });
-  mkdirSync(dirname(cache), { recursive: true });
-  renameSync(temporary, cache);
-  return cache;
+  const contents = join(cache, "contents");
+  rmSync(contents, { recursive: true, force: true });
+  mkdirSync(contents);
+  // The archive is passed relative to the working directory: a repository
+  // checked out under a path the active ANSI code page cannot encode reaches a
+  // non-Unicode `tar.exe` as mojibake if it arrives in argv.
+  execFileSync(bsdtar(), ["-xf", `../${archiveName}`], { cwd: contents, stdio: "inherit" });
+  return contents;
 }

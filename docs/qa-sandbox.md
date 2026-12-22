@@ -40,7 +40,7 @@ The host resolver reads env (`VELLUM_QA_OPENCODE_KEY`, `VELLUM_QA_GROK_KEY`, `VE
 
 Live cases expand to OpenCode MiMo 2.5, Grok 4.6, and Qwen. Silent substitution is `FAIL` / `wrong-model`. The intended budgets are 200K / 100K / unlimited for the whole round, including subagents, review, compaction, and retries.
 
-The Sandbox lane currently does not dispatch paid live calls. Its former guest script used whichever `codex` executable appeared first, did not bind an expanded row to its pinned model, did not reserve the round budget, and inferred subagent/review success from model-written files. Those observations cannot prove Vellum Enhanced behavior. Live rows therefore remain `NOT_RUN` / `case-driver-unavailable` until a Vellum-bound adapter exports the exact case/model identity, a completed native session event stream, provider usage, real child IDs, and formal review events. Setting `VELLUM_QA_LIVE=1` cannot change that verdict.
+The Sandbox lane currently does not dispatch paid live calls. Its former guest script used whichever `codex` executable appeared first, did not bind an expanded row to its pinned model, did not reserve the round budget, and inferred subagent/review success from model-written files. Those observations cannot prove Vellum behavior. Live rows therefore remain `NOT_RUN` / `case-driver-unavailable` until a Vellum-bound adapter exports the exact case/model identity, a completed native session event stream, provider usage, real child IDs, and formal review events. Setting `VELLUM_QA_LIVE=1` cannot change that verdict.
 
 ## macOS / Official live
 

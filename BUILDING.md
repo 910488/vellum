@@ -6,7 +6,7 @@ workflow and publishes both installers as workflow artifacts.
 
 Proxy and provider changes must follow `docs/protocol-source-of-truth.md`.
 
-## The Enhanced Runtime bridge sidecar
+## The App Server bridge and the relay
 
 `pnpm run build:sidecar` builds the `vellum-codex-app-server` package (not the
 Desktop Tauri package) and stages it into `src-tauri/binaries/`, where the
@@ -24,174 +24,90 @@ does not stage the bytes whose digest `build.rs` embeds in the Vellum host,
 leaving Settings with a correct fail-closed bridge hash mismatch.
 
 The multi-client Remote Control relay is also a **Desktop component**. Its
-source lives with the pinned Enhanced Core so it can reuse Codex's authenticated
-Remote Control transport, while `build-sidecar` stages it beside the App Server
-bridge in `src-tauri/binaries/` and the Desktop manifest pins its bytes. It is
-not part of the Enhanced Core package. When a Desktop build has no verified
-`vellum-codex-relay` binary, the bridge deliberately falls back to a single
-Remote Control owner on Official Codex and disables Remote Control in the
-Enhanced child. This fallback prevents the two children from racing for the
-same installation id, but it cannot make Enhanced-owned live threads remotely
-resumable; full cross-plane mobile control requires the relay resource.
+source lives in the public, commit-pinned
+[`910488/enhanced-codex-core`](https://github.com/910488/enhanced-codex-core)
+repository so it can reuse Codex's authenticated Remote Control transport,
+while `build-sidecar` stages it beside the App Server bridge in
+`src-tauri/binaries/` and the Desktop manifest pins its bytes. When a
+Desktop build has no verified `vellum-codex-relay` binary, the bridge
+deliberately falls back to a single Remote Control owner on Official Codex.
 
 The sidecar matters because Codex Desktop launches `CODEX_CLI_PATH` directly:
-Enhanced needs a real standalone executable that ships with Vellum, not a mode
-flag on the Vellum binary. `build.rs` records its SHA-256 into the build
-manifest, and the app refuses to enable Enhanced against any bridge binary
-whose hash does not match what the release shipped.
+the bridge has to be a real standalone executable that ships with Vellum, not a
+mode flag on the Vellum binary. `build.rs` records its SHA-256 into the build
+manifest, and the app refuses to arm any bridge binary whose hash does not
+match what the release shipped. The bridge starts the Official Codex that the
+installed Desktop ships; Vellum does not bundle a Codex of its own.
 
 A plain `cargo build` stages no sidecar; the recorded hash is then empty and
 Settings reports the bridge as missing rather than pretending it is there.
 
-## The Enhanced Codex core, and the helpers next to it
+## Replacing a bridge that is running
 
-Windows Desktop-only hot updates use `tauri.hot-update.conf.json` and
-`installer-hot-update-hooks.nsh`: their payload replaces the bridge and relay,
-but never retires the existing core or helpers. The full installer derives its
-retirement flags from the staged executable files. POSTINSTALL restores any
-retired executable that the payload did not replace; startup cleanup deletes an
-old image only when its original path already contains a replacement.
-
-A downloaded core normally stays pending until Vellum performs a managed Codex
-restart and observes the new launch. Restarting Vellum alone does not arm that
-handoff. Startup can settle a pending core without a managed restart when its
-entire signed tree matches the bundled tree, or when both the bundled core and
-a verified active slot are missing. The latter recovery verifies the pending
-core and every helper, promotes the slot, and settles update state and journal.
+Windows Desktop hot updates use `tauri.hot-update.conf.json`; the full
+installer and the hot update share the same NSIS hooks, which retire the
+running bridge and relay images before the payload is written. POSTINSTALL
+restores any retired executable that the payload did not replace; startup
+cleanup deletes an old image only when its original path already contains a
+replacement.
 
 Run `scripts/qa/test-installer-locked-bridge.ps1` for an isolated Windows
 regression using disposable fake executables. It exercises locked replacement,
-retirement rollback, Desktop-only core preservation, and POSTINSTALL recovery;
-it never invokes the production global taskkill hook.
-
-The Enhanced core is built from the public, commit-pinned
-[`910488/enhanced-codex-core`](https://github.com/910488/enhanced-codex-core)
-repository, not from this repository. Its artifact workflow builds:
-
-```
-cargo build --release -p codex-cli
-cargo build --release -p codex-windows-sandbox   --bin codex-windows-sandbox-setup --bin codex-command-runner
-cargo build --release -p codex-code-mode-host
-```
-
-The second and third lines are not optional extras on Windows. Codex keeps its Windows
-sandbox helpers as separate executables and looks for them **beside its own
-binary** at run time — `<dir>/<name>.exe`, or `<dir>/resources/<name>.exe`. When
-that lookup misses, it falls back to the bare file name, Windows tries to
-resolve it through `PATH`, and the user gets a dialog box reading
-`Windows 找不到 'codex-windows-sandbox-setup.exe'` in the middle of a turn.
-
-Building only `codex-cli` therefore produces a core that verifies, injects, and
-chats correctly, and then fails at the first sandboxed shell command. Settings
-reports the gap as soon as Enhanced is armed rather than leaving it to be
-discovered that way, but the fix is here: build the helpers.
-
-### Pointing a development build at the core
-
-The core is not something the user chooses. `verify_settings` matches it byte
-for byte against the current Rust target's entry in `artifacts` in
-`enhanced-runtime.lock.json`, so exactly one file can pass per platform;
-Vellum resolves it instead of asking. It looks, in order, at
-
-1. the managed store, `<data root>/enhanced-runtime/core/sha256_<hex>/codex.exe`,
-2. whatever `binaries/vellum-enhanced-codex.dev-path` names (dev builds only),
-3. `binaries/vellum-enhanced-codex.exe` beside the installed executable.
-
-A dev build therefore needs one line, written once, naming the fork's output:
-
-```
-echo C:/path/to/codex-rs/target/release/codex.exe > src-tauri/binaries/vellum-enhanced-codex.dev-path
-```
-
-The pointer exists because the core is a ~300 MB build output; copying it into
-`binaries/` on every rebuild is not worth it locally. When neither is present,
-Settings says this build does not carry a core — which is a broken install, not
-an unfinished setup, and it says so in those words.
+retirement rollback, and POSTINSTALL recovery; it never invokes the production
+global taskkill hook.
 
 ### Full installers and component-only hot updates
 
 `Desktop Builds` produces the full offline installers. Before NSIS and DMG are
-built, the normal `build-sidecar` path stages the App Server bridge, the relay,
-and the pinned Enhanced Core with its helpers. `tauri.conf.json` then bundles
-them into each installer.
+built, the normal `build-sidecar` path stages the App Server bridge and the
+relay. `tauri.conf.json` then bundles both into each installer.
 
-`Publish signed hot update` is different: its selector publishes exactly one
-of `desktop-v*` or `core-v*`. For the `desktop` choice,
-`src-tauri/tauri.hot-update.conf.json` keeps only the Desktop
-bridge and relay resources, and `VELLUM_DESKTOP_HOT_UPDATE=1` prevents
-`build-sidecar` from staging Core:
+`Publish signed hot update` publishes a `desktop-v*` release on its own.
+`src-tauri/tauri.hot-update.conf.json` keeps the Desktop
+bridge and relay resources:
 
 ```
-VELLUM_DESKTOP_HOT_UPDATE=1 pnpm tauri build --bundles nsis --config src-tauri/tauri.hot-update.conf.json
+pnpm tauri build --bundles nsis --config src-tauri/tauri.hot-update.conf.json
 ```
 
-Arrays are replaced rather than merged, so the full-installer default remains
-explicit while the Desktop hot update cannot accidentally absorb a previously
-staged Core payload.
+Arrays are replaced rather than merged, so the hot update carries exactly the
+resources that file names.
 
 ### Releases
 
-A release ships the core, so `pnpm run build:sidecar` stages the real file. By
-default it downloads the commit-addressed archive for the current Rust host
-target from `910488/enhanced-codex-core`, verifies both the archive and core
-SHA-256 values from `enhanced-runtime.lock.json`, and caches the verified
-extraction under `target/enhanced-runtime/`. A local source directory remains
-available as an explicit offline/development override:
+`pnpm run build:sidecar` builds the bridge and stages the relay. It downloads
+the commit-addressed archive for the current Rust host target from
+`910488/enhanced-codex-core`, verifies its SHA-256 against
+`enhanced-runtime.lock.json`, caches it under `target/enhanced-runtime/`, and
+takes only `vellum-codex-relay` out of it. A release build fails when the
+archive does not match or carries no relay. A local directory holding a built
+relay is available as an explicit offline/development override:
 
 ```
-VELLUM_ENHANCED_CODEX_DIR=C:/path/to/codex-rs/target/release pnpm run build:sidecar
+VELLUM_RELAY_DIR=C:/path/to/codex-rs/target/release pnpm run build:sidecar
 ```
 
-It copies the platform core and its applicable helpers, then refuses to
-continue unless their pinned archive and core identities match. Failing at
-this point is deliberate: the identical
-mismatch discovered at run time is a user looking at a settings screen with no
-control on it that can fix the problem.
+To move to a newer relay, update the pin and commit the lock file:
 
-A missing applicable helper fails a release build. The Windows sandbox pair
-decides whether shell commands work at all; `codex-code-mode-host` supplies
-code mode on every supported Desktop platform. All of them end up in
-`src-tauri/binaries/`, which `tauri.conf.json` already bundles as
-`binaries/*`, and which is where Codex looks for siblings of its own binary.
+```
+node scripts/sync-enhanced-runtime-lock.mjs --release latest
+```
 
-Independent Core updates use `core-vX.Y.Z` or `core-vX.Y.Z-rc.N` tags in this
-repository. The release workflow downloads every commit-pinned archive from
-`910488/enhanced-codex-core`, checks its archive hash from
-`enhanced-runtime.lock.json`, safely extracts it, and signs a schema-2 update
-manifest containing the relative path, size, SHA-256, and executable role of
-the core and every helper. Each target's `protocolSchemaSha256` is taken by
-probing the extracted `codex` binary (`app-server generate-json-schema`), not
-copied from the lock fixture. `protocolVersion` in the lockfile must still
-match the checked-in protocol fixture. The workflow only creates a draft;
-publishing remains a separate release decision.
+`--release` also accepts one explicit `vellum-core-<40-hex>` tag.
 
-At download time Vellum verifies the signed manifest and archive, rejects
-links, traversal paths, undeclared files, missing helpers, size differences,
-and per-file hash differences, then writes an immutable pending slot. The
-active slot changes only after Codex restarts through that pending executable
-and the bridge attestation confirms the launch. A failed launch drops the
-pending slot; an explicit rollback keeps the reverted build as history without
-automatically scheduling it again.
+### Manual bundled releases
 
-### Automated nightly and manual releases
-
-`Nightly and manual bundled releases` is the end-to-end GitHub Actions entry
-point. Its daily schedule builds the long-lived `codex/dev` branch, resolves
-the latest published commit-addressed Enhanced Core release once, and
-publishes matching preview releases for both the independently updatable core
-and a Desktop installer that embeds the same bytes. Nightly versions use
+`Manual bundled releases` is the end-to-end GitHub Actions entry
+point for a signed Desktop release. Generated preview versions use
 `<next-patch>-nightly.<UTC-date>.<run-number>.<run-attempt>`, so Stable clients
 ignore them, Preview clients can select them, and a rerun remains immutable.
 
-The workflow can also be run manually. A Stable run requires an explicit
-non-prerelease SemVer; a Preview run accepts one or generates the nightly
-version. `source_ref` selects the Vellum source, and `enhanced_core_release`
-can pin an explicit `vellum-core-<40-hex>` release instead of resolving the
-latest one. Turning off `publish` leaves both signed releases as drafts.
+A Stable run requires an explicit non-prerelease SemVer; a Preview run accepts
+one or generates the version. `source_ref` selects the Vellum source, and with
+it the pinned relay. Turning off `publish` leaves the signed release as a draft.
 
-The entry workflow resolves `source_ref` to one full `source_sha` before either
-component release starts. Core and Desktop receive the same SHA; every build
-and signing checkout is pinned to that commit. The signing job verifies HEAD
+The entry workflow resolves `source_ref` to one full `source_sha` before the
+Desktop release starts; every build and signing checkout is pinned to that commit. The signing job verifies HEAD
 against the resolved SHA, release notes end at it, and the manifest records the
 actual checkout HEAD rather than the workflow event's `GITHUB_SHA`. New release
 tags also target that SHA.
@@ -200,12 +116,10 @@ To verify on the next authorized release run, dispatch with a branch source,
 record resolve's SHA, then push a harmless commit to that branch while builds
 are running. All platform and signing checkouts, manifest `sourceCommit`, and
 release tag must still name the original SHA; generated notes must omit the
-later commit. The bundled core/Desktop pair must report the same source SHA.
+later commit.
 
-For testing or publishing one hot-update surface independently, run the
-`Publish signed hot update` Action. Its `component` selector maps directly to
-the updater streams: `desktop` builds the Vellum app and `core` builds the
-Enhanced Codex Core package. Choose
+For testing or publishing a hot update on its own, run the
+`Publish signed hot update` Action. Choose
 `pre-release` for a Desktop Preview-channel test or `release` for the Stable
 channel. A release requires an explicit non-prerelease SemVer; a prerelease
 may omit the version, in which case the workflow generates a unique next-patch
@@ -216,12 +130,8 @@ This separation applies only to hot updates. `Desktop Builds` intentionally
 continues to produce self-contained NSIS and DMG installers with every
 component for clean/offline installation.
 
-The core release completes before the Desktop build starts. This ordering and
-the immutable Enhanced Core tag ensure that update assets and bundled assets
-cannot drift to different Enhanced Core commits during one release run.
-
 Windows self-updates launch NSIS with `/P /UPDATE /R` (passive progress, then
-relaunch). The preinstall hook retires bridge/core/relay images with unique
+relaunch). The preinstall hook retires bridge and relay images with unique
 `.old-*` names before writing their replacements; a failed rename restores
 this run's retired images in reverse order, then aborts the installation
 after relaunching the existing Desktop so the user is not left
@@ -239,138 +149,7 @@ NSIS test installer using the production rename macro. It never runs the global
 sidecar taskkill hook or changes the installed Vellum. Artifacts are retained
 under the printed temp path for inspection.
 
-Core slot promotion normally waits for a verified new core launch, rather than
-a Vellum restart. If a signed pending core and every signed helper already match
-the newly bundled files, startup can settle that identical tree without waiting
-for another Codex restart; otherwise pending remains until safe launch validation.
 The renderer preview is `/preview/updates-preview.html` on an isolated Vite port.
-
-`codex-code-mode-host` links `rusty_v8` and downloads a prebuilt archive from
-GitHub. If that download fails, the rest of the build still succeeds and only
-code mode is affected; retry, or set `V8_FROM_SOURCE=1` to compile V8 locally.
-
-## Checking the Enhanced Runtime without doing it by hand
-
-Four commands, in the order their answers stop being cheap. Each one is a
-different question; running the expensive one first only tells you the same
-thing more slowly.
-
-```
-pnpm gate:status      is Enhanced usable on this machine right now?
-pnpm gate:bridge      does the bridge itself behave?
-pnpm gate:live        does it hold up against a real model?
-pnpm gate:installed   does the Codex Desktop you launch actually go through it?
-```
-
-`gate:status` reads only — no lease, no restart, nothing written. It prints the
-four things that have to be true before any button works, then the paths behind
-them, and exits non-zero when Enhanced is not ready. The paths are the point: a
-state word like `environmentDrift` cannot be checked by hand, but
-`CODEX_CLI_PATH`, `configuredBridge` and `liveBridge` can. `--json` emits the
-same reading for scripts.
-
-`gate:bridge` starts the real bridge binary against App Server protocol
-children and a scripted local provider, and drives routing, binding, tool
-reliability, pruning, overflow, bounded continuation, cancel and steer, resume
-across a bridge restart, and the fail-closed paths. About a minute, no Codex
-Desktop, no provider quota, no environment variable touched. It reports
-`COMPONENT PASS` rather than `GO`, because the children are surrogates: it
-proves the bridge is right, never that a release is shippable.
-
-`gate:live` is `gate:bridge`'s runtime with a real endpoint on the far end
-instead of the scripted provider, so the Enhanced ports run over real model
-output: call ids the model chose, a refusal in the server's own words, a
-context window that is actually finite.
-
-```
-pnpm gate:live --provider-url http://127.0.0.1:8000 --provider-model qwen
-```
-
-Both arguments are required and neither is guessed. A catalog id is a Vellum
-routing key and means nothing to a provider, so every request is rewritten to
-`--provider-model` on the way out.
-
-The endpoint must serve the Responses API (`POST /v1/responses`) with tool
-calling. A recording pass-through sits in front of it and does three things: it
-keeps every observation the scripted provider makes — most importantly that no
-third-party request carried a remote compaction trigger — it translates the
-gate child's abbreviated item shape into canonical Responses items, and it maps
-a provider's own name for a context overflow onto the one the runtime acts on,
-without touching the message. The report keeps every exchange, so each case
-detail can be checked against what the server actually returned.
-
-Like `gate:bridge` it is never promotion evidence: the children are still
-surrogates, so what this proves real is the provider edge, not the Codex agent
-loop. Bounded continuation is deliberately not in this lane for the same
-reason — its trigger is Codex's own plan and subagent state, which no provider
-can produce, and the gate child's mapping of a truncated response onto an
-unfinished signal is a scripting convenience rather than the port's contract.
-It stays covered by `gate:bridge`.
-
-`gate:installed` restarts the packaged Codex Desktop through Vellum's managed
-restart, twice, and refuses to call anything a success until the bridge
-belonging to that launch attests it is ready with both children up. It also
-refuses to start until you confirm no turn is in flight, which a CLI cannot
-read for itself:
-
-```
-pnpm gate:installed --no-active-turn
-```
-
-Its first four checks are the ones `gate:status` prints, from the same code. A
-machine the status command refuses cannot produce a green qualification report
-by another route.
-
-### What a green run is allowed to claim
-
-Only `gate:installed` prints `GO`. Everything else prints `COMPONENT PASS` and,
-after it, the reason it is not promotion evidence — `surrogate-children` for a
-default `gate:bridge` run, `live-provider:<model>` for `gate:live`.
-
-`gate:bridge` also takes `--official-binary` and `--enhanced-binary` to run the
-smoke path against real Codex builds instead of the surrogates. Passing them is
-not by itself a promotion claim, because a path proves only that a file exists.
-A run is promotion-eligible only when the two binaries are distinct and the
-enhanced one is the artifact this machine is pinned to; otherwise the footer
-names what disqualified it:
-
-| Footer | What happened |
-| --- | --- |
-| `surrogate-children` | the default: at least one plane is `vellum-codex-gate-child` |
-| `one-binary-serving-both-planes` | both flags point at the same file, so the isolation cases are asserting that one process is both dead and alive |
-| `enhanced-binary-is-not-pinned-on-this-machine` | nothing is configured to compare against, which is the normal state on CI |
-| `enhanced-binary-is-not-the-pinned-artifact` | the binary under test is not the one the user will launch |
-
-### The bridge that outlives its build
-
-Codex Desktop keeps the bridge process it started until Codex Desktop itself
-restarts. That produces two symptoms with one cause.
-
-The runtime one: a fresh launch manifest, a live attestation naming both
-children, and every turn served by a binary you replaced hours ago. The
-attestation records the children, never which bridge wrote it, so it looks
-healthy. `gate:status` compares the running process against the configured
-path and both gates fail on the difference.
-
-The build one: `cargo build -p vellum-codex-app-server --bin vellum-codex-app-server` cannot replace
-`target/debug`, and cargo reports only `failed to remove file` with an
-access-denied error naming nothing. Every gate command therefore compiles into
-`target/sidecar-build`, the same isolated directory `build-sidecar.mjs` uses,
-and runs from there. Nothing the gate builds touches `target/debug`, so a live
-bridge cannot block a run at all — not the bridge's own link step and not the
-reader's. It does not stage either: staging rewrites the dev sidecar pointer the
-app was built against, and a command whose job is to say whether Enhanced works
-must not be able to invalidate the configuration it is reporting on. `pnpm dev`
-stages, and should.
-
-One directory is also one compile. Split across two, cargo keeps two caches and
-rebuilds the `vellum` library twice per run. A warm `pnpm gate:bridge` is about
-twenty seconds, which is the difference between a check you run after every
-change and one you skip.
-
-When something else is locked, `scripts/enhanced-gate.mjs` names the process
-holding it. It stops nothing — killing a live bridge takes Codex Desktop's CLI
-with it, so that stays your call.
 
 ## Build macOS locally
 
@@ -382,10 +161,10 @@ pnpm install --frozen-lockfile
 pnpm run build:mac
 ```
 
-This downloads and verifies the Enhanced Core matching the
+This downloads and verifies the pinned relay matching the
 Mac's Rust host target (`aarch64-apple-darwin` or
-`x86_64-apple-darwin`), and then creates the DMG. A small DMG without the
-pinned Core is not a release build.
+`x86_64-apple-darwin`), and then creates the DMG. A DMG without the
+relay is not a release build.
 
 The DMG is written to:
 
@@ -416,8 +195,7 @@ A named clean repair worktree may be passed with `-SourceWorktree` and
 release.
 
 The Tauri step also downloads and verifies the pinned
-`x86_64-pc-windows-msvc` Enhanced Core archive. A manual dev pointer is not
-required for a release build.
+`x86_64-pc-windows-msvc` relay archive.
 
 ```powershell
 pnpm run build:main

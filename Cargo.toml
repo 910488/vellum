@@ -8,13 +8,11 @@ default-members = [
   "crates/vellum-acp-client",
   "crates/vellum-codex-facade",
   "crates/vellum-zcode-desktop",
-  "crates/vellum-enhanced-codex",
 ]
 members = [
   "crates/vellum-quota-pool-replay",
   "src-tauri",
   "crates/vellum-codex-app-server",
-  "crates/vellum-codex-gate-child",
   "crates/vellum-eval",
   "crates/vellum-proxy-runtime",
   "crates/vellum-proxy-testkit",
@@ -24,7 +22,6 @@ members = [
   "crates/vellum-harness-testkit",
   "crates/vellum-codex-facade",
   "crates/vellum-zcode-desktop",
-  "crates/vellum-enhanced-codex",
 ]
 
 [workspace.package]

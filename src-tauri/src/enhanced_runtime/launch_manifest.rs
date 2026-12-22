@@ -16,13 +16,11 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use vellum_enhanced_codex::field_name_is_forbidden;
 
 use super::atomic::write_atomic;
-use super::manifest::FeatureFlags;
 
 pub const LAUNCH_MANIFEST_SCHEMA_VERSION: u32 = 1;
-/// Test and qualification override. Production Desktop launches never set it.
+/// Test override. Production Desktop launches never set it.
 pub const LAUNCH_MANIFEST_ENV: &str = "VELLUM_CODEX_LAUNCH_MANIFEST";
 const LAUNCH_MANIFEST_FILE: &str = "enhanced-runtime/launch-manifest.json";
 pub const ATTESTATION_FILE: &str = "enhanced-runtime/bridge-attestation.json";
@@ -60,15 +58,11 @@ pub struct LaunchManifestV1 {
     pub launch_id: String,
     pub created_at: i64,
     pub official: RuntimeBinaryIdentity,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enhanced: Option<RuntimeBinaryIdentity>,
     pub model_provider_map_path: PathBuf,
     pub model_provider_map_sha256: String,
     pub binding_db: PathBuf,
     pub official_provider_ids: Vec<String>,
     pub third_party_provider_ids: Vec<String>,
-    pub feature_profile: FeatureFlags,
-    pub enhanced_commit: String,
     pub attestation_path: PathBuf,
     pub qualification_journal_path: PathBuf,
     #[serde(default)]
@@ -78,9 +72,9 @@ pub struct LaunchManifestV1 {
     /// Codex Desktop stages its next version long before it restarts into it,
     /// and the restarted Desktop starts the bridge from a core in a directory
     /// this manifest never named. Without this list the bridge could only
-    /// serve that core as plain Official and wait for Vellum to rebuild the
-    /// launch. Each entry is a core Vellum already checked against this
-    /// launch's Enhanced core, so the bridge can take it on its own.
+    /// serve that core as a fallback and wait for Vellum to rebuild the launch.
+    /// Each entry is a core Vellum already inventoried, so the bridge can take
+    /// it on its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub official_successors: Vec<OfficialSuccessor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -149,31 +143,17 @@ pub struct RelayBinaryIdentity {
 
 impl LaunchManifestV1 {
     pub fn providers(&self) -> super::TrustedProviderSet {
-        if self.enhanced.is_none() {
-            super::TrustedProviderSet::new(
-                self.official_provider_ids
-                    .iter()
-                    .chain(&self.third_party_provider_ids)
-                    .cloned()
-                    .collect(),
-                Vec::new(),
-            )
-        } else {
-            super::TrustedProviderSet::new(
-                self.official_provider_ids.clone(),
-                self.third_party_provider_ids.clone(),
-            )
-        }
+        super::TrustedProviderSet::new(
+            self.official_provider_ids
+                .iter()
+                .chain(&self.third_party_provider_ids)
+                .cloned()
+                .collect(),
+        )
     }
 
-    pub fn enhanced_digest(&self) -> String {
-        self.enhanced
-            .as_ref()
-            .map(|identity| identity.runtime_digest.clone())
-            .unwrap_or_default()
-    }
     /// Where the bridge looks when Codex Desktop starts it with none of our
-    /// environment. `LAUNCH_MANIFEST_ENV` overrides it for gates and tests.
+    /// environment. `LAUNCH_MANIFEST_ENV` overrides it for tests.
     pub fn default_path() -> PathBuf {
         std::env::var_os(LAUNCH_MANIFEST_ENV)
             .filter(|value| !value.is_empty())
@@ -193,6 +173,16 @@ impl LaunchManifestV1 {
         let manifest = serde_json::from_slice::<Self>(&bytes)?;
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    /// Whether the manifest at `path` was written by a version that could put a
+    /// second core behind the bridge. Every such manifest carries a
+    /// `featureProfile`, and a bridge started from it requires that field.
+    pub fn is_earlier_format(path: &Path) -> bool {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|manifest| manifest.get("featureProfile").is_some())
     }
 
     pub fn write(&self, path: &Path) -> Result<(), LaunchManifestError> {
@@ -215,25 +205,21 @@ impl LaunchManifestV1 {
         if self.official_provider_ids.is_empty() {
             return Err(LaunchManifestError::Incomplete("officialProviderIds"));
         }
-        if self.third_party_provider_ids.is_empty() && self.enhanced.is_some() {
-            return Err(LaunchManifestError::Incomplete("thirdPartyProviderIds"));
+        let identity = &self.official;
+        if !identity.executable.is_absolute() {
+            return Err(LaunchManifestError::RelativePath(
+                identity.executable.clone(),
+            ));
         }
-        for identity in std::iter::once(&self.official).chain(self.enhanced.as_ref()) {
-            if !identity.executable.is_absolute() {
-                return Err(LaunchManifestError::RelativePath(
-                    identity.executable.clone(),
-                ));
-            }
-            if !identity.codex_home.is_absolute() {
-                return Err(LaunchManifestError::RelativePath(
-                    identity.codex_home.clone(),
-                ));
-            }
-            if !identity.artifact_sha256.starts_with("sha256:")
-                || identity.runtime_digest.trim().is_empty()
-            {
-                return Err(LaunchManifestError::Incomplete("runtime identity"));
-            }
+        if !identity.codex_home.is_absolute() {
+            return Err(LaunchManifestError::RelativePath(
+                identity.codex_home.clone(),
+            ));
+        }
+        if !identity.artifact_sha256.starts_with("sha256:")
+            || identity.runtime_digest.trim().is_empty()
+        {
+            return Err(LaunchManifestError::Incomplete("runtime identity"));
         }
         if self
             .official_successors
@@ -270,15 +256,10 @@ impl LaunchManifestV1 {
             .iter()
             .map(|relay| relay.executable.as_path())
             .chain(std::iter::once(self.official.executable.as_path()))
-            .chain(
-                self.enhanced
-                    .iter()
-                    .map(|identity| identity.executable.as_path()),
-            )
             .chain(std::iter::once(self.model_provider_map_path.as_path()))
     }
 
-    /// Recomputes both binary hashes and the model map hash from disk.
+    /// Recomputes the binary hashes and the model map hash from disk.
     pub fn verify_on_disk(&self) -> Result<(), LaunchManifestError> {
         prime_digests(self.verified_artifacts());
         if let Some(relay) = &self.relay {
@@ -291,13 +272,7 @@ impl LaunchManifestV1 {
                 });
             }
         }
-        for (name, identity) in std::iter::once(("official", &self.official)).chain(
-            self.enhanced
-                .as_ref()
-                .map(|identity| ("enhanced", identity)),
-        ) {
-            identity.verify_on_disk(name)?;
-        }
+        self.official.verify_on_disk("official")?;
         let map = sha256_file(&self.model_provider_map_path)?;
         if map != self.model_provider_map_sha256 {
             return Err(LaunchManifestError::ArtifactMismatch {
@@ -308,6 +283,54 @@ impl LaunchManifestV1 {
         }
         Ok(())
     }
+}
+
+const FORBIDDEN_FIELD_NAMES: &[&str] = &[
+    "api_key",
+    "api-key",
+    "apikey",
+    "authorization",
+    "auth",
+    "cookie",
+    "prompt",
+    "raw_prompt",
+    "raw_tool_output",
+    "tool_output",
+    "user_text",
+    "reasoning",
+    "encrypted_content",
+    "patch",
+    "raw_patch",
+];
+
+fn field_name_is_forbidden(name: &str) -> bool {
+    let normalized = normalize_field_name(name);
+    FORBIDDEN_FIELD_NAMES
+        .iter()
+        .any(|forbidden| normalized.contains(forbidden))
+}
+
+/// The forbidden list is written in snake_case, but the wire format is
+/// camelCase — so `toolOutput` has to normalize to `tool_output` or the guard
+/// only catches the spelling nobody sends.
+fn normalize_field_name(name: &str) -> String {
+    let characters = name.trim().replace('-', "_").chars().collect::<Vec<_>>();
+    let mut normalized = String::with_capacity(characters.len() + 4);
+    for (index, character) in characters.iter().enumerate() {
+        let previous = index.checked_sub(1).and_then(|index| characters.get(index));
+        let next = characters.get(index + 1);
+        let starts_word = character.is_ascii_uppercase()
+            && previous.is_some_and(|previous| {
+                previous.is_ascii_lowercase()
+                    || previous.is_ascii_digit()
+                    || (previous.is_ascii_uppercase() && next.is_some_and(char::is_ascii_lowercase))
+            });
+        if starts_word && !normalized.ends_with('_') {
+            normalized.push('_');
+        }
+        normalized.push(character.to_ascii_lowercase());
+    }
+    normalized
 }
 
 fn walk_keys(value: &Value, visit: &mut impl FnMut(&str)) {
@@ -521,14 +544,11 @@ mod tests {
             launch_id: "launch-1".into(),
             created_at: 10,
             official: identity(root, "official"),
-            enhanced: Some(identity(root, "enhanced")),
             model_provider_map_sha256: sha256_file(&map_path).unwrap(),
             model_provider_map_path: map_path,
             binding_db: root.join("bindings.sqlite3"),
             official_provider_ids: vec!["openai-official".into()],
             third_party_provider_ids: vec!["qwen".into()],
-            feature_profile: super::super::FEATURE_DEFAULTS_MVP.into(),
-            enhanced_commit: "c".repeat(40),
             attestation_path: root.join("attestation.json"),
             qualification_journal_path: root.join("journal.jsonl"),
             relay: None,
@@ -538,38 +558,30 @@ mod tests {
     }
 
     #[test]
-    fn bridge_only_manifest_has_no_enhanced_binary_to_verify() {
+    fn a_manifest_written_with_an_enhanced_core_loads_and_ignores_it() {
         let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("launch-manifest.json");
         let mut value = serde_json::to_value(fixture(temp.path())).unwrap();
-        value.as_object_mut().unwrap().remove("enhanced");
-        value["enhancedCore"] = serde_json::json!("missing");
-        let manifest: LaunchManifestV1 = serde_json::from_value(value).unwrap();
-        manifest.validate().unwrap();
+        value["enhanced"] = serde_json::json!({
+            "executable": temp.path().join("missing").join("vellum-enhanced-codex.exe"),
+            "artifactSha256": "sha256:gone",
+            "runtimeDigest": "sha256:enhanced-digest",
+            "codexHome": temp.path().join("enhanced-home"),
+        });
+        value["enhancedCommit"] = "c".repeat(40).into();
+        value["featureProfile"] = serde_json::json!({"loopGuard": true});
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let manifest = LaunchManifestV1::read(&path).unwrap();
         manifest.verify_on_disk().unwrap();
-        assert_eq!(
-            super::super::RuntimeRouter::new(manifest.providers())
-                .plane_for_provider("qwen")
-                .unwrap(),
-            super::super::ExecutionPlane::OfficialCodex
-        );
-        assert!(serde_json::to_value(&manifest)
-            .unwrap()
-            .get("enhanced")
-            .is_none());
+        assert_eq!(manifest, fixture(temp.path()));
+        manifest.providers().require("qwen").unwrap();
     }
 
     #[test]
-    fn official_helper_verification_is_independent_of_unused_enhanced_artifacts() {
+    fn official_verification_is_independent_of_the_model_map() {
         let temp = tempfile::tempdir().unwrap();
         let manifest = fixture(temp.path());
-        fs::remove_file(
-            &manifest
-                .enhanced
-                .as_ref()
-                .expect("Enhanced launch")
-                .executable,
-        )
-        .unwrap();
         fs::remove_file(&manifest.model_provider_map_path).unwrap();
         manifest.official.verify_on_disk("official").unwrap();
         assert!(manifest.verify_on_disk().is_err());
@@ -593,24 +605,16 @@ mod tests {
         assert_eq!(loaded, manifest);
         loaded.verify_on_disk().unwrap();
 
-        fs::write(
-            &loaded
-                .enhanced
-                .as_ref()
-                .expect("Enhanced launch")
-                .executable,
-            b"tampered",
-        )
-        .unwrap();
+        fs::write(&loaded.official.executable, b"tampered").unwrap();
         assert!(
             super::super::app_server_bridge::BridgeConfig::load(&path, vec!["app-server".into()])
                 .is_err(),
-            "Desktop bridge must reject a tampered Enhanced binary"
+            "Desktop bridge must reject a tampered Official binary"
         );
         assert!(matches!(
             loaded.verify_on_disk(),
             Err(LaunchManifestError::ArtifactMismatch {
-                name: "enhanced",
+                name: "official",
                 ..
             })
         ));
@@ -633,18 +637,14 @@ mod tests {
     fn relative_paths_and_missing_providers_fail_closed() {
         let temp = tempfile::tempdir().unwrap();
         let mut manifest = fixture(temp.path());
-        manifest.third_party_provider_ids.clear();
+        manifest.official_provider_ids.clear();
         assert!(matches!(
             manifest.validate(),
-            Err(LaunchManifestError::Incomplete("thirdPartyProviderIds"))
+            Err(LaunchManifestError::Incomplete("officialProviderIds"))
         ));
 
         let mut manifest = fixture(temp.path());
-        manifest
-            .enhanced
-            .as_mut()
-            .expect("Enhanced launch")
-            .executable = PathBuf::from("enhanced.exe");
+        manifest.official.executable = PathBuf::from("codex.exe");
         assert!(matches!(
             manifest.validate(),
             Err(LaunchManifestError::RelativePath(_))

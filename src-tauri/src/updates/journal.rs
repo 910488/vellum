@@ -129,4 +129,22 @@ mod tests {
             .collect();
         assert_eq!(ids, ["op-d"]);
     }
+
+    #[test]
+    fn a_core_entry_from_an_earlier_version_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Journal::path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"entries":[
+                {"operationId":"op-c","component":"core","phase":"applied","targetVersion":"0.4.0","reason":null,"hostId":null,"createdAt":1,"updatedAt":1},
+                {"operationId":"op-d","component":"desktop","phase":"applied","targetVersion":"0.4.0","reason":null,"hostId":null,"createdAt":2,"updatedAt":2}
+            ]}"#,
+        )
+        .unwrap();
+        let journal = Journal::load(dir.path());
+        assert_eq!(journal.entries.len(), 1);
+        assert_eq!(journal.entries[0].operation_id, "op-d");
+    }
 }

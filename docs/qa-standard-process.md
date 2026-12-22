@@ -9,7 +9,7 @@ Operational document. It does not override `protocol-source-of-truth.md`.
 1. Update the versioned matrix in `qa/matrix/v1.mjs` (see [qa-acceptance-matrix.md](qa-acceptance-matrix.md)).
 2. Run `pnpm qa -- --lane offline` (free; this is what CI runs).
 3. Build a Windows release per `BUILDING.md` and record source / artifact hashes.
-4. On an isolated Windows test account / login session, with a test workspace and a Codex home shared by native and Enhanced: `pnpm qa -- --lane desktop`.
+4. On an isolated Windows test account / login session, with a test workspace and a Codex home shared by native and bridged Codex: `pnpm qa -- --lane desktop`.
 5. Real sessions: `pnpm qa -- --lane live` (explicit; never scheduled as paid CI).
 6. Publish JSON + HTML under `qa/reports/`. Necessary cases not all `PASS` ⇒ no 完整驗收通過.
 
@@ -34,11 +34,11 @@ Reruns keep original FAIL rows in `priorFailures`. Product bugs get a repro and 
 
 | Lane | What it composes |
 |---|---|
-| `offline` | `pnpm typecheck`, `pnpm test`, `cargo test -p vellum-proxy-runtime --lib`, src-tauri lib + contract tests, `vellum-eval protocol-replay` / desktop + compaction app-replay, `scripts/enhanced-gate.mjs status` |
+| `offline` | `pnpm typecheck`, `pnpm test`, `cargo test -p vellum-proxy-runtime --lib`, src-tauri lib + contract tests, `vellum-eval protocol-replay` / desktop + compaction app-replay |
 | `desktop` | Windows UI Automation against the real Vellum window; invoking a control alone does not pass its outcome assertion; tray / OAuth are manual checkpoints |
-| `live` | Real third-party sessions, subagents, Guardian. Official live is `NOT_RUN` this round |
+| `live` | Real third-party sessions and subagents. Official live is `NOT_RUN` this round |
 
-Renderer jsdom tests are regression only. They never count as live Enhanced pass.
+Renderer jsdom tests are regression only. They never count as a live pass.
 
 ## Live budgets
 
@@ -46,14 +46,14 @@ Renderer jsdom tests are regression only. They never count as live Enhanced pass
 - Grok Build Grok 4.6: 100K input+output
 - Qwen: unlimited via existing Qwen routing
 - 10 minutes per case; 90 minutes live-stage wall clock
-- Usage includes 子代理、review、compaction、retries
+- Usage includes 子代理、compaction、retries
 - Missing usage is estimated conservatively; over-budget stops that model as `NOT_RUN` / `budget-stop`
 
-Set `VELLUM_QA_LIVE=1` plus provider credentials to attempt live. The existing `vellum-eval live` command proves candidate provider routing only; it cannot pass Enhanced agent-loop, subagent, or Guardian cases. Those cases require their own driver artifacts and otherwise remain `NOT_RUN` / `case-driver-unavailable`.
+Set `VELLUM_QA_LIVE=1` plus provider credentials to attempt live. The existing `vellum-eval live` command proves candidate provider routing only; it cannot pass agent-loop or subagent cases. Those cases require their own driver artifacts and otherwise remain `NOT_RUN` / `case-driver-unavailable`.
 
 ## Evidence
 
-Each matrix case lists required files (screenshot, sanitized events, session id, usage, attestation). A `PASS` with empty, missing, wrong-type, or semantically failed evidence is rewritten to `FAIL`. Logs are redacted (tokens, bearer, long hex). A screenshot proves rendered state, not that the action's backend postcondition succeeded.
+Each matrix case lists required files (screenshot, sanitized events, session id, usage). A `PASS` with empty, missing, wrong-type, or semantically failed evidence is rewritten to `FAIL`. Logs are redacted (tokens, bearer, long hex). A screenshot proves rendered state, not that the action's backend postcondition succeeded.
 
 ## Tab sync
 

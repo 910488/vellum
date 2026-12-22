@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::Component;
 use std::path::Path;
 
@@ -46,9 +46,6 @@ pub struct SuiteManifest {
     pub version: String,
     #[serde(default = "default_repeat")]
     pub default_repeat: u32,
-    /// Explicit Enhanced Codex ablation profile. Never inferred from a model id.
-    #[serde(default)]
-    pub ablation_profile: Option<String>,
     pub tasks: Vec<EvalTask>,
 }
 
@@ -216,10 +213,6 @@ pub struct ExpectedHarnessEvents {
     pub require_session_resume: bool,
     #[serde(default)]
     pub require_model_switch: bool,
-    /// Minimum counts for observed `vellum/enhancedEvent` notification names.
-    /// The evaluator never treats a requested ablation profile as evidence.
-    #[serde(default)]
-    pub min_enhanced_events: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,8 +299,7 @@ pub enum FaultKind {
     /// Replay one completed function-call SSE item with the exact same call
     /// id/name/arguments so the real agent loop must suppress the duplicate.
     ReplayToolCall,
-    /// Return a deterministic context-window rejection. Enhanced context
-    /// recovery may prune once and retry the same provider turn.
+    /// Return a deterministic context-window rejection.
     ContextLengthExceeded,
     /// A valid provider stop with no further output. Used after a successful
     /// `update_plan` call to test whether pending deterministic work receives
@@ -382,19 +374,6 @@ impl EvalTask {
         {
             return Err(AppError::Message(format!(
                 "eval task {} requires non-empty verification commands",
-                self.id
-            )));
-        }
-        if self
-            .expected_harness
-            .min_enhanced_events
-            .iter()
-            .any(|(name, count)| {
-                !name.starts_with("enhanced.") || name.trim().len() != name.len() || *count == 0
-            })
-        {
-            return Err(AppError::Message(format!(
-                "eval task {} has an invalid minEnhancedEvents entry",
                 self.id
             )));
         }
@@ -619,7 +598,6 @@ mod tests {
             name: "smoke".into(),
             version: "1".into(),
             default_repeat: 1,
-            ablation_profile: None,
             tasks: vec![EvalTask {
                 id: "task-1".into(),
                 category: TaskCategory::ShortFix,

@@ -1,8 +1,7 @@
-//! Versioned download cache: `.partial` resume, same-volume atomic rename,
-//! zip-slip / symlink / capacity guards.
+//! Versioned download cache: `.partial` resume and same-volume atomic rename.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::manifest::verify_asset_sha256;
@@ -12,12 +11,6 @@ use super::write_atomic;
 pub enum CacheError {
     #[error("disk space is insufficient: need {needed} bytes")]
     DiskFull { needed: u64 },
-    #[error("archive entry escapes the destination: {0}")]
-    ZipSlip(String),
-    #[error("archive contains a forbidden link: {0}")]
-    IllegalLink(String),
-    #[error("archive exceeds declared capacity ({0} bytes)")]
-    OverCapacity(u64),
     #[error("{0}")]
     Io(String),
     #[error("asset hash mismatch")]
@@ -228,125 +221,6 @@ pub fn mark_complete(dir: &Path) -> Result<(), CacheError> {
     Ok(())
 }
 
-pub fn extract_verified_archive(
-    archive: &Path,
-    dest: &Path,
-    declared_uncompressed: u64,
-) -> Result<(), CacheError> {
-    fs::create_dir_all(dest)?;
-    let canonical_dest = fs::canonicalize(dest)?;
-    let lower = archive.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        return extract_tar_gz(archive, dest, &canonical_dest, declared_uncompressed);
-    }
-    let file = File::open(archive)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|error| CacheError::Io(error.to_string()))?;
-    let mut written = 0u64;
-    for index in 0..zip.len() {
-        let mut entry = zip
-            .by_index(index)
-            .map_err(|error| CacheError::Io(error.to_string()))?;
-        let name = entry.name().to_string();
-        if name.contains('\0') {
-            return Err(CacheError::ZipSlip(name));
-        }
-        let raw = PathBuf::from(&name);
-        if raw.is_absolute()
-            || raw
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(CacheError::ZipSlip(name));
-        }
-        if entry.is_symlink() {
-            return Err(CacheError::IllegalLink(name));
-        }
-        let out = dest.join(&raw);
-        let parent = out.parent().unwrap_or(dest);
-        fs::create_dir_all(parent)?;
-        let canonical_parent = fs::canonicalize(parent)?;
-        if !canonical_parent.starts_with(&canonical_dest) {
-            return Err(CacheError::ZipSlip(name));
-        }
-        if entry.is_dir() {
-            fs::create_dir_all(&out)?;
-            continue;
-        }
-        written = written.saturating_add(entry.size());
-        if declared_uncompressed > 0 && written > declared_uncompressed {
-            return Err(CacheError::OverCapacity(declared_uncompressed));
-        }
-        let mut target = File::create(&out)?;
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|error| CacheError::Io(error.to_string()))?;
-        target.write_all(&buf)?;
-    }
-    Ok(())
-}
-
-fn extract_tar_gz(
-    archive: &Path,
-    dest: &Path,
-    canonical_dest: &Path,
-    declared_uncompressed: u64,
-) -> Result<(), CacheError> {
-    let file = File::open(archive)?;
-    let decoder = flate2::read::GzDecoder::new(file);
-    let mut tar = tar::Archive::new(decoder);
-    let mut written = 0u64;
-    let entries = tar
-        .entries()
-        .map_err(|error| CacheError::Io(error.to_string()))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|error| CacheError::Io(error.to_string()))?;
-        let raw = entry
-            .path()
-            .map_err(|error| CacheError::Io(error.to_string()))?
-            .into_owned();
-        let name = raw.to_string_lossy().to_string();
-        if raw.is_absolute()
-            || raw.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            return Err(CacheError::ZipSlip(name));
-        }
-        let kind = entry.header().entry_type();
-        if kind.is_symlink() || kind.is_hard_link() {
-            return Err(CacheError::IllegalLink(name));
-        }
-        let out = dest.join(&raw);
-        if kind.is_dir() {
-            fs::create_dir_all(&out)?;
-            continue;
-        }
-        if !kind.is_file() {
-            return Err(CacheError::IllegalLink(name));
-        }
-        let parent = out.parent().unwrap_or(dest);
-        fs::create_dir_all(parent)?;
-        let canonical_parent = fs::canonicalize(parent)?;
-        if !canonical_parent.starts_with(canonical_dest) {
-            return Err(CacheError::ZipSlip(name));
-        }
-        let size = entry.size();
-        written = written.saturating_add(size);
-        if declared_uncompressed > 0 && written > declared_uncompressed {
-            return Err(CacheError::OverCapacity(declared_uncompressed));
-        }
-        let mut target = File::create(&out)?;
-        std::io::copy(&mut entry, &mut target)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,23 +283,6 @@ mod tests {
         super::super::manifest::verify_asset_file(&dest, &hash).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), bytes);
         assert!(!partial.exists());
-    }
-
-    #[test]
-    fn zip_slip_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let archive = dir.path().join("bad.zip");
-        {
-            let file = File::create(&archive).unwrap();
-            let mut zip = zip::ZipWriter::new(file);
-            let options = zip::write::SimpleFileOptions::default();
-            zip.start_file("../escape.txt", options).unwrap();
-            std::io::Write::write_all(&mut zip, b"nope").unwrap();
-            zip.finish().unwrap();
-        }
-        let dest = dir.path().join("out");
-        let err = extract_verified_archive(&archive, &dest, 1024).unwrap_err();
-        assert!(matches!(err, CacheError::ZipSlip(_)));
     }
 
     #[test]

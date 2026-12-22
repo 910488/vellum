@@ -14,12 +14,10 @@ Any new `ScreenId` in `src/screens/registry.ts` must add cases covering every ne
 
 | Domain | Surfaces | Lane | Pass bar |
 |---|---|---|---|
-| 全部 Tab | Today、Models、Context、Enhanced、Log、Settings, plus onboarding、對話框、托盤 | desktop | Real Windows UI; cancel / error / save / reload covered per control |
+| 全部 Tab | Today、Models、Log、Settings, plus 對話框、托盤 | desktop | Real Windows UI; cancel / error / save / reload covered per control |
 | 資訊正確性 | model, connection, Runtime, session, usage, log | desktop | UI vs backend / process / real events — not screen vs the same mock; provider-reported vs estimated usage stay distinct |
-| Enhanced Core | read file, edit small function, run tests, continue, cancel | live | Formal desktop + real third-party session; attestation of pinned core |
-| Enhanced 特性 | tool-repeat, context recovery, limited continuation, cancel-priority | offline inject **and** live, reported separately | Unobserved live traits are `NOT_RUN`, never live-PASS |
+| 第三方任務 | read file, edit small function, run tests, continue, cancel | live | Formal desktop + real third-party session |
 | 子代理 | spawn two children, message, wait, resume, close, complete, parent cancel, usage | live | Identity / routing / return / usage neither dropped nor double-counted |
-| 自動審查／Guardian | known defect, clean diff, identity, 429 / timeout / malformed / verify-fail | live + offline inject | Faults must not become a successful empty review |
 | 離線契約 | Official passthrough, cross-provider isolation, streaming, continuation/compaction, error classification | offline | Existing cargo / protocol-replay / app-replay |
 
 Tasks are simple and objectively decidable. Hard coding benchmarks are not the function-verification bar.
@@ -28,11 +26,10 @@ Tasks are simple and objectively decidable. Hard coding benchmarks are not the f
 
 | `automation` | Driver |
 |---|---|
-| `shell` | Existing pnpm / cargo / vellum-eval / enhanced-gate |
+| `shell` | Existing pnpm / cargo / vellum-eval |
 | `desktop-ui` | Windows UI Automation (`scripts/qa/desktop/*.ps1`) |
 | `desktop-ui-manual-checkpoint` | OS / OAuth / tray; screenshot + operator log required |
 | `live-session` | Real model session under the token / time caps |
-| `offline-inject` | Fault or trait coverage inside `vellum-proxy-runtime` tests |
 | `none` | Policy skip (Official live) |
 
 ## First-round reports

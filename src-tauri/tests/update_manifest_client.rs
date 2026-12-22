@@ -26,7 +26,6 @@ fn github_listing_ignores_drafts_and_does_not_use_latest() {
     let releases = parse_github_releases(json).unwrap();
     assert!(releases.iter().any(|release| release.draft));
     assert_eq!(UpdateComponent::Desktop.github_repo(), "910488/vellum");
-    assert_eq!(UpdateComponent::Core.github_repo(), "910488/vellum");
 }
 
 #[test]

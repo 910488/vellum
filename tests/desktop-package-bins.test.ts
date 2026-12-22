@@ -7,10 +7,9 @@ import tauriConfig from "../src-tauri/tauri.conf.json";
 import workspaceToml from "../Cargo.toml?raw";
 
 describe("daily Desktop package", () => {
-  it("does not declare eval, app-server, or gate-child bins", () => {
+  it("does not declare eval or app-server bins", () => {
     expect(desktopToml).not.toMatch(/name = "vellum-eval"/);
     expect(desktopToml).not.toMatch(/name = "vellum-codex-app-server"/);
-    expect(desktopToml).not.toMatch(/name = "vellum-codex-gate-child"/);
     expect(desktopToml).toMatch(/name = "vellum-proxy-desktop"/);
   });
 
@@ -21,20 +20,17 @@ describe("daily Desktop package", () => {
     );
     expect(defaults).not.toMatch("vellum-eval");
     expect(defaults).not.toMatch("vellum-codex-app-server");
-    expect(defaults).not.toMatch("vellum-codex-gate-child");
     expect(workspaceToml).toMatch("crates/vellum-eval");
     expect(workspaceToml).toMatch("crates/vellum-codex-app-server");
-    expect(workspaceToml).toMatch("crates/vellum-codex-gate-child");
   });
 
-  it("keeps full installers bundled and Desktop hot updates free of Core", () => {
+  it("bundles the bridge and the relay in installers and Desktop updates", () => {
     expect(tauriConfig.bundle.resources).toEqual(["binaries/*"]);
 
     expect(hotUpdateConfig.bundle.resources).toEqual([
       "binaries/vellum-codex-app-server*",
       "binaries/vellum-codex-relay*",
     ]);
-    expect(buildSidecar).toMatch(/VELLUM_DESKTOP_HOT_UPDATE/);
     expect(buildSidecar).toMatch(/delete cargoEnvironment\.TAURI_CONFIG/);
 
     const windowsHotUpdate = releaseWorkflow.slice(
@@ -43,10 +39,9 @@ describe("daily Desktop package", () => {
     );
     const macHotUpdate = releaseWorkflow.slice(
       releaseWorkflow.indexOf("  macos-updater:"),
-      releaseWorkflow.indexOf("  core-from-lockfile:"),
+      releaseWorkflow.indexOf("  sign-and-release:"),
     );
     for (const job of [windowsHotUpdate, macHotUpdate]) {
-      expect(job).toMatch(/VELLUM_DESKTOP_HOT_UPDATE/);
       expect(job).toMatch(/tauri\.hot-update\.conf\.json/);
       expect(job).not.toMatch(/build-local-release/);
     }

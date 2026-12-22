@@ -48,12 +48,13 @@ that fakes runtime headers. Attach is
 (`vellum-zcode-desktop` control channel). Desktop UI promotion still needs
 a per-release `cjsSha256` pin.
 
-## Enhanced Codex Runtime
+## Codex Desktop bridge
 
-Third-party Desktop threads bind to a pinned Enhanced Codex execution plane.
-See [Enhanced Codex Runtime MVP](enhanced-runtime-mvp.md). Official OpenAI /
-GPT traffic stays on unmodified Codex. Do not fold these ports into
-`vellum-proxy-runtime`.
+Codex Desktop runs the unmodified Official Codex behind Vellum's App Server
+bridge. The bridge carries Remote Control, backend relay handling and the send
+repair; the provider work for third-party models happens in
+`vellum-proxy-runtime`. See the lifecycle section of
+[protocol-source-of-truth.md](protocol-source-of-truth.md).
 
 Eval reports and qualification runs are kept with their run artifacts, outside
 the repository. They are evidence for the recorded commit and sample only.

@@ -172,7 +172,7 @@ try {
         Start-Process -FilePath $vellumExe
         Start-Sleep -Seconds 8
     }
-    Write-Utf8Json (Join-Path $out "onboarding-launch.json") @{
+    Write-Utf8Json (Join-Path $out "first-launch.json") @{
         exe = $vellumExe
         processes = @(Get-ProcessSnapshot)
         isolatedCodexHome = $codexHome
@@ -180,7 +180,7 @@ try {
     }
 
     if (Test-Path "C:\SandboxKit\desktop\screenshot.ps1") {
-        & "C:\SandboxKit\desktop\screenshot.ps1" -OutFile (Join-Path $out "onboarding.png") -ErrorAction SilentlyContinue
+        & "C:\SandboxKit\desktop\screenshot.ps1" -OutFile (Join-Path $out "first-launch.png") -ErrorAction SilentlyContinue
     }
 
     Write-Heartbeat "store-credentials"

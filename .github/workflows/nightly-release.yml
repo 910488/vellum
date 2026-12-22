@@ -20,10 +20,6 @@ on:
         required: true
         default: codex/dev
         type: string
-      enhanced_core_release:
-        description: "Enhanced Core tag; empty selects its latest published release"
-        required: false
-        type: string
       publish:
         description: Publish signed releases immediately
         required: true
@@ -46,9 +42,7 @@ jobs:
     name: Resolve immutable release inputs
     runs-on: ubuntu-latest
     outputs:
-      core_release: ${{ steps.resolve.outputs.core_release }}
       source_sha: ${{ steps.resolve.outputs.source_sha }}
-      core_tag: ${{ steps.resolve.outputs.core_tag }}
       desktop_tag: ${{ steps.resolve.outputs.desktop_tag }}
       publish: ${{ steps.resolve.outputs.publish }}
     steps:
@@ -57,12 +51,10 @@ jobs:
           ref: ${{ inputs.source_ref || 'codex/dev' }}
       - id: resolve
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           REQUESTED_CHANNEL: ${{ inputs.channel }}
           REQUESTED_VERSION: ${{ inputs.version }}
           REQUESTED_SOURCE_REF: ${{ inputs.source_ref }}
-          REQUESTED_CORE_RELEASE: ${{ inputs.enhanced_core_release }}
           REQUESTED_PUBLISH: ${{ inputs.publish }}
           RUN_NUMBER: ${{ github.run_number }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -71,14 +63,6 @@ jobs:
           SOURCE_SHA="$(git rev-parse HEAD)"
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           SOURCE_REF="${REQUESTED_SOURCE_REF:-codex/dev}"
-          CORE_RELEASE="$REQUESTED_CORE_RELEASE"
-          if [ -z "$CORE_RELEASE" ]; then
-            CORE_RELEASE="$(gh api repos/910488/enhanced-codex-core/releases/latest --jq .tag_name)"
-          fi
-          if ! [[ "$CORE_RELEASE" =~ ^vellum-core-[0-9a-f]{40}$ ]]; then
-            echo "Enhanced Core release is not commit-addressed: $CORE_RELEASE" >&2
-            exit 1
-          fi
 
           BASE_VERSION="$(node -p "require('./package.json').version.split('-')[0]")"
           IFS=. read -r MAJOR MINOR PATCH <<< "$BASE_VERSION"
@@ -108,39 +92,22 @@ jobs:
             exit 1
           fi
           {
-            echo "core_release=$CORE_RELEASE"
             echo "source_sha=$SOURCE_SHA"
-            echo "core_tag=core-v$VERSION"
             echo "desktop_tag=desktop-v$VERSION"
             echo "publish=$PUBLISH"
           } >> "$GITHUB_OUTPUT"
-          printf 'source: %s\ncore: %s\ncore update: %s\ndesktop: %s\npublish: %s\n' \
-            "$SOURCE_SHA" "$CORE_RELEASE" "core-v$VERSION" "desktop-v$VERSION" "$PUBLISH" >> "$GITHUB_STEP_SUMMARY"
-
-  core-update:
-    name: Publish Enhanced Core hot update
-    needs: resolve
-    uses: ./.github/workflows/release.yml
-    permissions:
-      contents: write
-    with:
-      tag: ${{ needs.resolve.outputs.core_tag }}
-      source_ref: ${{ needs.resolve.outputs.source_sha }}
-      enhanced_core_release: ${{ needs.resolve.outputs.core_release }}
-      publish: ${{ needs.resolve.outputs.publish == 'true' }}
-    secrets: inherit
+          printf 'source: %s\ndesktop: %s\npublish: %s\n' \
+            "$SOURCE_SHA" "desktop-v$VERSION" "$PUBLISH" >> "$GITHUB_STEP_SUMMARY"
 
   desktop:
-    name: Publish Desktop with the same core embedded
-    needs: [resolve, core-update]
+    name: Publish Desktop
+    needs: resolve
     uses: ./.github/workflows/release.yml
     permissions:
       contents: write
     with:
       tag: ${{ needs.resolve.outputs.desktop_tag }}
       source_ref: ${{ needs.resolve.outputs.source_sha }}
-      enhanced_core_release: ${{ needs.resolve.outputs.core_release }}
-      enhanced_core_lock: ${{ needs.core-update.outputs.enhanced_core_lock }}
       publish: ${{ needs.resolve.outputs.publish == 'true' }}
       release_notes: ${{ inputs.release_notes }}
     secrets: inherit

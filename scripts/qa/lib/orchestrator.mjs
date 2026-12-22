@@ -34,26 +34,13 @@ export function candidateLiveOutcome(caseId, route) {
   return {
     verdict: "NOT_RUN",
     reason: "case-driver-unavailable",
-    detail: `candidate provider gate passed for ${route}, but it does not drive ${caseId}; no case-specific Enhanced/Desktop/Subagent/Guardian evidence was produced`,
+    detail: `candidate provider gate passed for ${route}, but it does not drive ${caseId}; no case-specific Desktop/Subagent evidence was produced`,
   };
 }
 
 export function casesForLane(lane) {
   if (lane === "all") return CASES.filter((item) => LANE_ORDER.includes(item.lane));
   return CASES.filter((item) => item.lane === lane);
-}
-
-/** Coverage alias for offline inject cases. Must be JSON: evidence files end in .json. */
-export function offlineInjectCoverageEvidence(runtimeVerdict, replayVerdict, caseId) {
-  return `${JSON.stringify(
-    {
-      cargoProxyRuntime: runtimeVerdict ?? null,
-      protocolReplay: replayVerdict ?? null,
-      case: caseId,
-    },
-    null,
-    2,
-  )}\n`;
 }
 
 export function casesForLaneExpanded(lane) {
@@ -101,16 +88,6 @@ async function runShellCase(ctx, matrixCase, argv, logRel) {
         throw error;
       }
       if (result.code !== 0) {
-        const statusRead =
-          matrixCase.id === "offline.enhanced-gate-status" &&
-          /Enhanced Runtime is (not ready|ready)/i.test(log);
-        if (statusRead) {
-          return {
-            verdict: "PASS",
-            detail: `status command ran (exit ${result.code}); ${log.trim().split(/\r?\n/).at(-1)}`,
-            command: argv.join(" "),
-          };
-        }
         return {
           verdict: "FAIL",
           reason: "error",
@@ -166,41 +143,6 @@ async function runOffline(ctx) {
           };
         }
         return { verdict: "PASS", detail: `covered by ${sources.join(", ")}` };
-      },
-    });
-    records.push(record);
-  }
-
-  const traitOffline = CASES.filter(
-    (item) =>
-      item.lane === "offline" &&
-      (item.domain === "enhanced-traits" ||
-        (item.domain === "guardian-review" && item.automation === "offline-inject")),
-  );
-  const runtime = byId["offline.cargo-proxy-runtime"];
-  const replay = byId["offline.protocol-replay"];
-  for (const matrixCase of traitOffline) {
-    const record = await executePreparedCase(ctx, {
-      ...matrixCase,
-      evidence: matrixCase.evidence,
-      commandLog: "offline.cargo-proxy-runtime + offline.protocol-replay",
-      async run({ evidenceDir }) {
-        writeLog(
-          evidenceDir,
-          matrixCase.evidence[0],
-          offlineInjectCoverageEvidence(runtime?.verdict, replay?.verdict, matrixCase.id),
-        );
-        if (runtime?.verdict !== "PASS") {
-          return {
-            verdict: "FAIL",
-            reason: "error",
-            detail: "vellum-proxy-runtime lib tests failed; offline inject coverage missing",
-          };
-        }
-        return {
-          verdict: "PASS",
-          detail: "offline inject covered by vellum-proxy-runtime --lib (and protocol-replay when present)",
-        };
       },
     });
     records.push(record);
@@ -604,7 +546,6 @@ export async function runQa({
               expectedCommit: ctx.installerIdentity.expectedCommit,
               version: ctx.installerIdentity.version,
               sidecar: ctx.installerIdentity.sidecar,
-              enhancedCore: ctx.installerIdentity.enhancedCore,
               developmentLabel: ctx.installerIdentity.developmentLabel,
             },
           }

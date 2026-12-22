@@ -1,9 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
 export function sha256File(filePath) {
   const hash = createHash("sha256");
@@ -83,8 +80,6 @@ export function resolveInstaller(buildInfoPath) {
     executableSha256 = actualExe;
   }
 
-  const enhancedCore = verifyEnhancedCore(info, executable);
-
   const releaseKind = info.releaseKind ?? (info.mainRelease ? "main" : "development");
   const development = releaseKind !== "main" || info.mainRelease === false || info.clean === false;
   return {
@@ -99,8 +94,6 @@ export function resolveInstaller(buildInfoPath) {
     development,
     developmentLabel: development ? "development candidate" : "main release",
     sidecar: executableSha256,
-    enhancedCore: enhancedCore.sha256,
-    enhancedCoreVerified: enhancedCore.verified,
     builtAt: info.builtAt ?? null,
     size: statSync(installer).size,
   };
@@ -129,32 +122,6 @@ function verifyFileSha(filePath, expected, code) {
     throw error;
   }
   return actual;
-}
-
-function verifyEnhancedCore(info, executable) {
-  const lockPath = path.join(REPO_ROOT, "enhanced-runtime.lock.json");
-  let pin = normalizeSha(info.enhancedCoreSha256);
-  if (!pin && existsSync(lockPath)) {
-    try {
-      const lock = JSON.parse(readFileSync(lockPath, "utf8").replace(/^\uFEFF/, ""));
-      pin = normalizeSha(lock?.artifacts?.["x86_64-pc-windows-msvc"]?.artifactSha256);
-    } catch {
-      pin = "";
-    }
-  }
-  const candidates = [];
-  if (executable) candidates.push(path.join(path.dirname(executable), "binaries", "vellum-enhanced-codex.exe"));
-  if (info.artifactDir) {
-    candidates.push(
-      path.join(info.artifactDir, "target", "release", "binaries", "vellum-enhanced-codex.exe"),
-    );
-  }
-  const found = candidates.find((item) => existsSync(item));
-  if (!found) {
-    return { sha256: pin || null, verified: false };
-  }
-  if (pin) verifyFileSha(found, pin, "INSTALLER_ENHANCED_CORE_SHA_MISMATCH");
-  return { sha256: sha256File(found), verified: true, path: found };
 }
 
 /** Explicitly refuse mtime-based installer selection. */

@@ -1,9 +1,8 @@
 //! Keeps the bridge's children from outliving it.
 //!
 //! Codex Desktop restarts its App Server by killing the bridge, not by closing
-//! stdin, so the bridge's own cleanup never runs. On macOS the Official and
-//! Enhanced cores were then reparented to launchd and kept holding thread
-//! writer locks, and Desktop showed the thread as "open in another app".
+//! stdin, so the bridge's own cleanup never runs. On macOS the Codex
+//! core was then reparented to launchd and kept holding thread writer locks, and Desktop showed the thread as "open in another app".
 //!
 //! Windows: the bridge joins a kill-on-close Job Object, so every descendant
 //! dies with it however it ends. Unix: each child leads its own process group,
