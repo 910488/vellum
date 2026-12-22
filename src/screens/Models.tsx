@@ -1412,7 +1412,7 @@ export function Models({
     // protocol-unsupported) model.
     const [primary] = offered;
     if (!primary || !primary.wire) {
-      throw new Error(t("onboarding.connect.codexToolProtocolUnavailable"));
+      throw new Error(t("models.ui.errors.toolProtocolUnavailable"));
     }
     setRoutes(
       await api.createRoute(

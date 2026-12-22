@@ -1,38 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, recordInvokeResult } from "@/lib/api";
-import {
-  buildOnboardingConnections,
-  codexCompatibleProbeModels,
-  markOnboardingCompleted,
-  shouldShowOnboarding,
-} from "@/lib/onboarding";
 import { EMPTY_STATUS, attention, type SystemStatus } from "@/lib/status";
 import { Rail } from "@/components/Rail";
 import { StatusBar } from "@/components/StatusBar";
 import { UpdatePanel } from "@/components/UpdateCards";
 import { Log } from "@/screens/Log";
 import { Models } from "@/screens/Models";
-import {
-  Onboarding,
-  type ConnectKind,
-  type CustomEndpointDraft,
-  type OnboardingConnection,
-} from "@/screens/Onboarding";
 import { Settings } from "@/screens/Settings";
 import { Today } from "@/screens/Today";
 import { accessibleScreen, SCREENS, type ScreenId } from "@/screens/registry";
 import { shouldApplyProxyLifecycle } from "@/lib/proxyLifecycle";
 import { isUserPresent, onPresenceChange } from "@/lib/presence";
 import type { ProxyStatus } from "@/types";
-
-function emptyOnboardingConnections(): Record<ConnectKind, OnboardingConnection> {
-  return {
-    chatgpt: { accounts: [], pending: null },
-    grok: { accounts: [], pending: null },
-    custom: { accounts: [], pending: null },
-  };
-}
 
 const MAX_WARM_SCREENS = 3;
 
@@ -57,17 +37,6 @@ export function App() {
   const statusLoadGeneration = useRef(0);
   const refreshInFlight = useRef<Promise<void> | null>(null);
   const pageRefreshWaiter = useRef<{ version: number; resolve: () => void } | null>(null);
-  const [onboardingComplete, setOnboardingComplete] = useState(
-    () => !shouldShowOnboarding(window.localStorage),
-  );
-  const [onboardingStep, setOnboardingStep] = useState(0);
-  const [onboardingConnections, setOnboardingConnections] = useState(emptyOnboardingConnections);
-  const [onboardingBusy, setOnboardingBusy] = useState<ConnectKind | null>(null);
-  const [onboardingError, setOnboardingError] = useState<string | null>(null);
-  const [onboardingProxyBusy, setOnboardingProxyBusy] = useState(false);
-  const oauthPollGeneration = useRef(0);
-  const grokPollGeneration = useRef(0);
-  const grokLoginId = useRef<string | null>(null);
 
   const navigate = useCallback((requested: ScreenId) => {
     const next = accessibleScreen(requested);
@@ -98,182 +67,6 @@ export function App() {
       );
     });
   }, [screen]);
-
-  const reloadOnboardingConnections = useCallback(async () => {
-    const statusGeneration = ++statusLoadGeneration.current;
-    const [routesResult, oauthResult, grokResult, proxyResult] = await Promise.allSettled([
-      api.listRoutes(),
-      api.getCodexOAuthStatus(),
-      api.getGrokAccountStatus(),
-      api.getProxyStatus(),
-    ]);
-    const routes = routesResult.status === "fulfilled" ? routesResult.value : [];
-    const oauth = oauthResult.status === "fulfilled" ? oauthResult.value : null;
-    const grok = grokResult.status === "fulfilled" ? grokResult.value : null;
-    const next = buildOnboardingConnections(
-      routes,
-      oauth,
-      grok,
-      t("onboarding.connect.grokUnavailable"),
-    );
-    setOnboardingConnections((current) => ({
-      chatgpt: { ...next.chatgpt, pending: current.chatgpt.pending },
-      grok: { ...next.grok, pending: current.grok.pending },
-      custom: next.custom,
-    }));
-    if (
-      proxyResult.status === "fulfilled" &&
-      statusGeneration === statusLoadGeneration.current
-    ) {
-      setStatus((current) => ({ ...current, proxy: proxyResult.value }));
-    }
-  }, [t]);
-
-  useEffect(() => {
-    if (onboardingComplete) return;
-    void reloadOnboardingConnections();
-    return () => {
-      oauthPollGeneration.current += 1;
-      grokPollGeneration.current += 1;
-    };
-  }, [onboardingComplete, reloadOnboardingConnections]);
-
-  const connectOnboardingProvider = useCallback(async (kind: ConnectKind) => {
-    if (kind === "custom") return;
-    setOnboardingBusy(kind);
-    setOnboardingError(null);
-    if (kind === "chatgpt") {
-      const generation = ++oauthPollGeneration.current;
-      try {
-        const login = await api.startCodexOAuthLogin();
-        setOnboardingConnections((current) => ({
-          ...current,
-          chatgpt: {
-            ...current.chatgpt,
-            pending: { code: login.userCode, uri: login.verificationUri },
-          },
-        }));
-        const deadline = Date.now() + login.expiresIn * 1000;
-        while (generation === oauthPollGeneration.current && Date.now() < deadline) {
-          await new Promise((resolve) => window.setTimeout(resolve, login.interval * 1000));
-          if (generation !== oauthPollGeneration.current) return;
-          if (await api.pollCodexOAuthLogin(login.deviceCode)) {
-            setOnboardingConnections((current) => ({
-              ...current,
-              chatgpt: { ...current.chatgpt, pending: null },
-            }));
-            await reloadOnboardingConnections();
-            return;
-          }
-        }
-        throw new Error(t("models.ui.errors.oauthExpired"));
-      } catch (cause) {
-        if (generation === oauthPollGeneration.current) setOnboardingError(String(cause));
-      } finally {
-        if (generation === oauthPollGeneration.current) setOnboardingBusy(null);
-      }
-      return;
-    }
-
-    const generation = ++grokPollGeneration.current;
-    try {
-      let login = await api.startGrokAccountLogin();
-      grokLoginId.current = login.loginId;
-      while (generation === grokPollGeneration.current && login.state === "waiting") {
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
-        if (generation !== grokPollGeneration.current) return;
-        login = await api.pollGrokAccountLogin(login.loginId);
-      }
-      if (login.state !== "complete") {
-        throw new Error(login.error ?? t("models.ui.grok.loginIncomplete"));
-      }
-      await reloadOnboardingConnections();
-    } catch (cause) {
-      if (generation === grokPollGeneration.current) setOnboardingError(String(cause));
-    } finally {
-      grokLoginId.current = null;
-      if (generation === grokPollGeneration.current) setOnboardingBusy(null);
-    }
-  }, [reloadOnboardingConnections, t]);
-
-  const cancelOnboardingProvider = useCallback(async (kind: ConnectKind) => {
-    setOnboardingError(null);
-    if (kind === "chatgpt") {
-      oauthPollGeneration.current += 1;
-      setOnboardingConnections((current) => ({
-        ...current,
-        chatgpt: { ...current.chatgpt, pending: null },
-      }));
-      setOnboardingBusy(null);
-      return;
-    }
-    if (kind === "grok") {
-      grokPollGeneration.current += 1;
-      const loginId = grokLoginId.current;
-      grokLoginId.current = null;
-      if (loginId) await api.cancelGrokAccountLogin(loginId).catch(() => undefined);
-      setOnboardingBusy(null);
-    }
-  }, []);
-
-  const addOnboardingCustomProvider = useCallback(async (draft: CustomEndpointDraft) => {
-    setOnboardingBusy("custom");
-    setOnboardingError(null);
-    try {
-      const result = await api.probeEndpoint(draft.baseUrl, draft.apiKey.trim() || undefined);
-      if (!result.reachable) throw new Error(t("models.ui.errors.probeFailed", { detail: draft.baseUrl }));
-      const compatible = codexCompatibleProbeModels(result);
-      const selected = compatible.map((capability) => capability.model);
-      const model = selected[0] ?? result.models[0];
-      const wire = compatible[0]?.wire ?? result.wire;
-      if (!model) throw new Error(t("models.ui.errors.modelRequired"));
-      if (!wire || !selected.length) {
-        throw new Error(t("onboarding.connect.codexToolProtocolUnavailable"));
-      }
-      await api.createRoute(
-        draft.name,
-        draft.baseUrl,
-        model,
-        wire,
-        result.streaming,
-        result.reasoning,
-        result.serverSideResume,
-        draft.apiKey.trim() || undefined,
-        "openAiCompatible",
-        result.models,
-        selected,
-        result.contextWindow,
-        result.modelCapabilities,
-      );
-      await reloadOnboardingConnections();
-    } catch (cause) {
-      setOnboardingError(String(cause));
-    } finally {
-      setOnboardingBusy(null);
-    }
-  }, [reloadOnboardingConnections, t]);
-
-  const startOnboardingProxy = useCallback(async () => {
-    setOnboardingProxyBusy(true);
-    setOnboardingError(null);
-    try {
-      const proxy = await api.startProxy();
-      // Invalidate an initial/background status read that may have started
-      // before the proxy transition. Otherwise its stale `running: false`
-      // result can repaint the final onboarding step after a successful start.
-      statusLoadGeneration.current += 1;
-      setStatus((current) => ({ ...current, proxy }));
-    } catch (cause) {
-      setOnboardingError(String(cause));
-    } finally {
-      setOnboardingProxyBusy(false);
-    }
-  }, []);
-
-  const finishOnboarding = useCallback(() => {
-    markOnboardingCompleted(window.localStorage);
-    setOnboardingComplete(true);
-  }, []);
 
   const refresh = useCallback(async (force = false, manageSpinner = true) => {
     if (!force && refreshInFlight.current) {
@@ -429,25 +222,6 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [navigate]);
-
-  if (!onboardingComplete) {
-    return (
-      <Onboarding
-        step={onboardingStep}
-        onStep={(next) => setOnboardingStep(Math.max(0, Math.min(4, next)))}
-        connections={onboardingConnections}
-        busy={onboardingBusy}
-        error={onboardingError}
-        proxyRunning={status.proxy?.running ?? false}
-        proxyBusy={onboardingProxyBusy}
-        onConnect={(kind) => void connectOnboardingProvider(kind)}
-        onCancelConnect={(kind) => void cancelOnboardingProvider(kind)}
-        onAddCustom={(draft) => void addOnboardingCustomProvider(draft)}
-        onStartProxy={() => void startOnboardingProxy()}
-        onFinish={finishOnboarding}
-      />
-    );
-  }
 
   return (
     <>

@@ -480,10 +480,8 @@ export function resetCredits(accountId: string): CodexResetCredits {
 /**
  * 預覽台的 ChatGPT 登入狀態。
  *
- * 預設是「還沒登入」，因為 onboarding 的三條路都要從那裡開始看。想看已登
- * 入之後的樣子（Reset 到期清單就長在那裡），在網址後面加 `?accounts=1`。
- * 用旗標而不是直接把預設改成已登入：改掉預設等於把 onboarding 的預覽台
- * 弄壞，而那個壞法不會有人發現，只會在某天覺得「怎麼看不到登入那一步」。
+ * 預設是「還沒登入」，登入那一步要從那裡開始看。想看已登入之後的樣子
+ * （Reset 到期清單就長在那裡），在網址後面加 `?accounts=1`。
  */
 export function codexOAuthStatus(): CodexOAuthStatus {
   const wantsAccounts =
