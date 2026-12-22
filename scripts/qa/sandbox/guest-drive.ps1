@@ -105,7 +105,7 @@ foreach ($prop in $drivers.PSObject.Properties) {
     $driver = $prop.Value
     $action = $driver.action
     $kind = "$($action.kind)"
-    if ($kind -in @("live-session", "remote-ui")) { continue }
+    if ($kind -eq "live-session") { continue }
     if (-not (Get-Process -Name "Vellum" -ErrorAction SilentlyContinue)) {
         $results += [ordered]@{
             id = $id

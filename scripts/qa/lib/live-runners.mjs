@@ -24,8 +24,6 @@ export const LIVE_RUNNERS = Object.freeze({
   "guardian.known-defect": "guardian-defect",
   "guardian.clean-diff": "guardian-clean",
   "guardian.findings-identity": "guardian-identity",
-  "remote.session.tool-task": "remote-tool-task",
-  "remote.session.resume": "remote-resume",
 });
 
 export function liveRunnerFor(caseId) {

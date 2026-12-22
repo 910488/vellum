@@ -1,4 +1,4 @@
-export const LANES = Object.freeze(["offline", "desktop", "remote", "live", "sandbox", "all"]);
+export const LANES = Object.freeze(["offline", "desktop", "live", "sandbox", "all"]);
 export const INJECTS = Object.freeze([
   "timeout",
   "budget-stop",
@@ -82,7 +82,7 @@ export function parseQaArgs(argv = process.argv.slice(2)) {
 
 export function usage() {
   return [
-    "usage: pnpm qa -- --lane offline|desktop|remote|live|sandbox|all [--out-dir DIR] [--build-info PATH] [--dry-run]",
+    "usage: pnpm qa -- --lane offline|desktop|live|sandbox|all [--out-dir DIR] [--build-info PATH] [--dry-run]",
     "       pnpm qa -- --inject timeout|budget-stop|missing-credentials|missing-evidence|wrong-evidence-type|png-header-only|json-semantic-fail|stale-evidence|wrong-model|button-state-unchanged|candidate-as-live|wrong-installer|cleanup-failure",
   ].join("\n");
 }

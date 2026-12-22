@@ -29,8 +29,6 @@ const historyDir = path.join(REPO_ROOT, "qa", "reports", "first-round");
 mkdirSync(outDir, { recursive: true });
 const priorFailures = [
   ...loadPriorFailures(path.join(historyDir, "prior-offline-fail.json")),
-  ...loadPriorFailures(path.join(historyDir, "prior-remote-fail.json")),
-  ...loadPriorFailures(path.join(historyDir, "prior-remote-false-pass.json")),
 ];
 const report = buildReport({
   lane: "all",

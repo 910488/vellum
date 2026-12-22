@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unified Vellum QA entry: pnpm qa -- --lane offline|desktop|remote|live|all
+ * Unified Vellum QA entry: pnpm qa -- --lane offline|desktop|live|all
  */
 import { mkdirSync } from "node:fs";
 import path from "node:path";
