@@ -430,11 +430,6 @@ function ActWhat() {
         <dd>
           {t("onboarding.what.noTruncateBody")}
         </dd>
-
-        <dt>{t("onboarding.what.reviewTitle")}</dt>
-        <dd>
-          {t("onboarding.what.reviewBody")}
-        </dd>
       </dl>
 
       {/* 第一個障礙不是功能，是信任 —— 一個攔下你全部對話的東西。
@@ -731,17 +726,12 @@ function CustomForm({
 /* ============================================================
    第三幕 —— 這些已經開著
    ------------------------------------------------------------
-   詞條，不是編號清單。01/02/03 假裝這四件事有先後，但它們沒有 ——
-   它們是四個同時成立的事實。術語吊在頁邊，釋義接在後面，
+   詞條，不是編號清單。01/02/03 假裝這些事有先後，但它們沒有 ——
+   它們是同時成立的事實。術語吊在頁邊，釋義接在後面，
    末尾用一個小記號標「之後在哪一頁調」，像手稿的出處註。
    ============================================================ */
 
 const GLOSSARY = [
-  {
-    termKey: "onboarding.features.reviewTerm",
-    whereKey: "onboarding.features.settingsPage",
-    bodyKey: "onboarding.features.reviewBody",
-  },
   {
     termKey: "onboarding.features.resetTerm",
     whereKey: "onboarding.features.modelsPage",
@@ -837,7 +827,6 @@ function ActLaunch({
             {t("onboarding.launch.howToStartValue")}
           </Row>
           <Row label={t("onboarding.launch.howToStop")}>{t("onboarding.launch.howToStopValue")}</Row>
-          <Row label={t("onboarding.launch.reopenGuide")}>{t("onboarding.launch.reopenGuideValue")}</Row>
         </Rows>
       </div>
     </>

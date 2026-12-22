@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { api, recordInvokeResult, type RemoteSidebarMode } from "@/lib/api";
+import { api, recordInvokeResult } from "@/lib/api";
 import {
   buildOnboardingConnections,
   codexCompatibleProbeModels,
@@ -8,16 +8,11 @@ import {
   shouldShowOnboarding,
 } from "@/lib/onboarding";
 import { EMPTY_STATUS, attention, type SystemStatus } from "@/lib/status";
-import { Btn, Notice } from "@/components/ui";
 import { Rail } from "@/components/Rail";
 import { StatusBar } from "@/components/StatusBar";
 import { UpdatePanel } from "@/components/UpdateCards";
-import { Context } from "@/screens/Context";
 import { Log } from "@/screens/Log";
 import { Models } from "@/screens/Models";
-import { Remote } from "@/screens/Remote";
-import { HandoffNotifications } from "@/components/HandoffNotifications";
-import { requestHandoffReview } from "@/lib/handoffNavigation";
 import {
   Onboarding,
   type ConnectKind,
@@ -26,9 +21,7 @@ import {
 } from "@/screens/Onboarding";
 import { Settings } from "@/screens/Settings";
 import { Today } from "@/screens/Today";
-import { EnhancedCore } from "@/screens/EnhancedCore";
-import { accessibleScreen, visibleScreens, type ScreenId } from "@/screens/registry";
-import { noticeText } from "@/lib/notice";
+import { accessibleScreen, SCREENS, type ScreenId } from "@/screens/registry";
 import { shouldApplyProxyLifecycle } from "@/lib/proxyLifecycle";
 import { isUserPresent, onPresenceChange } from "@/lib/presence";
 import type { ProxyStatus } from "@/types";
@@ -52,12 +45,9 @@ const MAX_WARM_SCREENS = 3;
 export function App() {
   const { t } = useTranslation();
   const [screen, setScreen] = useState<ScreenId>("today");
-  const [remoteVisible, setRemoteVisible] = useState(false);
-  const [remoteSidebarMode, setRemoteSidebarMode] = useState<RemoteSidebarMode>("auto");
   const [mountedScreens, setMountedScreens] = useState<Set<ScreenId>>(
     () => new Set<ScreenId>(["today"]),
   );
-  const [dismissedAlerts, setDismissedAlerts] = useState<string[]>([]);
   const [status, setStatus] = useState<SystemStatus>(EMPTY_STATUS);
   const [refreshing, setRefreshing] = useState(false);
   const [updatesOpen, setUpdatesOpen] = useState(false);
@@ -80,7 +70,7 @@ export function App() {
   const grokLoginId = useRef<string | null>(null);
 
   const navigate = useCallback((requested: ScreenId) => {
-    const next = accessibleScreen(requested, remoteVisible);
+    const next = accessibleScreen(requested);
     if (next === screen) return;
     const startedAt = performance.now();
     setMountedScreens((current) => {
@@ -107,32 +97,7 @@ export function App() {
         performance.now() - startedAt,
       );
     });
-  }, [screen, remoteVisible]);
-
-  useEffect(() => {
-    if (remoteVisible) return;
-    if (screen === "remote") navigate("today");
-    setMountedScreens((current) => {
-      if (!current.has("remote")) return current;
-      const next = new Set(current); next.delete("remote"); return next;
-    });
-  }, [remoteVisible, screen, navigate]);
-
-  useEffect(() => {
-    let active = true;
-    const refreshFlags = () => {
-      void api.getRemoteManagerFeatureFlags().then((flags) => {
-        if (!active) return;
-        setRemoteVisible(Boolean(flags.showInSidebar));
-        setRemoteSidebarMode(flags.sidebarMode ?? "auto");
-      }).catch(() => {});
-    };
-    refreshFlags();
-    const timer = window.setInterval(() => { if (isUserPresent()) refreshFlags(); }, 5000);
-    const stopPresence = onPresenceChange((present) => { if (present) refreshFlags(); });
-    window.addEventListener("vellum:remote-sidebar-changed", refreshFlags);
-    return () => { active = false; window.clearInterval(timer); stopPresence(); window.removeEventListener("vellum:remote-sidebar-changed", refreshFlags); };
-  }, []);
+  }, [screen]);
 
   const reloadOnboardingConnections = useCallback(async () => {
     const statusGeneration = ++statusLoadGeneration.current;
@@ -318,8 +283,7 @@ export function App() {
     if (manageSpinner) setRefreshing(true);
     const work = (async () => {
       try {
-        /* 每一項到了就先畫：第一次開啟時 Enhanced 狀態要雜湊數百 MB 的 core，
-           現況頁不該為了這個空白。 */
+        /* 每一項到了就先畫：總覽要問上游，現況頁不該為了最慢的那一項空白。 */
         const land = <K extends keyof SystemStatus>(key: K, read: Promise<SystemStatus[K]>) =>
           read.then((value) => {
             if (statusGeneration === statusLoadGeneration.current) {
@@ -329,7 +293,7 @@ export function App() {
         const results = await Promise.allSettled([
           land("proxy", api.getProxyStatus()),
           land("runtime", api.getRuntimeStatus()),
-          land("enhancedRuntime", api.getEnhancedDesktopRuntimeStatus()),
+          land("bridge", api.getDesktopBridgeStatus()),
           land("overview", api.getOverview(force)),
           land("updates", api.getUpdateStatus()),
         ]);
@@ -420,8 +384,8 @@ export function App() {
     };
   }, [refresh]);
 
-  const updateInProgress = [status.updates?.desktop.phase, status.updates?.core.phase]
-    .some((phase) => phase && ["downloading", "verifying", "applying", "validating"].includes(phase));
+  const updateInProgress = ["downloading", "verifying", "applying", "validating"]
+    .includes(status.updates?.desktop.phase ?? "");
   useEffect(() => {
     if (updatesOpen || !updateInProgress) return;
     let active = true;
@@ -435,8 +399,7 @@ export function App() {
       } finally { polling = false; }
     };
     // Keep an in-flight progress ring current when the panel is closed.
-    // Idle status uses the normal refresh; avoid continuously verifying the
-    // installed core tree just to poll an idle update indicator.
+    // Idle status uses the normal refresh.
     const timer = window.setInterval(() => { void poll().catch(() => {}); }, 1000);
     return () => { active = false; window.clearInterval(timer); };
   }, [updatesOpen, updateInProgress]);
@@ -458,14 +421,14 @@ export function App() {
       if (!event.ctrlKey && !event.metaKey) return;
       const index = Number(event.key) - 1;
       if (!Number.isInteger(index)) return;
-      const target = visibleScreens(remoteVisible)[index];
+      const target = SCREENS[index];
       if (!target) return;
       event.preventDefault();
       navigate(target.id);
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [navigate, remoteVisible]);
+  }, [navigate]);
 
   if (!onboardingComplete) {
     return (
@@ -485,31 +448,6 @@ export function App() {
       />
     );
   }
-
-  /**
-   * 接管失敗要當著使用者的面講一次。
-   *
-   * 這些通知本來只長在設定頁裡。但接管是在**按下 Proxy 的那一刻**發生的，
-   * 而按完之後沒有人會特地走去設定頁看它成功了沒 —— 於是失敗的那一次就
-   * 安安靜靜地過去了，Codex 照常回話，只是回話的是原生 Codex。整件事最
-   * 糟的地方不是失敗，是失敗跟成功長得一模一樣。
-   *
-   * 不阻塞：它不是 modal，不搶焦點，不擋任何操作。Proxy 已經在跑了，
-   * 第三方對話也還是通的 —— 只是走原生 Codex。把它做成必須先關掉才能繼續
-   * 的東西，等於為一件「降級但可用」的事付出「完全不能用」的代價。
-   *
-   * key 帶上 detail：同一種失敗換了原因就是新的一件事，該再講一次。關掉的
-   * 是「這一次這個原因」，不是「這類訊息」。
-   */
-  const armingAlerts = (status.runtime?.liveApplied ?? []).filter((notice) =>
-    notice.code === "enhancedDesktopRuntimeNotArmed" ||
-    notice.code === "enhancedDesktopBridgeNotObserved",
-  );
-  const alertKey = (notice: (typeof armingAlerts)[number]) =>
-    `${notice.code}:${JSON.stringify(notice.params ?? {})}`;
-  const liveAlerts = armingAlerts.filter(
-    (notice) => !dismissedAlerts.includes(alertKey(notice)),
-  );
 
   return (
     <>
@@ -539,19 +477,12 @@ export function App() {
           onOpenUpdates={() => setUpdatesOpen(true)}
           attention={attention(status)}
           updateAttention={(status.updates?.attention ?? "none") !== "none"}
-          remoteVisible={remoteVisible}
         />
 
         <main className="canvas">
-          <HandoffNotifications onReview={(host, id) => {
-            requestHandoffReview(host, id);
-            navigate("remote");
-          }} />
-          {mountedScreens.has("enhanced") ? <div className="screen-slot" hidden={screen !== "enhanced"}><EnhancedCore status={status.enhancedRuntime ?? null} refreshVersion={refreshVersions.enhanced ?? 0} onRefreshComplete={pageRefreshComplete} onOpenUpdates={() => setUpdatesOpen(true)} /></div> : null}
           {mountedScreens.has("today") ? (
             <div className="screen-slot" hidden={screen !== "today"}>
             <Today
-              enhancedRuntime={status.enhancedRuntime ?? null}
               proxy={status.proxy}
               overview={status.overview}
               onNavigate={navigate}
@@ -573,24 +504,6 @@ export function App() {
             />
             </div>
           ) : null}
-          {mountedScreens.has("context") ? (
-            <div className="screen-slot" hidden={screen !== "context"}>
-            <Context
-              refreshVersion={refreshVersions.context ?? 0}
-              onRefreshComplete={pageRefreshComplete}
-              active={screen === "context"}
-            />
-            </div>
-          ) : null}
-          {remoteVisible && mountedScreens.has("remote") ? (
-            <div className="screen-slot" hidden={screen !== "remote"}>
-            <Remote
-              refreshVersion={refreshVersions.remote ?? 0}
-              onRefreshComplete={pageRefreshComplete}
-              active={screen === "remote"}
-            />
-            </div>
-          ) : null}
           {mountedScreens.has("log") ? (
             <div className="screen-slot" hidden={screen !== "log"}>
             <Log
@@ -604,21 +517,8 @@ export function App() {
             <div className="screen-slot" hidden={screen !== "settings"}>
             <Settings
               onChanged={() => void refresh()}
-              onOpenOnboarding={() => {
-                setOnboardingStep(0);
-                setOnboardingError(null);
-                setOnboardingComplete(false);
-              }}
               refreshVersion={refreshVersions.settings ?? 0}
               onRefreshComplete={pageRefreshComplete}
-              active={screen === "settings"}
-              remoteSidebarMode={remoteSidebarMode}
-              onRemoteSidebarMode={(mode) => {
-                void api.setRemoteSidebarMode(mode).then((flags) => {
-                  setRemoteVisible(flags.showInSidebar);
-                  setRemoteSidebarMode(flags.sidebarMode);
-                }).catch(() => setRefreshError(t("common.saveFailed")));
-              }}
             />
             </div>
           ) : null}
@@ -629,36 +529,7 @@ export function App() {
           snapshot={status.updates ?? null}
           onChanged={(updates) => setStatus((current) => ({ ...current, updates }))}
           onClose={() => setUpdatesOpen(false)}
-          onOpenHosts={() => {
-            setUpdatesOpen(false);
-            navigate(remoteVisible ? "remote" : "settings");
-          }}
         />
-
-        {liveAlerts.length ? (
-          <div className="alerts" role="region" aria-label={t("runtime.alerts.label")}>
-            {liveAlerts.map((notice) => (
-              <Notice
-                key={alertKey(notice)}
-                tone="warn"
-                acts={
-                  <>
-                    <Btn
-                      soft
-                      onClick={() =>
-                        setDismissedAlerts((current) => [...current, alertKey(notice)])
-                      }
-                    >
-                      {t("common.dismiss")}
-                    </Btn>
-                  </>
-                }
-              >
-                {noticeText(notice, t)}
-              </Notice>
-            ))}
-          </div>
-        ) : null}
       </div>
     </>
   );

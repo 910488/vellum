@@ -7,7 +7,7 @@ import { UpdateIndicator } from "@/components/UpdateIndicator";
 import { Rail } from "@/components/Rail";
 import { api } from "@/lib/api";
 import { attention, headline, type SystemStatus } from "@/lib/status";
-import { vellumUpdateHosts, vellumUpdateState } from "@/lib/vellumUpdate";
+import { vellumUpdateState } from "@/lib/vellumUpdate";
 import type { LayerStatus, Overview, ProxyStatus, RuntimeStatus, UpdateStatusSnapshot } from "@/types";
 import statusBarSource from "../src/components/StatusBar.tsx?raw";
 import settingsSource from "../src/screens/Settings.tsx?raw";
@@ -26,7 +26,6 @@ vi.mock("@/lib/api", () => ({
     cancelScheduledRestart: vi.fn(),
     cancelUpdateDownload: vi.fn(),
     rollbackUpdate: vi.fn(),
-    setRemoteUpdatePolicy: vi.fn(),
   },
 }));
 
@@ -36,7 +35,7 @@ afterEach(() => {
 });
 
 describe("update icon", () => {
-  it("opens the panel and shares the combined byte progress", async () => {
+  it("opens the panel and shows the download progress", async () => {
     await i18n.changeLanguage("en");
     const open = vi.fn();
     const { container, rerender } = render(<UpdateIndicator state={{ kind: "downloading", version: "0.3.1", percent: 62, bytes: 110_360_000, total: 178_000_000 }} onClick={open} />);
@@ -48,14 +47,13 @@ describe("update icon", () => {
     for (const state of [
       { kind: "ready", version: "0.3.1" },
       { kind: "installing", version: "0.3.1" },
-      { kind: "updated", version: "0.3.1", corePending: true },
       { kind: "failed", version: "0.3.1", reason: "desktopInstallIncomplete" },
     ] as const) {
       rerender(<UpdateIndicator state={state} onClick={open} />);
       expect(screen.getByRole("button").getAttribute("aria-label")).not.toContain("settings.page");
     }
     // A finished update is not a pending task: no lingering checkmark.
-    rerender(<UpdateIndicator state={{ kind: "updated", version: "0.3.1", corePending: false }} onClick={open} />);
+    rerender(<UpdateIndicator state={{ kind: "updated", version: "0.3.1" }} onClick={open} />);
     expect(screen.queryByRole("button")).toBeNull();
     rerender(<UpdateIndicator state={{ kind: "current", checkedAt: null }} onClick={open} />);
     expect(screen.queryByRole("button")).toBeNull();
@@ -78,17 +76,12 @@ const layer = (component: LayerStatus["component"], patch: Partial<LayerStatus> 
   downloadBytes: 0,
   downloadTotal: 1,
   liveAutoUpdate: false,
-  hosts: component === "remote"
-    ? [{ hostId: "host-1", phase: "waitingForIdle", currentVersion: "0.2.9", stagedVersion: "0.4.0", idleAutoUpdate: false, failureReason: null }]
-    : [],
   ...patch,
 });
 
 const snapshot = (patch: Partial<UpdateStatusSnapshot> = {}): UpdateStatusSnapshot => ({
   desktop: layer("desktop"),
-  remote: layer("remote"),
-  core: layer("core", { applyCondition: "nextCoreStart", phase: "waitingForRestart", stagedVersion: "0.2.0" }),
-  preferences: { channel: "stable", autoCheck: true, autoDownload: true, coreIdleHandoff: false },
+  preferences: { channel: "stable", autoCheck: true, autoDownload: true },
   liveAutoUpdate: false,
   attention: "available",
   checkedAt: null,
@@ -101,13 +94,11 @@ const live = (patch: Partial<UpdateStatusSnapshot> = {}): UpdateStatusSnapshot =
   snapshot({
     liveAutoUpdate: true,
     desktop: layer("desktop", { liveAutoUpdate: true, phase: "idle", availableVersion: null, targetVersion: null }),
-    core: layer("core", { liveAutoUpdate: true, phase: "idle", availableVersion: null, targetVersion: null }),
-    remote: layer("remote", { liveAutoUpdate: true, phase: "idle", hosts: [] }),
     ...patch,
   });
 
 const panel = (current: UpdateStatusSnapshot, onChanged: (next: UpdateStatusSnapshot) => void = () => undefined) =>
-  render(<UpdateCards snapshot={current} onChanged={onChanged} onOpenHosts={() => undefined} />);
+  render(<UpdateCards snapshot={current} onChanged={onChanged} />);
 
 const proxy = (): ProxyStatus => ({
   running: true,
@@ -136,7 +127,6 @@ const overview = (): Overview => ({
   quota: null,
   usage: { usedTokens: 0, windowTokens: 1, turns: 0, providerTotalTokens: 0, trend: [], compacted: false },
   health: { pooled: true, connections: 1, firstByteMs: null, reasoningVisible: true, historyRetentionDays: 30 },
-  findings: [],
 });
 
 const status = (patch: Partial<SystemStatus> = {}): SystemStatus => ({
@@ -147,23 +137,23 @@ const status = (patch: Partial<SystemStatus> = {}): SystemStatus => ({
   ...patch,
 });
 
-describe("one Vellum version over three layers", () => {
-  it("keeps completed desktop bytes in the combined progress while core downloads", () => {
-    const state = vellumUpdateState(live({
-      desktop: layer("desktop", { phase: "staged", downloadBytes: 100_000_000, downloadTotal: 100_000_000 }),
-      core: layer("core", { phase: "downloading", downloadBytes: 39_000_000, downloadTotal: 78_000_000 }),
-    }), { checking: false });
-    expect(state).toMatchObject({ kind: "downloading", bytes: 139_000_000, total: 178_000_000 });
-    panel(live({ desktop: layer("desktop", { phase: "downloading", downloadBytes: 50_000_000, downloadTotal: 100_000_000 }), core: layer("core", { phase: "available", downloadTotal: 78_000_000 }) }));
+describe("the update state the panel shows", () => {
+  it("shows the download in bytes", () => {
+    const downloading = live({
+      desktop: layer("desktop", { liveAutoUpdate: true, phase: "downloading", downloadBytes: 50_000_000, downloadTotal: 100_000_000 }),
+    });
+    expect(vellumUpdateState(downloading, { checking: false }))
+      .toEqual({ kind: "downloading", version: "0.3.0", percent: 50, bytes: 50_000_000, total: 100_000_000 });
+    panel(downloading);
     expect(screen.getByRole("progressbar")).toBeTruthy();
-    expect(screen.getByText("50.0 MB / 178.0 MB")).toBeTruthy();
+    expect(screen.getByText("50.0 MB / 100.0 MB")).toBeTruthy();
   });
 
-  it("shows installation and completion including a pending core switch", () => {
+  it("shows installation and completion", () => {
     expect(vellumUpdateState(live({ desktop: layer("desktop", { phase: "applying", stagedVersion: "0.3.0" }) }), { checking: false }))
       .toEqual({ kind: "installing", version: "0.3.0" });
-    expect(vellumUpdateState(live({ desktop: layer("desktop", { phase: "applied", currentVersion: "0.3.0" }), core: layer("core", { phase: "waitingForRestart" }) }), { checking: false }))
-      .toEqual({ kind: "updated", version: "0.3.0", corePending: true });
+    expect(vellumUpdateState(live({ desktop: layer("desktop", { phase: "applied", currentVersion: "0.3.0" }) }), { checking: false }))
+      .toEqual({ kind: "updated", version: "0.3.0" });
   });
 
   it("keeps incomplete installation visible and repairs using the cached installer", async () => {
@@ -177,7 +167,7 @@ describe("one Vellum version over three layers", () => {
     expect(api.updateVellum).not.toHaveBeenCalled();
   });
 
-  it("cannot update itself without a signing key, whatever the layers say", () => {
+  it("cannot update itself without a signing key, whatever the update phase says", () => {
     expect(vellumUpdateState(snapshot(), { checking: false })).toEqual({ kind: "unsigned" });
   });
 
@@ -188,33 +178,6 @@ describe("one Vellum version over three layers", () => {
       desktop: layer("desktop", { liveAutoUpdate: true, phase: "waitingForRestart", stagedVersion: "0.3.0" }),
     });
     expect(vellumUpdateState(ready, { checking: false })).toEqual({ kind: "ready", version: "0.3.0" });
-  });
-
-  it("adds core bytes to the download progress without showing a core version", () => {
-    const state = vellumUpdateState(
-      live({
-        desktop: layer("desktop", { liveAutoUpdate: true, phase: "downloading", downloadBytes: 30, downloadTotal: 100 }),
-        core: layer("core", {
-          liveAutoUpdate: true,
-          phase: "verifying",
-          downloadBytes: 50,
-          downloadTotal: 100,
-          targetVersion: "0.150.0",
-        }),
-      }),
-      { checking: false },
-    );
-    expect(state).toEqual({ kind: "downloading", version: "0.3.0", percent: 40, bytes: 80, total: 200 });
-  });
-
-  it("reports a core failure without pretending it is a Vellum version", () => {
-    const state = vellumUpdateState(
-      live({
-        core: layer("core", { liveAutoUpdate: true, phase: "failed", failureReason: "pendingCoreRejectedBeforeLaunch" }),
-      }),
-      { checking: false },
-    );
-    expect(state).toEqual({ kind: "failed", version: null, reason: "pendingCoreRejectedBeforeLaunch" });
   });
 
   it("puts a scheduled restart ahead of everything but the signing key", () => {
@@ -233,22 +196,6 @@ describe("one Vellum version over three layers", () => {
       kind: "current",
       checkedAt: new Date(1_760_000_000_000).toISOString(),
     });
-  });
-
-  it("counts hosts that are behind or broken", () => {
-    const host = (hostId: string, phase: LayerStatus["phase"]) => ({
-      hostId,
-      phase,
-      currentVersion: "0.2.9",
-      stagedVersion: null,
-      idleAutoUpdate: true,
-      failureReason: null,
-    });
-    expect(
-      vellumUpdateHosts(
-        layer("remote", { hosts: [host("a", "idle"), host("b", "waitingForIdle"), host("c", "failed")] }),
-      ),
-    ).toEqual({ total: 3, pending: 1, failed: 1 });
   });
 });
 
@@ -283,7 +230,7 @@ describe("update panel", () => {
   it("only checks when automatic updates are off, and downloads on request", async () => {
     await i18n.changeLanguage("en");
     const manual = live({
-      preferences: { channel: "stable", autoCheck: false, autoDownload: false, coreIdleHandoff: false },
+      preferences: { channel: "stable", autoCheck: false, autoDownload: false },
     });
     vi.mocked(api.checkUpdates).mockResolvedValue(manual);
     vi.mocked(api.updateVellum).mockResolvedValue(manual);
@@ -296,7 +243,6 @@ describe("update panel", () => {
       <UpdateCards
         snapshot={{ ...manual, desktop: layer("desktop", { liveAutoUpdate: true }) }}
         onChanged={() => undefined}
-        onOpenHosts={() => undefined}
       />,
     );
     fireEvent.click(await screen.findByRole("button", { name: "Download and update" }));
@@ -309,7 +255,6 @@ describe("update panel", () => {
       channel: "stable",
       autoCheck: false,
       autoDownload: false,
-      coreIdleHandoff: false,
     });
     vi.mocked(api.getUpdateStatus).mockResolvedValue(live());
     panel(live());
@@ -335,7 +280,7 @@ describe("update panel", () => {
     // The old command refuses while a turn runs; the panel must not use it.
     expect(api.restartToApplyDesktopUpdate).not.toHaveBeenCalled();
 
-    view.rerender(<UpdateCards snapshot={scheduled} onChanged={changed} onOpenHosts={() => undefined} />);
+    view.rerender(<UpdateCards snapshot={scheduled} onChanged={changed} />);
     expect(screen.getByTestId("vellum-update").textContent).toContain("1 Codex conversation");
     vi.mocked(api.cancelScheduledRestart).mockResolvedValue(true);
     fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
@@ -391,11 +336,11 @@ describe("update attention vs models badge", () => {
     expect(statusBarSource).toMatch(/onOpenUpdates/);
   });
 
-  it("does not increment models for desktop or remote update-ready reasons", () => {
+  it("does not increment models for a ready desktop update", () => {
     const withUpdates = status({
       runtime: runtime({
         restartRequired: true,
-        restartReasons: [{ code: "desktopUpdateReady", params: {} }, { code: "remoteUpdateReady", params: {} }],
+        restartReasons: [{ code: "desktopUpdateReady", params: {} }],
       }),
       updates: snapshot({ attention: "waitingRestart" }),
     });

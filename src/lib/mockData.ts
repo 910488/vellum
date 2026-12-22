@@ -2,22 +2,15 @@ import type {
   CodexOAuthStatus,
   CodexResetCredit,
   CodexResetCredits,
-  CompactionDetail,
-  CompactionTranscript,
   QuotaSnapshot,
   RequestLog,
   RequestLogEntry,
   UsageActivity,
   ProviderUsage,
-  CompactionPreview,
-  CompactionSnapshot,
   ContextBudget,
   BootTelemetry,
   Overview,
   ProbeResult,
-  ReviewSettings,
-  ReviewStats,
-  SubagentSettings,
   SessionStatus,
   Route,
   WebSearchSettingsView,
@@ -110,20 +103,6 @@ export function overview(): Overview {
       reasoningVisible: true,
       historyRetentionDays: 30,
     },
-    findings: [
-      {
-        id: "f1",
-        severity: "warning",
-        title: "上下文接近壓縮門檻",
-        location: "80% 觸發 · 目前 38%，約再 12 次往返",
-      },
-      {
-        id: "f2",
-        severity: "info",
-        title: "weikuwu 的 GLM-5.2 未設定視窗",
-        location: "正使用保底值 121,600",
-      },
-    ],
   };
 }
 
@@ -168,27 +147,6 @@ export function budget(routeId: string, override?: number | null): ContextBudget
   };
 }
 
-export function reviewSettings(): ReviewSettings {
-  return {
-    onEdit: false,
-    beforeSend: true,
-    beforeCompact: true,
-    routeId: "grok-cli",
-    model: "grok-4.5",
-    policy: "failover",
-    fallbackCatalogId: "gpt-5.6-sol",
-  };
-}
-
-export function subagentSettings(): SubagentSettings {
-  return {
-    mode: "inherit",
-    routeId: null,
-    catalogId: null,
-    reasoningEffort: null,
-  };
-}
-
 /**
  * 瀏覽器預覽用的網頁搜尋設定。
  *
@@ -204,101 +162,6 @@ export function webSearchSettings(): WebSearchSettingsView {
       searchContextSize: "medium",
     },
     hasBraveApiKey: false,
-  };
-}
-
-/**
- * 一次真的發生過的壓縮，段落切法與 tone 沿用 `compaction.rs::build_preview`。
- *
- * 以前這裡回傳全 0、segments 空陣列，於是預覽台上半頁說「這個對話還沒有發生
- * 過壓縮」，下半頁卻攤著整份壓縮原文 —— 同一畫面自相矛盾，看的人會先懷疑是
- * 畫面壞了。mock 要跟 `compactionTranscript()` 講同一次壓縮。
- */
-export function compaction(): CompactionPreview {
-  return {
-    beforeTokens: 372_000,
-    afterTokens: 96_400,
-    afterTokensExact: true,
-    keepRecentTurns: 6,
-    engine: "local_canonical",
-    readableReplayTokens: 0,
-    crossSessionTokens: 0,
-    crossSessionAvailable: false,
-    segments: [
-      {
-        kind: "retained_context",
-        label: "系統與指示",
-        before: 18_400,
-        after: 18_400,
-        tone: "var(--haze)",
-      },
-      {
-        kind: "canonical_checkpoint",
-        label: "早期往返 → 摘要",
-        before: 291_300,
-        after: 15_700,
-        tone: "var(--coral)",
-      },
-      {
-        kind: "retained_context",
-        label: "近期往返",
-        before: 62_300,
-        after: 62_300,
-        tone: "var(--honey)",
-      },
-    ],
-  };
-}
-
-export function compactionDetail(): CompactionDetail {
-  return {
-    originAvailable: false,
-    unavailableReason:
-      "Codex owns compaction. Vellum can show the observed event, but the runtime did not expose source or replacement items.",
-    checkpointId: "codex-client-demo",
-    createdAt: Math.floor(Date.now() / 1000),
-    trigger: "codex_auto",
-    provider: "Codex Desktop",
-    model: null,
-    sourceLabel: "Example runtime-owned compaction",
-    canonicalKind: "CodexClient",
-    schemaVersion: null,
-    sourceTokens: 38_400,
-    canonicalTokens: 2_140,
-    canonicalHash: null,
-    exactRecovery: false,
-    portableAvailable: false,
-    encryptedBytes: 0,
-    officialMode: null,
-    canonicalItems: [],
-    summary: null,
-    items: [],
-  };
-}
-
-export function compactionSnapshot(): CompactionSnapshot {
-  const detail = compactionDetail();
-  return {
-    preview: {
-      beforeTokens: detail.sourceTokens,
-      afterTokens: detail.canonicalTokens ?? 0,
-      afterTokensExact: detail.canonicalTokens !== null,
-      keepRecentTurns: 0,
-      engine: "codex_client",
-      readableReplayTokens: 0,
-      crossSessionTokens: 0,
-      crossSessionAvailable: false,
-      segments: [
-        {
-          kind: "observed_total",
-          label: "Codex client observed window",
-          before: detail.sourceTokens,
-          after: detail.canonicalTokens ?? 0,
-          tone: "var(--sage)",
-        },
-      ],
-    },
-    detail,
   };
 }
 
@@ -447,52 +310,17 @@ export function activityFor(routeId: string): {
   return { latestInputTokens: 0, turns: 0, firstByteMs: null };
 }
 
-export function reviewStats(): ReviewStats {
-  const now = Math.floor(Date.now() / 1000);
-  return {
-    totalRuns: 128,
-    fallbackRuns: 23,
-    activeRouteId: "openai",
-    activeModel: "gpt-5.6-sol",
-    activeIsFallback: true,
-    activeReason: "Grok Build unavailable (HTTP 429)",
-    providers: [
-      {
-        routeId: "grok-cli",
-        provider: "Grok Build",
-        model: "grok-4.5",
-        primaryRuns: 105,
-        fallbackRuns: 0,
-        failedRuns: 4,
-        lastUsedAt: now - 2_400,
-      },
-      {
-        routeId: "openai",
-        provider: "OpenAI",
-        model: "gpt-5.6-sol",
-        primaryRuns: 0,
-        fallbackRuns: 23,
-        failedRuns: 0,
-        lastUsedAt: now - 180,
-      },
-    ],
-  };
-}
-
 /**
  * 工作階段。
  *
  * id 刻意用實機真正會存的那種形狀 —— `codex:<session>:<thread>` ——
  * 而不是好看的短雜湊。實機上每一列都長這樣，所以預覽台上也必須長這樣，
  * 否則「沒有標題時要顯示什麼」這件事在預覽台永遠試不出來。
- *
- * 數量刻意超過清單一次顯示的上限，這樣「最近 5 個」跟「搜尋能翻到更舊的」
- * 兩件事才有東西可以驗。
  */
 export function sessions(): SessionStatus[] {
   const now = Math.floor(Date.now() / 1000);
   const rows: Array<
-    [string, string | null, string, string, string, number, number, number, string | null]
+    [string, string | null, string, string, string, number, number, number]
   > = [
     [
       "01a079b3-33f3-7bb3-a4c9-e60261a5267d",
@@ -503,7 +331,6 @@ export function sessions(): SessionStatus[] {
       372_000,
       500_000,
       90,
-      "enhanced",
     ],
     [
       "01a0756d-5919-77e0-9271-e847988268df",
@@ -514,7 +341,6 @@ export function sessions(): SessionStatus[] {
       96_400,
       272_000,
       420,
-      "enhanced",
     ],
     [
       "01a076c0-96a0-7883-a260-83a667adac55",
@@ -525,29 +351,26 @@ export function sessions(): SessionStatus[] {
       18_200,
       121_600,
       1_800,
-      "enhanced",
     ],
     [
       "01a079ce-40b4-71c1-ae1a-5069994f882c",
-      "Enhanced core 交接文案",
+      "模型頁排序調整",
       "grok-cli",
       "Grok Build",
       "grok-4.5",
       210_500,
       500_000,
       5_400,
-      "enhanced",
     ],
     [
       "01a077a1-438b-7b83-98fb-d545818f6d7c",
-      "遠端主機配對重試",
+      "匯出紀錄重試",
       "weikuwu",
       "weikuwu",
       "GLM-5.2",
       44_900,
       121_600,
       9_000,
-      "enhanced",
     ],
     [
       "01a07766-2f59-7f51-aef4-54eb19cfdeb1",
@@ -558,7 +381,6 @@ export function sessions(): SessionStatus[] {
       88_100,
       500_000,
       26_000,
-      "enhanced",
     ],
     [
       "01a076e8-ffd2-7c03-a88e-e274c73385e7",
@@ -569,7 +391,6 @@ export function sessions(): SessionStatus[] {
       12_400,
       121_600,
       92_000,
-      "enhanced",
     ],
     [
       "01a079cd-4e59-7753-9547-a52f8d31420e",
@@ -580,7 +401,6 @@ export function sessions(): SessionStatus[] {
       63_000,
       272_000,
       300,
-      "official",
     ],
   ];
   return rows.map(
@@ -593,7 +413,6 @@ export function sessions(): SessionStatus[] {
       usedTokens,
       windowTokens,
       ago,
-      core,
     ]) => ({
       id: `codex:${thread}:${thread}`,
       label,
@@ -604,65 +423,8 @@ export function sessions(): SessionStatus[] {
       windowTokens,
       compactThresholdPercent: 80,
       lastActivityAt: now - ago,
-      core: core as SessionStatus["core"],
     }),
   );
-}
-
-/**
- * 一次壓縮的原文。
- *
- * prompt 刻意放真的那種長度與語氣 —— 短短一句假資料看不出「這一塊會不會
- * 把整頁撐爆」，而那正是這張卡唯一的版面風險。
- */
-export function compactionTranscript(): CompactionTranscript {
-  return {
-    checkpointId: "cmp_vellum_9f21",
-    createdAt: Math.floor(Date.now() / 1000) - 1_260,
-    prompt: [
-      "You are compacting a long coding conversation so it can continue in a",
-      "smaller context window. Produce a structured handover that the next",
-      "turn can act on without re-reading anything that came before.",
-      "",
-      "Rules:",
-      "- Keep every decision the user made, in their own words where possible.",
-      "- Keep file paths, commands and test names verbatim. Never paraphrase a path.",
-      "- Keep unresolved questions and anything the user explicitly refused.",
-      "- Drop tool output that has been superseded by a later result.",
-      "- Do not invent progress. If something was attempted and failed, say so.",
-      "",
-      "Return the handover as JSON with the fields: goal, acceptanceCriteria,",
-      "constraints, userPreferences, done, inProgress, blocked, decisions,",
-      "changedFiles, relevantFiles, commands, tests, unresolved, errors,",
-      "criticalContext, references, nextSteps.",
-    ].join("\n"),
-    result: [
-      "目標：把上下文壓縮頁改成以工作階段為主軸。",
-      "",
-      "使用者偏好",
-      "- 先有概念再有元件；不要角落 logo、置中英雄區、三卡並排。",
-      "- 搜尋以標題為主，不要比對 Provider 與模型。",
-      "",
-      "限制",
-      "- 不要動 Codex core 的 build cache。",
-      "- 不要消耗 OpenAI 官方模型額度。",
-      "",
-      "已完成",
-      "- 清單改成最近五個，按最近動過排序。",
-      "- 模型頁每一列的視窗長度鉛筆（後端 setBudgetOverride 已完成）。",
-      "",
-      "進行中",
-      "- 這張原文卡的後端指令 get_compaction_transcript。",
-      "",
-      "關鍵背景",
-      "- 實機的 conversation key 是 codex:<session>:<thread>，不是 sha256。",
-      "  比對身分一律走 conversation_key_matches，不要自己 hash。",
-      "",
-      "下一步",
-      "- 四語文案覆核。",
-    ].join("\n"),
-    unavailableReason: null,
-  };
 }
 
 /**

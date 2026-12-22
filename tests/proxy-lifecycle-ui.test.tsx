@@ -6,7 +6,7 @@ import { App } from "@/App";
 import { shouldApplyProxyLifecycle } from "@/lib/proxyLifecycle";
 import { IDLE_AFTER_MS } from "@/lib/presence";
 import { Today } from "@/screens/Today";
-import type { EnhancedDesktopRuntimeStatus, Overview, ProxyStatus, RuntimeStatus } from "@/types";
+import type { DesktopBridgeStatus, Overview, ProxyStatus, RuntimeStatus } from "@/types";
 
 const apiMocks = vi.hoisted(() => ({
   startProxy: vi.fn(),
@@ -19,15 +19,13 @@ const apiMocks = vi.hoisted(() => ({
   refreshQuota: vi.fn(),
   getProxyStatus: vi.fn(),
   getRuntimeStatus: vi.fn(),
-  getEnhancedDesktopRuntimeStatus: vi.fn(),
+  getDesktopBridgeStatus: vi.fn(),
   getOverview: vi.fn(),
   getUpdateStatus: vi.fn(),
-  getRemoteManagerFeatureFlags: vi.fn().mockResolvedValue({ showInSidebar: false, sidebarMode: "auto" }),
   subscribeProxyLifecycle: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({ api: apiMocks, recordInvokeResult: vi.fn() }));
-vi.mock("@/screens/Remote", () => ({ Remote: () => <h2>Remote fixture</h2> }));
 
 const stopped: ProxyStatus = {
   running: false,
@@ -72,7 +70,6 @@ const overview: Overview = {
     reasoningVisible: true,
     historyRetentionDays: 30,
   },
-  findings: [],
 };
 
 describe("proxy lifecycle button state", () => {
@@ -297,36 +294,13 @@ const runtimeStopped: RuntimeStatus = {
   activeCatalogVersion: null,
 };
 
-const enhancedIdle: EnhancedDesktopRuntimeStatus = {
-  configured: false,
-  enabled: false,
-  artifactReady: false,
-  active: false,
-  bridgeObserved: false,
-  ready: false,
-  activationState: "disabled",
-  environmentState: "released",
-  environmentValue: null,
-  observedBridgeExecutable: null,
+const bridgeIdle: DesktopBridgeStatus = {
   restartRequired: false,
-  launchId: null,
+  serving: false,
   bridgeState: null,
   bridgePid: null,
   officialChildPid: null,
-  enhancedChildPid: null,
-  enhancedRuntimeDigest: null,
-  activeRuntimeDigest: null,
-  activeFeatureProfile: null,
   officialCodexExecutable: null,
-  enhancedCodexExecutable: null,
-  coreAvailable: false,
-  missingHelpers: [],
-  launchCoreDrift: false,
-  bridgeExecutable: null,
-  protocol: null,
-  serving: false,
-  unverified: false,
-  lastQualification: null,
   blockers: [],
 };
 
@@ -339,7 +313,6 @@ describe("proxy lifecycle events reach the UI without a poll", () => {
 
   beforeEach(() => {
     emitLifecycle = null;
-    apiMocks.getRemoteManagerFeatureFlags.mockResolvedValue({ showInSidebar: false, sidebarMode: "auto" });
     apiMocks.getProviderOverviews.mockResolvedValue([]);
     apiMocks.listRoutes.mockResolvedValue([]);
     apiMocks.listSessions.mockResolvedValue([]);
@@ -347,13 +320,11 @@ describe("proxy lifecycle events reach the UI without a poll", () => {
     apiMocks.getContextBudget.mockResolvedValue(null);
     apiMocks.getProxyStatus.mockResolvedValue(stopped);
     apiMocks.getRuntimeStatus.mockResolvedValue(runtimeStopped);
-    apiMocks.getEnhancedDesktopRuntimeStatus.mockResolvedValue(enhancedIdle);
+    apiMocks.getDesktopBridgeStatus.mockResolvedValue(bridgeIdle);
     apiMocks.getOverview.mockResolvedValue(overview);
     apiMocks.getUpdateStatus.mockResolvedValue({
-      desktop: { component: "desktop", currentVersion: "0.2.9", availableVersion: null, stagedVersion: null, channel: "stable", phase: "idle", applyCondition: "idle", releaseNotes: null, failureReason: null, operationId: null, targetVersion: null, downloadBytes: 0, downloadTotal: 0, liveAutoUpdate: false, hosts: [] },
-      remote: { component: "remote", currentVersion: "0.2.9", availableVersion: null, stagedVersion: null, channel: "stable", phase: "idle", applyCondition: "idle", releaseNotes: null, failureReason: null, operationId: null, targetVersion: null, downloadBytes: 0, downloadTotal: 0, liveAutoUpdate: false, hosts: [] },
-      core: { component: "core", currentVersion: "bundled", availableVersion: null, stagedVersion: null, channel: "stable", phase: "idle", applyCondition: "idle", releaseNotes: null, failureReason: null, operationId: null, targetVersion: null, downloadBytes: 0, downloadTotal: 0, liveAutoUpdate: false, hosts: [] },
-      preferences: { channel: "stable", autoCheck: true, autoDownload: true, coreIdleHandoff: false },
+      desktop: { component: "desktop", currentVersion: "0.2.9", availableVersion: null, stagedVersion: null, channel: "stable", phase: "idle", applyCondition: "idle", releaseNotes: null, failureReason: null, operationId: null, targetVersion: null, downloadBytes: 0, downloadTotal: 0, liveAutoUpdate: false },
+      preferences: { channel: "stable", autoCheck: true, autoDownload: true },
       liveAutoUpdate: false,
       attention: "none",
     });
@@ -372,16 +343,12 @@ describe("proxy lifecycle events reach the UI without a poll", () => {
     vi.clearAllMocks();
   });
 
-  it("unmounts a hidden Remote tab and falls back to Today", async () => {
-    apiMocks.getRemoteManagerFeatureFlags.mockResolvedValue({ showInSidebar: true, sidebarMode: "auto" });
+  it("asks for a restart, with a reason, when only the Desktop bridge needs one", async () => {
+    apiMocks.getProxyStatus.mockResolvedValue(running);
+    apiMocks.getDesktopBridgeStatus.mockResolvedValue({ ...bridgeIdle, restartRequired: true });
     render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: i18n.t("navigation.remote.label") }));
-    expect(await screen.findByRole("heading", { name: "Remote fixture" })).toBeTruthy();
-    apiMocks.getRemoteManagerFeatureFlags.mockResolvedValue({ showInSidebar: false, sidebarMode: "auto" });
-    window.dispatchEvent(new Event("vellum:remote-sidebar-changed"));
-    await waitFor(() => expect(screen.queryByRole("heading", { name: "Remote fixture" })).toBeNull());
-    expect(screen.queryByRole("button", { name: i18n.t("navigation.remote.label") })).toBeNull();
-    expect(screen.getByRole("button", { name: new RegExp(i18n.t("navigation.today.label")) }).getAttribute("aria-current")).toBe("page");
+    const pill = await screen.findByText(i18n.t("status.restartCodexRequired"));
+    expect(pill.closest("[title]")?.getAttribute("title")).toBe(i18n.t("status.restartReasonBridge"));
   });
 
   it("shows preparing stages from events while the start command is still in flight", async () => {
@@ -486,7 +453,7 @@ describe("proxy lifecycle events reach the UI without a poll", () => {
       render(<App />);
       await screen.findByRole("button", { name: i18n.t("today.proxy.start") });
       expect(document.documentElement.dataset.performance).toBe("normal");
-      const reads = () => apiMocks.getOverview.mock.calls.length + apiMocks.getRemoteManagerFeatureFlags.mock.calls.length;
+      const reads = () => apiMocks.getOverview.mock.calls.length + apiMocks.getDesktopBridgeStatus.mock.calls.length;
 
       await vi.advanceTimersByTimeAsync(IDLE_AFTER_MS);
       expect(document.documentElement.dataset.performance).toBe("idle");
