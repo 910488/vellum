@@ -27,7 +27,7 @@ The multi-client Remote Control relay is also a **Desktop component**. Its
 source lives with the pinned Enhanced Core so it can reuse Codex's authenticated
 Remote Control transport, while `build-sidecar` stages it beside the App Server
 bridge in `src-tauri/binaries/` and the Desktop manifest pins its bytes. It is
-not part of the Linux Remote payload. When a Desktop build has no verified
+not part of the Enhanced Core package. When a Desktop build has no verified
 `vellum-codex-relay` binary, the bridge deliberately falls back to a single
 Remote Control owner on Official Codex and disables Remote Control in the
 Enhanced child. This fallback prevents the two children from racing for the
@@ -111,15 +111,14 @@ an unfinished setup, and it says so in those words.
 ### Full installers and component-only hot updates
 
 `Desktop Builds` produces the full offline installers. Before NSIS and DMG are
-built, it stages the Linux Remote Agent, Broker, pinned Codex, and
-`proxy-image.tar` for both architectures. The normal `build-sidecar` path also
-stages the pinned Enhanced Core and its helpers. `tauri.conf.json` then bundles
-all three components into each installer.
+built, the normal `build-sidecar` path stages the App Server bridge, the relay,
+and the pinned Enhanced Core with its helpers. `tauri.conf.json` then bundles
+them into each installer.
 
 `Publish signed hot update` is different: its selector publishes exactly one
-of `desktop-v*`, `remote-v*`, or `core-v*`. For the `desktop` choice,
-`src-tauri/tauri.hot-update.conf.json` keeps the Remote Manager payload and the
-Desktop bridge and relay resources, and `VELLUM_DESKTOP_HOT_UPDATE=1` prevents
+of `desktop-v*` or `core-v*`. For the `desktop` choice,
+`src-tauri/tauri.hot-update.conf.json` keeps only the Desktop
+bridge and relay resources, and `VELLUM_DESKTOP_HOT_UPDATE=1` prevents
 `build-sidecar` from staging Core:
 
 ```
@@ -129,20 +128,6 @@ VELLUM_DESKTOP_HOT_UPDATE=1 pnpm tauri build --bundles nsis --config src-tauri/t
 Arrays are replaced rather than merged, so the full-installer default remains
 explicit while the Desktop hot update cannot accidentally absorb a previously
 staged Core payload.
-
-The Remote Manager payload has to ride along with every Desktop build:
-`build.rs` compiles the SHA-256 of `resources/remote/manifest.json` into the
-executable, so a Desktop update without its own payload reports
-`ReleaseManifestUnavailable` for every one-click deploy, and a payload left on
-disk by an earlier version fails that hash. The release workflow's
-`desktop-remote-payload` jobs therefore stage the Linux payload
-(`build-local-release.sh stage-only`) and then the Darwin ARM64 one
-(`stage-remote-darwin-payload.sh`) before either Desktop updater builds.
-
-When checking a build locally, note that `release_resource_roots()` also looks
-at the compile-time `CARGO_MANIFEST_DIR`, so on the machine that built it the
-app finds the manifest in the source tree and behaves as if the payload
-shipped. Only a clean machine shows the real behaviour.
 
 ### Releases
 
@@ -219,8 +204,8 @@ later commit. The bundled core/Desktop pair must report the same source SHA.
 
 For testing or publishing one hot-update surface independently, run the
 `Publish signed hot update` Action. Its `component` selector maps directly to
-the three updater streams: `desktop` builds the Vellum app, `remote` builds the
-Remote package, and `core` builds the Enhanced Codex Core package. Choose
+the updater streams: `desktop` builds the Vellum app and `core` builds the
+Enhanced Codex Core package. Choose
 `pre-release` for a Desktop Preview-channel test or `release` for the Stable
 channel. A release requires an explicit non-prerelease SemVer; a prerelease
 may omit the version, in which case the workflow generates a unique next-patch
@@ -389,7 +374,7 @@ with it, so that stays your call.
 
 ## Build macOS locally
 
-On a Mac with Node.js, pnpm, Rust, Docker Desktop, and the Xcode command-line
+On a Mac with Node.js, pnpm, Rust, and the Xcode command-line
 tools installed:
 
 ```bash
@@ -397,13 +382,10 @@ pnpm install --frozen-lockfile
 pnpm run build:mac
 ```
 
-This builds and embeds the complete Remote Manager deployment payload for
-Linux amd64 and arm64 plus the Darwin ARM64 Agent and native proxy daemon,
-downloads and verifies the Enhanced Core matching the
+This downloads and verifies the Enhanced Core matching the
 Mac's Rust host target (`aarch64-apple-darwin` or
-`x86_64-apple-darwin`), and then creates the DMG. A small DMG without these
-generated resources or the pinned Core is not a release build. Intel Mac is
-not a Remote Manager deploy target.
+`x86_64-apple-darwin`), and then creates the DMG. A small DMG without the
+pinned Core is not a release build.
 
 The DMG is written to:
 
@@ -428,14 +410,6 @@ clean, the requested source ref is exactly `origin/main`, and `HEAD` equals
 `-SourceRef`, fails immediately instead of embedding local edits. Custom refs
 can only produce a development artifact when `-AllowDevelopment` is passed.
 
-Before the Tauri NSIS step, `build:main` always runs
-`scripts/build-local-release.ps1 -Mode stage-only`. That rebuilds Linux
-amd64 and arm64 Agent, Broker, Codex, and the proxy image from the current
-source fingerprint. `-Resume` is refused. Missing `manifest.json`, a missing
-architecture artifact, a `releaseVersion` other than `package.json`, or a
-proxy image that does not match this source fail the installer build. A
-checkout that only contains `resources/remote/README.md` cannot ship.
-
 A named clean repair worktree may be passed with `-SourceWorktree` and
 `-AllowDevelopment` for validation. That artifact is recorded as
 `development` under an isolated directory and must not be labeled a main
@@ -444,29 +418,6 @@ release.
 The Tauri step also downloads and verifies the pinned
 `x86_64-pc-windows-msvc` Enhanced Core archive. A manual dev pointer is not
 required for a release build.
-
-### Do not use this loop to develop Remote Manager
-
-Everything above exists to produce a release, and it rebuilds both
-architectures, both proxy images, and re-downloads the pinned Codex every
-time because a release must be buildable from nothing. Iterating on the
-Agent, the Broker, or the Desktop's remote code through it wastes most of
-that work on artifacts that did not change.
-
-`docs/remote-dev-loop.md` describes the development loop: a disposable
-container that offers the three host preconditions Remote Manager checks, a
-staging script that rebuilds only what changed, and an end-to-end test that
-drives the real Desktop code over real SSH.
-
-```powershell
-pnpm run dev:host:up      # boot the disposable Linux target
-pnpm run remote:e2e       # Agent/Broker only -- no manifest, no installer
-pnpm run remote:e2e:full  # plus manifest verification and pinned Codex
-```
-
-A payload staged that way carries a `+dev.<fingerprint>` releaseVersion, so
-`Assert-VellumStagedRemotePayload` rejects it and it can never reach an
-installer. Re-run `build-local-release.ps1` before building a release.
 
 ```powershell
 pnpm run build:main
@@ -497,22 +448,9 @@ artifacts/development/<commit>/target/release/vellum-proxy-desktop.exe
 ```
 
 `build-info.json` records the source ref, full commit, `origin/main` commit,
-clean status, release kind, build time, version, executable SHA-256,
-installer SHA-256, and the Remote Manager payload identity described above.
+clean status, release kind, build time, version, executable SHA-256, and
+installer SHA-256.
 A development build never writes under `artifacts/main/`.
-
-`build:local-release -Resume` is refused unless the cached proxy image
-fingerprint already matches the current source tree. `build:main` and
-`build:local-release -Mode stage-only` never pass `-Resume`. Fresh release
-builds do not pass `-Resume`.
-
-```powershell
-pnpm run test:build-remote
-```
-
-That script is the fail-closed gate for missing, stale, and mismatched
-remote payloads. It also asserts `build:main` stages the payload before
-`pnpm run build`.
 
 ### Automatic Codex Desktop send-button repair
 

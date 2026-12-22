@@ -1,4 +1,4 @@
-# ADR-006: Adopt Existing uses three-way lease restoration
+# ADR-006: Managed Codex config uses three-way lease restoration
 
 ## Status
 
@@ -20,5 +20,3 @@ Vellum applied.
 - Unrelated and later user edits survive restoration.
 - A conflicting managed-field edit fails closed as a configuration conflict.
 - A lease must identify the exact profile and Vellum-applied values.
-
-See `../remote-proxy-manager.md` and `../remote-acceptance.md`.
