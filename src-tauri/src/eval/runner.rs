@@ -195,8 +195,6 @@ pub struct RunOptions {
     pub grok_account: Option<String>,
     /// Maximum Official turns allowed for this eval run.
     pub max_official_turns: Option<u32>,
-    /// Explicit Enhanced Codex ablation profile. Never inferred from a model id.
-    pub ablation_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,16 +279,6 @@ pub struct RunRecord {
     pub schedule: String,
     #[serde(default)]
     pub fail_fast: Option<String>,
-    #[serde(default)]
-    pub ablation_profile: Option<String>,
-    #[serde(default)]
-    pub runtime_digest: Option<String>,
-    #[serde(default)]
-    pub enhanced_codex_commit: Option<String>,
-    #[serde(default)]
-    pub enhanced_feature_flags: Option<vellum_enhanced_codex::EnhancedRuntimeFeatures>,
-    #[serde(default)]
-    pub enhanced_artifact_sha256: Option<String>,
     pub started_at: String,
     pub completed_at: Option<String>,
     pub task_count: usize,
@@ -575,13 +563,6 @@ pub struct LayerResults {
     pub session_resumed: bool,
     pub continuity_preserved: bool,
     pub resource_budget: bool,
-    /// The running process reported the commit, digest, profile, and ports
-    /// requested for this case.
-    #[serde(default)]
-    pub runtime_attribution: bool,
-    /// Every mechanism-specific event count declared by the scenario was met.
-    #[serde(default)]
-    pub mechanism_exercised: bool,
     pub promotion_eligible: bool,
 }
 
@@ -2804,25 +2785,10 @@ impl Drop for RunLifecycleGuard {
     }
 }
 
-pub async fn run(mut options: RunOptions) -> AppResult<PathBuf> {
+pub async fn run(options: RunOptions) -> AppResult<PathBuf> {
     let paths = EvalPaths::discover(options.dataset_root.clone())?;
     let suite_path = paths.suite_path(&options.suite);
     let suite = SuiteManifest::load(&suite_path)?;
-    if let Some(suite_profile) = suite.ablation_profile.as_deref() {
-        match options.ablation_profile.as_deref() {
-            None => options.ablation_profile = Some(suite_profile.to_string()),
-            Some(cli) if cli.eq_ignore_ascii_case(suite_profile) => {}
-            Some(cli) => {
-                return Err(AppError::Message(format!(
-                    "suite ablation profile {suite_profile} does not match --ablation-profile {cli}"
-                )))
-            }
-        }
-    }
-    let enhanced_identity = match options.ablation_profile.as_deref() {
-        Some(profile) => Some(require_verified_enhanced_runtime(profile, &paths)?),
-        None => None,
-    };
     let prepared_root = paths.prepared_root.join(&suite.name);
     let prepared_path = prepared_root.join("prepared.json");
     if !prepared_path.is_file() {
@@ -3110,19 +3076,6 @@ pub async fn run(mut options: RunOptions) -> AppResult<PathBuf> {
             || existing.grok_compaction != options.grok_compaction
             || existing.schedule != options.schedule
             || existing.fail_fast != options.fail_fast
-            || existing.ablation_profile != options.ablation_profile
-            || existing.runtime_digest
-                != enhanced_identity
-                    .as_ref()
-                    .map(|identity| identity.runtime_digest.clone())
-            || existing.enhanced_codex_commit
-                != enhanced_identity
-                    .as_ref()
-                    .map(|identity| identity.enhanced_codex_commit.clone())
-            || existing.enhanced_artifact_sha256
-                != enhanced_identity
-                    .as_ref()
-                    .map(|identity| identity.artifact_sha256.clone())
         {
             return Err(AppError::Message(
                 "resumed run does not match the requested suite, dataset, models, repeat count, or Codex version".into(),
@@ -3199,19 +3152,6 @@ pub async fn run(mut options: RunOptions) -> AppResult<PathBuf> {
             },
             schedule: options.schedule.clone(),
             fail_fast: options.fail_fast.clone(),
-            ablation_profile: options.ablation_profile.clone(),
-            runtime_digest: enhanced_identity
-                .as_ref()
-                .map(|identity| identity.runtime_digest.clone()),
-            enhanced_codex_commit: enhanced_identity
-                .as_ref()
-                .map(|identity| identity.enhanced_codex_commit.clone()),
-            enhanced_feature_flags: enhanced_identity
-                .as_ref()
-                .map(|identity| identity.feature_flags),
-            enhanced_artifact_sha256: enhanced_identity
-                .as_ref()
-                .map(|identity| identity.artifact_sha256.clone()),
             started_at: chrono::Utc::now().to_rfc3339(),
             completed_at: None,
             task_count: suite.tasks.len(),
@@ -3472,7 +3412,6 @@ pub async fn run(mut options: RunOptions) -> AppResult<PathBuf> {
                     &options.catalog_mode,
                     swe_turn_budget.clone(),
                     swe_token_budget.clone(),
-                    enhanced_identity.as_ref(),
                 )
                 .await
                 .unwrap_or_else(|error| TaskResult {
@@ -3630,7 +3569,6 @@ pub async fn run(mut options: RunOptions) -> AppResult<PathBuf> {
                         &options.catalog_mode,
                         swe_turn_budget.clone(),
                         swe_token_budget.clone(),
-                        enhanced_identity.as_ref(),
                     )
                     .await
                     {
@@ -3903,97 +3841,6 @@ fn sampled_control_tasks(tasks: &[&EvalTask]) -> HashSet<String> {
     selected
 }
 
-#[derive(Debug, Clone)]
-struct EnhancedEvalIdentity {
-    runtime_digest: String,
-    enhanced_codex_commit: String,
-    artifact_sha256: String,
-    ablation_profile: String,
-    feature_flags: vellum_enhanced_codex::EnhancedRuntimeFeatures,
-    executable: PathBuf,
-}
-
-fn require_verified_enhanced_runtime(
-    profile: &str,
-    paths: &EvalPaths,
-) -> AppResult<EnhancedEvalIdentity> {
-    let parsed = vellum_enhanced_codex::AblationProfile::parse(profile)
-        .ok_or_else(|| AppError::Message(format!("invalid ablation profile {profile}")))?;
-    let lock_path = paths.project_root.join("enhanced-runtime.lock.json");
-    let lock = vellum_enhanced_codex::EnhancedRuntimeLockFile::parse(
-        &std::fs::read(&lock_path).map_err(io_error("read enhanced-runtime.lock.json"))?,
-    )
-    .map_err(|error| AppError::Message(error.to_string()))?;
-    let target = env!("VELLUM_BUILD_TARGET");
-    if !lock.identity_complete_for_target(target) {
-        return Err(AppError::Message(
-            format!("ablation profile E0–E5 requires a verified Enhanced Codex runtime artifact for {target} in enhanced-runtime.lock.json before the first task"),
-        ));
-    }
-    let executable = std::env::var_os("VELLUM_ENHANCED_CODEX")
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            AppError::Message(
-                "ablation profile E0–E5 requires VELLUM_ENHANCED_CODEX to point at the verified Enhanced Codex binary".into(),
-            )
-        })?;
-    if !executable.is_file() {
-        return Err(AppError::Message(format!(
-            "Enhanced Codex binary is missing: {}",
-            executable.display()
-        )));
-    }
-    let hashed = sha256_file(&executable)?;
-    let expected = lock
-        .artifact_for_target(target)
-        .unwrap_or_default()
-        .trim_start_matches("sha256:");
-    if hashed != expected {
-        return Err(AppError::Message(format!(
-            "Enhanced Codex artifact SHA mismatch: expected sha256:{expected}, got sha256:{hashed}"
-        )));
-    }
-    let digest = lock
-        .runtime_digest(crate::enhanced_runtime::FEATURE_DEFAULTS_MVP, target)
-        .map_err(|error| AppError::Message(error.to_string()))?;
-    Ok(EnhancedEvalIdentity {
-        runtime_digest: digest,
-        enhanced_codex_commit: lock.enhanced_codex_commit.clone().unwrap_or_default(),
-        artifact_sha256: lock
-            .artifact_for_target(target)
-            .unwrap_or_default()
-            .to_string(),
-        ablation_profile: parsed.as_str().to_string(),
-        feature_flags: parsed.features(),
-        executable,
-    })
-}
-
-fn write_eval_enhanced_runtime_config(
-    codex_home: &Path,
-    identity: Option<&EnhancedEvalIdentity>,
-) -> AppResult<()> {
-    let Some(identity) = identity else {
-        return Ok(());
-    };
-    let payload = serde_json::json!({
-        "ablationProfile": identity.ablation_profile,
-        "runtimeDigest": identity.runtime_digest,
-        "enhancedCodexCommit": identity.enhanced_codex_commit,
-        "artifactSha256": identity.artifact_sha256,
-        "featureFlags": identity.feature_flags,
-        "executable": identity.executable,
-        "identityComplete": true,
-    });
-    std::fs::write(
-        codex_home.join("enhanced-runtime.json"),
-        serde_json::to_vec_pretty(&payload)
-            .map_err(|error| AppError::Message(format!("encode enhanced-runtime.json: {error}")))?,
-    )
-    .map_err(io_error("write enhanced-runtime.json"))?;
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_case(
     run_root: &Path,
@@ -4017,7 +3864,6 @@ async fn run_case(
     catalog_mode: &str,
     swe_turn_budget: Option<SweTurnBudget>,
     swe_token_budget: Option<SweTokenBudget>,
-    enhanced_identity: Option<&EnhancedEvalIdentity>,
 ) -> AppResult<TaskResult> {
     // Capture before `swe_token_budget` is moved into `register_task_with_budgets`
     // below — this is the limit the gateway's admission gate actually enforces
@@ -4050,7 +3896,6 @@ async fn run_case(
     }
     copy_tree(&prepared_root.join(&task.id).join("hidden"), &hidden)?;
     std::fs::create_dir_all(&codex_home).map_err(io_error("create isolated CODEX_HOME"))?;
-    write_eval_enhanced_runtime_config(&codex_home, enhanced_identity)?;
     if matches!(isolation, EvalIsolation::Windows(_)) {
         write_windows_eval_trust(&codex_home, &workspace)?;
     }
@@ -4184,7 +4029,6 @@ async fn run_case(
             forced_auto_compact_token_limit,
             task.reasoning_effort.as_deref(),
             compaction_engine,
-            enhanced_identity.map(|identity| identity.executable.as_path()),
         )
         .await?;
     let first_byte_ms = initial.first_byte_ms;
@@ -4257,7 +4101,6 @@ async fn run_case(
                     forced_auto_compact_token_limit,
                     task.reasoning_effort.as_deref(),
                     compaction_engine,
-                    enhanced_identity.map(|identity| identity.executable.as_path()),
                 )
                 .await?;
             let parsed = parse_codex_jsonl(&output.stdout);
@@ -4337,7 +4180,6 @@ async fn run_case(
                     .as_deref()
                     .or(task.reasoning_effort.as_deref()),
                 compaction_engine,
-                enhanced_identity.map(|identity| identity.executable.as_path()),
             )
             .await?;
         let parsed = parse_codex_jsonl(&output.stdout);
@@ -4609,43 +4451,6 @@ async fn run_case(
             metrics.tool_calls, task.expected_harness.min_tool_calls
         ));
     }
-    let requires_enhanced_mechanism =
-        enhanced_identity.is_some_and(|identity| identity.ablation_profile != "E0");
-    if requires_enhanced_mechanism {
-        for (name, expected) in &task.expected_harness.min_enhanced_events {
-            let observed = metrics
-                .enhanced_event_counts
-                .get(name)
-                .copied()
-                .unwrap_or(0);
-            if observed < *expected {
-                harness_expectation_misses
-                    .push(format!("enhanced_event:{name}={observed}/{expected}"));
-            }
-        }
-    }
-    let runtime_attribution = match enhanced_identity {
-        None => true,
-        Some(expected) => metrics.enhanced_runtime.as_ref().is_some_and(|observed| {
-            observed.feature_profile.as_deref() == Some(expected.ablation_profile.as_str())
-                && observed.runtime_digest.as_deref() == Some(expected.runtime_digest.as_str())
-                && observed.enhanced_commit.as_deref()
-                    == Some(expected.enhanced_codex_commit.as_str())
-                && observed.qwen_tool_reliability
-                    == Some(expected.feature_flags.qwen_tool_reliability)
-                && observed.deepseek_context_recovery
-                    == Some(expected.feature_flags.deepseek_context_recovery)
-                && observed.qwen_bounded_continuation
-                    == Some(expected.feature_flags.qwen_bounded_continuation)
-                && observed.repetition_notice.unwrap_or(false)
-                    == expected.feature_flags.repetition_notice
-                && observed.intent_continuation.unwrap_or(false)
-                    == expected.feature_flags.intent_continuation
-        }),
-    };
-    if !runtime_attribution {
-        protocol_violations.push("enhanced_runtime_identity_not_observed".into());
-    }
     if observed_compaction_count < task.expected_harness.min_compactions {
         protocol_violations.push("missing_compaction".into());
     }
@@ -4755,19 +4560,6 @@ async fn run_case(
         && session_id.is_some()
         && metrics.session_reinitializations == 0;
     let resource_budget = !any_timed_out && !limit_exceeded;
-    let mechanism_exercised = !requires_enhanced_mechanism
-        || task
-            .expected_harness
-            .min_enhanced_events
-            .iter()
-            .all(|(name, expected)| {
-                metrics
-                    .enhanced_event_counts
-                    .get(name)
-                    .copied()
-                    .unwrap_or(0)
-                    >= *expected
-            });
     let task_correctness_passed = task_acceptance && continuity_preserved;
     let protocol_qualified =
         transport_protocol && tool_protocol && protocol_recovered && !task_stall_watchdog_stop;
@@ -4779,8 +4571,6 @@ async fn run_case(
         && (!task.expected_harness.require_session_resume || session_resumed)
         && continuity_preserved
         && resource_budget
-        && runtime_attribution
-        && mechanism_exercised
         && observed_engine != "mixed"
         && (!compaction_expected || engine_matched);
     let layers = LayerResults {
@@ -4794,8 +4584,6 @@ async fn run_case(
         session_resumed,
         continuity_preserved,
         resource_budget,
-        runtime_attribution,
-        mechanism_exercised,
         promotion_eligible,
     };
     // The CLI's PASS/FAIL must represent the same layered qualification shown
@@ -5539,12 +5327,6 @@ fn merge_metrics(target: &mut EventMetrics, source: EventMetrics) {
     target.errors.extend(source.errors);
     target.commands.extend(source.commands);
     target.changed_files.extend(source.changed_files);
-    if source.enhanced_runtime.is_some() {
-        target.enhanced_runtime = source.enhanced_runtime;
-    }
-    for (name, count) in source.enhanced_event_counts {
-        *target.enhanced_event_counts.entry(name).or_default() += count;
-    }
 }
 
 /// Merge separately-started attempts. Unlike resumed phases, their token
@@ -5630,15 +5412,6 @@ fn merge_attempt_metrics(
     target
         .changed_files
         .extend(previous.changed_files.iter().cloned());
-    if target.enhanced_runtime.is_none() {
-        target.enhanced_runtime = previous.enhanced_runtime.clone();
-    }
-    for (name, count) in &previous.enhanced_event_counts {
-        *target
-            .enhanced_event_counts
-            .entry(name.clone())
-            .or_default() += count;
-    }
 }
 
 fn redact_event_metrics(metrics: &mut EventMetrics, task_token: &str) {
@@ -6028,7 +5801,6 @@ impl EvalIsolation {
         forced_auto_compact_token_limit: Option<u64>,
         reasoning_effort: Option<&str>,
         compaction_engine: &str,
-        codex_executable: Option<&Path>,
     ) -> AppResult<CommandOutput> {
         match self {
             Self::Docker(isolation) => {
@@ -6047,7 +5819,6 @@ impl EvalIsolation {
                         forced_auto_compact_token_limit,
                         reasoning_effort,
                         compaction_engine,
-                        codex_executable,
                     )
                     .await
             }
@@ -6067,7 +5838,6 @@ impl EvalIsolation {
                         forced_auto_compact_token_limit,
                         reasoning_effort,
                         compaction_engine,
-                        codex_executable,
                     )
                     .await
             }
@@ -6087,7 +5857,6 @@ impl EvalIsolation {
                         forced_auto_compact_token_limit,
                         reasoning_effort,
                         compaction_engine,
-                        codex_executable,
                     )
                     .await
             }
@@ -6230,7 +5999,6 @@ impl WindowsNativeIsolation {
         forced_auto_compact_token_limit: Option<u64>,
         reasoning_effort: Option<&str>,
         compaction_engine: &str,
-        codex_executable: Option<&Path>,
     ) -> AppResult<CommandOutput> {
         let mut args = vec!["exec".into()];
         args.extend([
@@ -6287,53 +6055,21 @@ impl WindowsNativeIsolation {
         append_reasoning_effort_config(&mut args, reasoning_effort);
         append_exec_prompt_args(&mut args, resume);
         let codex_home_value = codex_home.to_string_lossy().into_owned();
-        let enhanced_event_log = codex_home.join("enhanced-events.jsonl");
-        let _ = std::fs::remove_file(&enhanced_event_log);
-        let enhanced_event_log_value = enhanced_event_log.to_string_lossy().into_owned();
-        let enhanced_config = std::fs::read(codex_home.join("enhanced-runtime.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        let runtime_digest = enhanced_config
-            .as_ref()
-            .and_then(|value| value.get("runtimeDigest"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let enhanced_commit = enhanced_config
-            .as_ref()
-            .and_then(|value| value.get("enhancedCodexCommit"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let mut env = vec![
+        let env = [
             ("CODEX_HOME", codex_home_value.as_str()),
             ("OPENAI_API_KEY", token),
             ("PYTHONIOENCODING", "utf-8"),
             ("PYTHONUTF8", "1"),
-            (
-                "VELLUM_ENHANCED_EVENT_LOG",
-                enhanced_event_log_value.as_str(),
-            ),
         ];
-        if codex_executable.is_some() {
-            env.extend([
-                ("VELLUM_EXECUTION_PLANE", "enhanced-codex"),
-                ("VELLUM_RUNTIME_DIGEST", runtime_digest.as_str()),
-                ("VELLUM_ENHANCED_COMMIT", enhanced_commit.as_str()),
-            ]);
-        }
-        let program = eval_codex_program(codex_executable);
-        let mut output = run_process(
-            &program,
+        run_process(
+            "codex",
             &args,
             Some(workspace),
             Some(prompt.as_bytes()),
             timeout,
             &env,
         )
-        .await?;
-        append_jsonl_file(&mut output.stdout, &enhanced_event_log);
-        Ok(output)
+        .await
     }
 }
 
@@ -6565,7 +6301,6 @@ impl WindowsSandboxIsolation {
         forced_auto_compact_token_limit: Option<u64>,
         reasoning_effort: Option<&str>,
         compaction_engine: &str,
-        codex_executable: Option<&Path>,
     ) -> AppResult<CommandOutput> {
         // Windows Sandbox needs a short host-compute teardown interval after
         // its client exits. Without this gate, an immediately following VM
@@ -6594,17 +6329,6 @@ impl WindowsSandboxIsolation {
             .map_err(io_error("write Windows Sandbox prompt"))?;
         std::fs::copy(catalog, current.join("model-catalog.json"))
             .map_err(io_error("stage Windows Sandbox model catalog"))?;
-        // The artifact goes in exactly as it was verified. The digest the VM
-        // re-checks is therefore the pinned artifact's own, not a copy's.
-        let enhanced_codex_in_sandbox = if let Some(executable) = codex_executable {
-            let dest = current.join("enhanced-codex.exe");
-            std::fs::copy(executable, &dest).map_err(io_error(
-                "copy verified Enhanced Codex into Windows Sandbox mapping",
-            ))?;
-            Some(sha256_file(&dest)?)
-        } else {
-            None
-        };
         let rollout_offsets = snapshot_rollout_offsets(codex_home);
 
         let mut arguments = vec!["'exec'".to_string()];
@@ -6679,21 +6403,13 @@ Set-NetFirewallProfile -Profile Domain,Public,Private -DefaultOutboundAction Blo
 New-NetFirewallRule -DisplayName 'Vellum Eval Gateway' -Direction Outbound -Action Allow -RemoteAddress $hostIp -Protocol TCP -RemotePort {port} | Out-Null
 $env:OPENAI_API_KEY = {token}
 $env:CODEX_HOME = 'C:\VellumEval\codex-home'
-$env:VELLUM_ENHANCED_EVENT_LOG = 'C:\VellumEval\.vellum-current\enhanced-events.jsonl'
-$enhancedConfigPath = 'C:\VellumEval\codex-home\enhanced-runtime.json'
-if (Test-Path $enhancedConfigPath) {{
-  $enhancedConfig = Get-Content -Raw $enhancedConfigPath | ConvertFrom-Json
-  $env:VELLUM_EXECUTION_PLANE = 'enhanced-codex'
-  $env:VELLUM_RUNTIME_DIGEST = $enhancedConfig.runtimeDigest
-  $env:VELLUM_ENHANCED_COMMIT = $enhancedConfig.enhancedCodexCommit
-}}
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUTF8 = '1'
 $toolPaths = @('C:\CodexRuntime\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\codex-resources')
 if (Test-Path 'C:\Python') {{ $toolPaths += @('C:\Python', 'C:\Python\Scripts') }}
 if (Test-Path 'C:\Git') {{ $toolPaths += @('C:\Git\cmd', 'C:\Git\bin') }}
 $env:Path = ($toolPaths -join ';') + ';' + $env:Path
-{codex_assignment}
+$codex = 'C:\CodexRuntime\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe'
 $childScript = @'
 $ErrorActionPreference = 'Continue'
 $codex = '__VELLUM_CODEX__'
@@ -6717,19 +6433,6 @@ if ($timedOut) {{
   $process.WaitForExit()
 }}
 $exitCode = if ($timedOut) {{ -1 }} else {{ $process.ExitCode }}
-# An unsigned runtime is refused by code integrity with a message that names
-# neither the policy nor the rule. Both are recorded, and nowhere else, so on
-# a failed launch they belong beside the child's own stderr.
-if ($exitCode -ne 0 -and (Test-Path 'C:\VellumEval\.vellum-current\policy.log')) {{
-  $policyText = @('code integrity policy inside the sandbox:')
-  $policyText += @(Get-Content 'C:\VellumEval\.vellum-current\policy.log' | ForEach-Object {{ "  $_" }})
-  try {{
-    $ci = Get-WinEvent -LogName 'Microsoft-Windows-CodeIntegrity/Operational' -MaxEvents 20 -ErrorAction Stop
-    $policyText += 'code integrity log:'
-    $policyText += @($ci | ForEach-Object {{ "  [$($_.Id)] " + ($_.Message -replace "`r?`n", ' ') }})
-  }} catch {{ $policyText += "code integrity log: $($_.Exception.Message)" }}
-  [IO.File]::AppendAllText($stderrPath, ($policyText -join "`n") + "`n", $utf8)
-}}
 [IO.File]::WriteAllText('C:\VellumEval\.vellum-current\result.json', (@{{exitCode=$exitCode;timedOut=$timedOut}} | ConvertTo-Json -Compress), $utf8)
 }} catch {{
   $detail = ($_ | Out-String) + "`n" + ($_.ScriptStackTrace | Out-String)
@@ -6742,8 +6445,6 @@ shutdown.exe /s /t 0 /f
             token = ps_single_quoted(token),
             arguments = arguments.join(",\n  "),
             timeout_millis = timeout.as_millis().max(1),
-            codex_assignment =
-                windows_sandbox_codex_assignment(enhanced_codex_in_sandbox.as_deref()),
         );
         std::fs::write(current.join("run.ps1"), script)
             .map_err(io_error("write Windows Sandbox bootstrap"))?;
@@ -6751,12 +6452,7 @@ shutdown.exe /s /t 0 /f
         // In particular, never expose case_root: it also contains hidden/
         // and the post-agent verification workspace.
         let config_path = case_root.join(".vellum-sandbox.wsb");
-        let config_xml = self.config_xml(
-            workspace,
-            codex_home,
-            &current,
-            enhanced_codex_in_sandbox.is_some(),
-        )?;
+        let config_xml = self.config_xml(workspace, codex_home, &current)?;
         std::fs::write(&config_path, &config_xml)
             .map_err(io_error("write Windows Sandbox config"))?;
         let mut session_guard =
@@ -6810,7 +6506,6 @@ shutdown.exe /s /t 0 /f
             }
         }
         let stderr = read_text_file(&current.join("stderr.txt"));
-        append_jsonl_file(&mut stdout, &current.join("enhanced-events.jsonl"));
         let code = result
             .as_ref()
             .and_then(|value| value.get("exitCode"))
@@ -6841,25 +6536,13 @@ shutdown.exe /s /t 0 /f
         })
     }
 
-    /// `ProtectedClient` raises the sandbox's application-control posture,
-    /// and an ablation run turns it off: the pinned Codex runtime is a signed
-    /// release and runs either way, while an Enhanced Codex built from source
-    /// on this machine is refused outright.
-    ///
-    /// It is not the only thing in the way -- Smart App Control refuses the
-    /// same binary independently, and the bootstrap takes that policy offline
-    /// inside the VM. `windows_sandbox_codex_assignment` carries the evidence
-    /// for why signing cannot substitute for either.
-    ///
-    /// Nothing else relaxes: outbound traffic is still blocked except to the
-    /// eval gateway, and the mapped folders are unchanged -- in particular
-    /// the case root, which holds the hidden graders, stays unmapped.
+    /// Outbound traffic is blocked except to the eval gateway. The case root,
+    /// which holds the hidden graders, is never mapped.
     fn config_xml(
         &self,
         workspace: &Path,
         codex_home: &Path,
         invocation: &Path,
-        unsigned_runtime: bool,
     ) -> AppResult<String> {
         let mut mappings = windows_sandbox_model_mappings(workspace, codex_home, invocation);
         mappings.push(wsb_mapping(&self.runtime_root, "C:\\CodexRuntime", true));
@@ -6870,24 +6553,9 @@ shutdown.exe /s /t 0 /f
             mappings.push(wsb_mapping(root, "C:\\Git", true));
         }
         Ok(format!(
-            "<Configuration><VGpu>Disable</VGpu><Networking>Enable</Networking><AudioInput>Disable</AudioInput><VideoInput>Disable</VideoInput><ProtectedClient>{}</ProtectedClient><PrinterRedirection>Disable</PrinterRedirection><ClipboardRedirection>Disable</ClipboardRedirection><MemoryInMB>4096</MemoryInMB><MappedFolders>{}</MappedFolders></Configuration>",
-            if unsigned_runtime { "Disable" } else { "Enable" },
+            "<Configuration><VGpu>Disable</VGpu><Networking>Enable</Networking><AudioInput>Disable</AudioInput><VideoInput>Disable</VideoInput><ProtectedClient>Enable</ProtectedClient><PrinterRedirection>Disable</PrinterRedirection><ClipboardRedirection>Disable</ClipboardRedirection><MemoryInMB>4096</MemoryInMB><MappedFolders>{}</MappedFolders></Configuration>",
             mappings.join("")
         ))
-    }
-}
-
-fn append_jsonl_file(target: &mut String, path: &Path) {
-    let extra = read_text_file(path);
-    if extra.trim().is_empty() {
-        return;
-    }
-    if !target.is_empty() && !target.ends_with('\n') {
-        target.push('\n');
-    }
-    target.push_str(&extra);
-    if !target.ends_with('\n') {
-        target.push('\n');
     }
 }
 
@@ -7640,13 +7308,7 @@ impl DockerIsolation {
         forced_auto_compact_token_limit: Option<u64>,
         reasoning_effort: Option<&str>,
         compaction_engine: &str,
-        codex_executable: Option<&Path>,
     ) -> AppResult<CommandOutput> {
-        if codex_executable.is_some() {
-            return Err(AppError::Message(
-                "ablation profile E0–E5 cannot run on the Docker executor: Enhanced Codex requires the verified host or Windows Sandbox artifact, not the image-bundled Codex".into(),
-            ));
-        }
         let container = eval_container_name("agent");
         let mut args = self.base_args(workspace, codex_home, limits, &container);
         args.extend([
@@ -8665,73 +8327,6 @@ fn write_json(path: &Path, value: &impl Serialize) -> AppResult<()> {
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| AppError::Message(format!("serialize eval JSON: {error}")))?;
     std::fs::write(path, bytes).map_err(io_error("write eval JSON"))
-}
-
-fn eval_codex_program(executable: Option<&Path>) -> String {
-    executable
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "codex".into())
-}
-
-fn windows_sandbox_codex_assignment(expected_sha256: Option<&str>) -> String {
-    match expected_sha256 {
-        Some(expected) => {
-            let expected = expected.trim_start_matches("sha256:");
-            format!(
-                r#"# Smart App Control is what refuses a locally built runtime, and it is on
-# here for a reason that has nothing to do with this artifact: SAC enables
-# itself on a clean install, and every Windows Sandbox boot is one. The host
-# is an upgraded machine, so the same binary runs there untouched.
-#
-# SAC judges a file by whether Microsoft's reputation service already knows
-# its signer, so signing locally cannot satisfy it. That was measured, not
-# assumed: with a self-signed certificate trusted in both `CurrentUser\Root`
-# and `LocalMachine\Root`, the sandbox reported `signature: Valid` and blocked
-# the launch anyway, naming policy {{0283ac0f-fff1-49ae-ada1-8a933130cad6}}
-# `VerifiedAndReputableDesktop` in its code-integrity log.
-#
-# So the policy comes off instead. It is scoped to this boot of a VM that is
-# destroyed at shutdown, and it is the same trade `ProtectedClient` already
-# makes. Nothing else relaxes: outbound traffic stays blocked except to the
-# eval gateway. What still proves the bytes under test are the verified ones
-# is the SHA-256 recomputed below, over the artifact exactly as it was pinned.
-$policyNotes = @()
-$sacPolicy = '{{0283ac0f-fff1-49ae-ada1-8a933130cad6}}'
-$citool = 'C:\Windows\System32\CiTool.exe'
-# `CiTool --remove-policy` is refused for a built-in policy (0x80073BC3);
-# deleting the compiled policy and refreshing is what takes it offline.
-$cip = "C:\Windows\System32\CodeIntegrity\CiPolicies\Active\$sacPolicy.cip"
-if (Test-Path $cip) {{
-  try {{ Remove-Item -LiteralPath $cip -Force -ErrorAction Stop; $policyNotes += 'smart app control policy: deleted' }}
-  catch {{ $policyNotes += "smart app control policy: $($_.Exception.Message)" }}
-}} else {{ $policyNotes += 'smart app control policy: not present' }}
-try {{
-  Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState -Value 0 -Type DWord -ErrorAction Stop
-  $policyNotes += 'smart app control state: set to 0'
-}} catch {{ $policyNotes += "smart app control state: $($_.Exception.Message)" }}
-if (Test-Path $citool) {{
-  # Code integrity reloads policy on demand, so this takes effect without the
-  # reboot a sandbox cannot perform. CiTool pauses for a keypress; feed it one.
-  try {{ $policyNotes += ('refresh: ' + (('' | & $citool --refresh 2>&1 | Out-String).Trim())) }}
-  catch {{ $policyNotes += "refresh: $($_.Exception.Message)" }}
-}} else {{ $policyNotes += 'CiTool.exe: missing' }}
-try {{
-  $policyNotes += ('smart app control now: ' + (Get-ItemPropertyValue 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState -ErrorAction Stop))
-}} catch {{ $policyNotes += 'smart app control now: not set' }}
-[IO.File]::WriteAllLines('C:\VellumEval\.vellum-current\policy.log', $policyNotes, $utf8)
-$mapped = 'C:\VellumEval\.vellum-current\enhanced-codex.exe'
-$actual = (Get-FileHash -Algorithm SHA256 $mapped).Hash.ToLower()
-if ($actual -ne '{expected}') {{ throw "Enhanced Codex artifact SHA mismatch inside sandbox: expected sha256:{expected}, got sha256:$actual" }}
-# Run it from the VM's own disk. Paging a 350 MB image in over the mapped
-# folder for every process start is what pushed a case past its wall budget.
-$codex = 'C:\enhanced-codex.exe'
-Copy-Item -LiteralPath $mapped -Destination $codex -Force"#
-            )
-        }
-        None => {
-            r"$codex = 'C:\CodexRuntime\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe'".into()
-        }
-    }
 }
 
 fn sha256_file(path: &Path) -> AppResult<String> {
@@ -10261,11 +9856,6 @@ mod tests {
             canonical_contract_version: 2,
             schedule: "serial".into(),
             fail_fast: None,
-            ablation_profile: None,
-            runtime_digest: None,
-            enhanced_codex_commit: None,
-            enhanced_feature_flags: None,
-            enhanced_artifact_sha256: None,
             started_at: "2026-08-24T00:00:00Z".into(),
             completed_at: None,
             task_count: 1,
@@ -10326,11 +9916,6 @@ mod tests {
             canonical_contract_version: 2,
             schedule: "serial".into(),
             fail_fast: None,
-            ablation_profile: None,
-            runtime_digest: None,
-            enhanced_codex_commit: None,
-            enhanced_feature_flags: None,
-            enhanced_artifact_sha256: None,
             started_at: "2026-08-24T00:00:00Z".into(),
             completed_at: None,
             task_count: 1,

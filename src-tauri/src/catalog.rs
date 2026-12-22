@@ -86,7 +86,7 @@ fn apply_codex_catalog_schema_defaults(
     object.insert("supports_search_tool".into(), json!(true));
     object.remove("comp_hash");
     object.remove("tool_mode");
-    // Native multi-agent V2 is executed by the qualified Enhanced Codex host;
+    // Native multi-agent V2 is executed by the Codex host;
     // child requests still traverse this entry's ordinary provider adapter.
     object.insert("multi_agent_version".into(), json!("v2"));
 }
@@ -139,7 +139,7 @@ const OFFICIAL_ONLY_CATALOG_FIELDS: &[&str] = &[
 /// Whether the caller has opted into per-model compaction-aware catalog
 /// generation, and if so, this model's resolved policy (if any).
 ///
-/// `NotOptedIn` covers Desktop's Enhanced Runtime projection as well as tests,
+/// `NotOptedIn` covers Desktop's projection as well as tests,
 /// eval fixtures, and callers re-deriving an already-known catalog through
 /// `catalog_json`/`catalog_json_with_official` without a compaction map
 /// (`compaction_policies: None`). That path publishes `context_window` for

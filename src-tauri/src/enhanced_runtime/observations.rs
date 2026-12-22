@@ -1,16 +1,13 @@
 //! Credential-free, launch-scoped observations. Never a task authority.
-use super::{atomic::write_atomic, attestation::BridgeAttestationV1, ThreadRuntimeBinding};
+use super::{atomic::write_atomic, ThreadRuntimeBinding};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Mutex, OnceLock},
     time::Instant,
 };
-
-pub const OBSERVATION_FILE: &str = "enhanced-runtime/observations.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,8 +107,8 @@ impl RuntimeObservations {
     }
 
     /// Seed durable bindings as `attached`, not as running sessions. A bridge
-    /// restart must not make real task ownership disappear from the Enhanced
-    /// Core tab, but a binding alone is not evidence of a currently loaded
+    /// restart must not make real task ownership disappear from the file,
+    /// but a binding alone is not evidence of a currently loaded
     /// thread or active turn.
     pub fn seed_bindings(&mut self, bindings: &[ThreadRuntimeBinding]) {
         for binding in bindings {
@@ -171,100 +168,22 @@ impl RuntimeObservations {
     }
 }
 
-pub fn read(data_root: &Path) -> RuntimeObservations {
-    let mut report = std::fs::read(data_root.join(OBSERVATION_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<RuntimeObservations>(&bytes).ok())
-        .filter(|report| report.schema_version == 1)
-        .unwrap_or_else(|| RuntimeObservations {
-            freshness: "unavailable".into(),
-            ..Default::default()
-        });
-    if report.freshness == "unavailable" {
-        return report;
-    }
-    let attestation =
-        BridgeAttestationV1::read(&data_root.join(super::launch_manifest::ATTESTATION_FILE)).ok();
-    report.freshness = match attestation {
-        Some(ref live)
-            if live.is_live()
-                && live.bridge_pid == report.bridge_pid
-                && live.launch_id == report.launch_id =>
-        {
-            if chrono::Utc::now().timestamp() - report.updated_at > 15 {
-                "stale"
-            } else {
-                "current"
-            }
-        }
-        _ => "offline",
-    }
-    .into();
-    report
-}
-
-pub fn export(data_root: &Path) -> std::io::Result<PathBuf> {
-    let report = read(data_root);
-    let sessions: Vec<_> = report
-        .sessions
-        .values()
-        .map(|row| {
-            serde_json::json!({
-                "threadHash": hash(&row.thread_id),
-                "parentHash": row.parent_thread_id.as_deref().map(hash),
-                "plane": row.plane, "state": row.state, "lastActivity": row.last_activity
-            })
-        })
-        .collect();
-    let payload = serde_json::json!({
-        "schemaVersion": 1, "contractVersion": super::contracts::CONTRACT_VERSION,
-        "freshness": report.freshness, "updatedAt": report.updated_at,
-        "sessions": sessions,
-        "remote": {
-            "state": report.remote.state, "clientCount": report.remote.clients.len(),
-            "handshakeObserved": report.remote.handshake_observed,
-            "listObserved": report.remote.list_observed,
-            "historyObserved": report.remote.history_observed,
-            "streamObserved": report.remote.stream_observed,
-            "controlObserved": report.remote.control_observed,
-            "lastFailureStage": report.remote.last_failure_stage,
-            "lastErrorCode": report.remote.last_error_code
-        }
-    });
-    let path = data_root
-        .join("enhanced-runtime/diagnostics")
-        .join(format!("{}.json", ulid::Ulid::new()));
-    write_atomic(&path, &serde_json::to_vec_pretty(&payload)?)?;
-    Ok(path)
-}
-
-fn hash(value: &str) -> String {
-    hex::encode(Sha256::digest(value.as_bytes()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn historical_files_are_not_live_connections() {
+    fn a_turn_is_recorded_without_its_content() {
         let root = tempfile::tempdir().unwrap();
-        let mut report = RuntimeObservations::new("old".into());
-        report.write(&root.path().join(OBSERVATION_FILE)).unwrap();
-        assert_eq!(read(root.path()).freshness, "offline");
-    }
-    #[test]
-    fn export_does_not_include_thread_ids_or_message_content() {
-        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("observations.json");
         let mut report = RuntimeObservations::new("launch".into());
         report.observe(
             "official-codex",
             &serde_json::json!({
-                "method":"turn/started", "params":{"threadId":"private-thread","input":"SECRET"}
+                "method":"turn/started", "params":{"threadId":"thread-1","input":"SECRET"}
             }),
         );
-        report.write(&root.path().join(OBSERVATION_FILE)).unwrap();
-        let bytes = std::fs::read_to_string(export(root.path()).unwrap()).unwrap();
-        assert!(!bytes.contains("private-thread"));
+        report.write(&path).unwrap();
+        let bytes = std::fs::read_to_string(&path).unwrap();
         assert!(!bytes.contains("SECRET"));
         assert!(bytes.contains("running"));
     }

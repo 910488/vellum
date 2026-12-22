@@ -5,13 +5,12 @@ use std::path::{Path, PathBuf};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{watch, Mutex};
 
 use super::apply::{wait_kind_for, ApplyDecision};
 
 use super::cache::{recover_switch, stage_bytes, HostDisk};
-use super::core_slots::{set_pending, CoreSlots};
 use super::github::{matching_tags, SharedSource};
 use super::journal::{Journal, JournalEntry};
 use super::machine::{transition, UpdateEvent, UpdatePhase, WaitKind};
@@ -40,6 +39,7 @@ enum Flight {
 struct PersistedState {
     preferences: UpdatePreferences,
     remote_policies: Vec<RemoteUpdatePolicy>,
+    #[serde(deserialize_with = "known_layers")]
     layers: HashMap<String, LayerRecord>,
     restart_reasons_at_stage: Vec<String>,
     /// Unix seconds of the last check that reached GitHub.
@@ -50,6 +50,22 @@ struct PersistedState {
     /// state.json exists but could not be read. Shown as defaults; never saved.
     #[serde(skip)]
     unreadable: bool,
+}
+
+/// Drops layers of components this build does not have, so one of them does
+/// not make the whole state unreadable.
+fn known_layers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, LayerRecord>, D::Error> {
+    HashMap::<String, serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .filter(|(name, _)| UpdateComponent::parse(name).is_some())
+        .map(|(name, layer)| {
+            serde_json::from_value(layer)
+                .map(|layer| (name, layer))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,7 +137,6 @@ pub struct RemoteDeployRequest<'a> {
 pub trait ApplyExecutor: Send + Sync {
     fn install_desktop(&self, staged: &Path, version: &str) -> Result<(), String>;
     fn deploy_remote(&self, request: RemoteDeployRequest<'_>) -> Result<(), String>;
-    fn install_core(&self, staged: &Path, version: &str) -> Result<(), String>;
 }
 
 /// Cache/tree helper used when an `ApplyExecutor` is not injected.
@@ -158,15 +173,6 @@ impl ApplyExecutor for FsApplyExecutor {
 
     fn deploy_remote(&self, _request: RemoteDeployRequest<'_>) -> Result<(), String> {
         Err("signed remote-v* apply requires AppApplyExecutor (SSH host helper)".into())
-    }
-
-    fn install_core(&self, staged: &Path, version: &str) -> Result<(), String> {
-        let _ = staged;
-        CoreSlots::load(&self.root)
-            .pending
-            .filter(|slot| slot.version == version)
-            .ok_or_else(|| "verified core candidate is not pending".to_string())
-            .map(|_| ())
     }
 }
 
@@ -247,29 +253,13 @@ impl UpdateEngine {
             .map_err(|error| AppError::Message(error.to_string()))
     }
 
-    /// Whether what a waiting layer staged is still in place: the pending core
-    /// slot for Core, the downloaded asset for the others.
-    fn still_staged(
-        &self,
-        component: UpdateComponent,
-        record: &LayerRecord,
-        version: &str,
-    ) -> bool {
-        match component {
-            UpdateComponent::Core => {
-                super::pending_core(&self.root).is_some_and(|slot| slot.version == version)
-            }
-            _ => record.staged_asset.as_deref().is_some_and(Path::is_file),
-        }
-    }
-
-    /// Removes core trees, archives, and installers that nothing refers to.
+    /// Removes installers nothing refers to, and what earlier versions kept
+    /// for the Enhanced core.
     ///
-    /// Nothing else ever deleted them: each preview left a 416 MB core tree
-    /// (twice over when it was re-staged) plus its archives, ~6 GB within a
-    /// few days, until a Mac ran out of disk mid-download. Only versions
-    /// older than the newest one still referenced go, so a download that
-    /// started after the state was read is never touched.
+    /// Nothing else deletes them, and previews once filled a Mac's disk within
+    /// a few days. Only versions older than the newest one still referenced
+    /// go, so a download that started after the state was read is never
+    /// touched.
     pub fn prune_retired_versions(&self) {
         if !self.state_path().is_file() {
             return;
@@ -281,20 +271,16 @@ impl UpdateEngine {
             return;
         };
         let state = self.load();
-        // Every slot names a version to keep; without them the rollback core
-        // would look retired.
-        let Ok(slots) = CoreSlots::load_for_update(&self.root) else {
-            return;
-        };
         if state.unreadable {
             return;
         }
         let updates = self.root.join("updates");
-        for component in [UpdateComponent::Desktop, UpdateComponent::Core] {
+        remove_enhanced_core_leftovers(&updates);
+        for component in [UpdateComponent::Desktop] {
             let Some(record) = state.layers.get(component.as_str()) else {
                 continue;
             };
-            let mut keep: HashSet<String> = [
+            let keep: HashSet<String> = [
                 Some(&record.current_version),
                 record.available_version.as_ref(),
                 record.staged_version.as_ref(),
@@ -304,17 +290,6 @@ impl UpdateEngine {
             .flatten()
             .cloned()
             .collect();
-            if component == UpdateComponent::Core {
-                keep.extend(
-                    [&slots.active, &slots.pending, &slots.previous]
-                        .into_iter()
-                        .flatten()
-                        .map(|slot| slot.version.clone()),
-                );
-                // An identical core settles without a restart, so the tree
-                // Codex launched can fall out of every slot while it runs.
-                keep.extend(launched_core_version(&self.root));
-            }
             let Some(newest_kept) = keep
                 .iter()
                 .filter_map(|version| super::manifest::parse_version(version))
@@ -365,34 +340,15 @@ impl UpdateEngine {
             .or_insert_with(|| LayerRecord::new(current))
     }
 
-    pub fn snapshot(
-        &self,
-        current_desktop: &str,
-        current_remote: &str,
-        current_core: &str,
-    ) -> UpdateStatusSnapshot {
+    pub fn snapshot(&self, current_desktop: &str, current_remote: &str) -> UpdateStatusSnapshot {
         let state = self.load();
         let live = self.trust.live_enabled();
         let desktop = self.layer_status(&state, UpdateComponent::Desktop, current_desktop, live);
         let remote = self.layer_status(&state, UpdateComponent::Remote, current_remote, live);
-        let core = self.layer_status(&state, UpdateComponent::Core, current_core, live);
-        let attention = attention_from([&desktop, &remote, &core]);
-        // The command already resolves and verifies current_core. Do not hash
-        // the runtime again on each progress poll. Pending is a staged candidate,
-        // not an attestation that it is running; launch still verifies its tree.
-        let pending = CoreSlots::load(&self.root)
-            .pending
-            .filter(|slot| slot.path.is_file());
-        let core_runtime = super::CoreRuntimeStatus {
-            missing: current_core == "0.0.0",
-            active_version: (current_core != "0.0.0").then(|| current_core.to_string()),
-            pending_version: pending.map(|slot| slot.version),
-        };
+        let attention = attention_from([&desktop, &remote]);
         UpdateStatusSnapshot {
             desktop,
             remote,
-            core,
-            core_runtime,
             preferences: state.preferences,
             live_auto_update: live,
             attention,
@@ -408,35 +364,11 @@ impl UpdateEngine {
         current: &str,
         live: bool,
     ) -> LayerStatus {
-        let mut record = state
+        let record = state
             .layers
             .get(component.as_str())
             .cloned()
             .unwrap_or_else(|| LayerRecord::new(current));
-        if component == UpdateComponent::Core
-            && super::pending_core(&self.root).is_none()
-            && record.staged_version.as_deref() == Some(current)
-            && matches!(
-                record.phase,
-                UpdatePhase::WaitingForRestart | UpdatePhase::WaitingForIdle | UpdatePhase::Staged
-            )
-        {
-            record.phase = UpdatePhase::Applied;
-            record.available_version = None;
-            record.target_version = None;
-            record.failure_reason = None;
-        } else if component == UpdateComponent::Core
-            && super::pending_core(&self.root).is_none()
-            && record.staged_version.is_some()
-            && record.staged_version.as_deref() != Some(current)
-            && matches!(
-                record.phase,
-                UpdatePhase::WaitingForRestart | UpdatePhase::WaitingForIdle | UpdatePhase::Staged
-            )
-        {
-            record.phase = UpdatePhase::Failed;
-            record.failure_reason = Some("pendingCoreRejectedBeforeLaunch".into());
-        }
         let hosts = if component == UpdateComponent::Remote {
             state
                 .remote_policies
@@ -534,11 +466,7 @@ impl UpdateEngine {
         let mut state = self.load();
         let components = match component {
             Some(one) => vec![one],
-            None => vec![
-                UpdateComponent::Desktop,
-                UpdateComponent::Remote,
-                UpdateComponent::Core,
-            ],
+            None => vec![UpdateComponent::Desktop, UpdateComponent::Remote],
         };
         let mut listings = HashMap::new();
         for item in &components {
@@ -571,8 +499,7 @@ impl UpdateEngine {
             let record = Self::layer_mut(&mut state, item, current);
             let was_applied = record.phase == UpdatePhase::Applied;
             // A release that is already staged and waiting stays waiting. Marking
-            // it Available again makes the next download re-stage it: for Core
-            // that re-extracts the whole tree on every check.
+            // it Available again makes the next download fetch it again.
             let waiting = matches!(
                 record.phase,
                 UpdatePhase::Staged | UpdatePhase::WaitingForRestart | UpdatePhase::WaitingForIdle
@@ -602,7 +529,6 @@ impl UpdateEngine {
                 continue;
             }
             let mut candidates = Vec::new();
-            let mut signed_core_candidates = HashMap::new();
             for release in matching_tags(&listed.releases, item) {
                 let Some(manifest_asset) = release
                     .assets
@@ -645,9 +571,6 @@ impl UpdateEngine {
                     Ok(manifest) => {
                         persist_checked_manifest(&self.root, item, &manifest.version, &raw, &sig)
                             .map_err(|error| AppError::Message(error.to_string()))?;
-                        if item == UpdateComponent::Core {
-                            signed_core_candidates.insert(manifest.release_tag.clone(), (raw, sig));
-                        }
                         candidates.push(ReleaseCandidate {
                             manifest,
                             github_prerelease: release.prerelease,
@@ -692,23 +615,6 @@ impl UpdateEngine {
                     })
                     .expect("selection must refer to one of its candidates");
                 let manifest = selected.manifest;
-                if item == UpdateComponent::Core {
-                    let Some((raw, sig)) = signed_core_candidates.remove(&picked.release_tag)
-                    else {
-                        let record = Self::layer_mut(&mut state, item, current);
-                        record.failure_reason = Some("selectedCoreSignatureMissing".into());
-                        record.phase = UpdatePhase::Failed;
-                        continue;
-                    };
-                    if let Err(error) =
-                        persist_checked_manifest(&self.root, item, &manifest.version, &raw, &sig)
-                    {
-                        let record = Self::layer_mut(&mut state, item, current);
-                        record.failure_reason = Some(error.to_string());
-                        record.phase = UpdatePhase::Failed;
-                        continue;
-                    }
-                }
                 let record = Self::layer_mut(&mut state, item, current);
                 record.available_version = Some(picked.version.clone());
                 record.target_version = Some(picked.version);
@@ -720,7 +626,7 @@ impl UpdateEngine {
                 record.phase = match waiting {
                     Some((phase, Some(staged)))
                         if record.target_version.as_deref() == Some(staged.as_str())
-                            && self.still_staged(item, record, &staged) =>
+                            && record.staged_asset.as_deref().is_some_and(Path::is_file) =>
                     {
                         record.download_bytes = record.download_total;
                         phase
@@ -748,7 +654,7 @@ impl UpdateEngine {
         Ok(op)
     }
 
-    /// Downloads the asset for this machine (Desktop, Core).
+    /// Downloads the asset for this machine.
     pub async fn download(
         &self,
         component: UpdateComponent,
@@ -816,31 +722,6 @@ impl UpdateEngine {
             self.save(&state)?;
             return Ok(op);
         };
-        if component == UpdateComponent::Core && target == AssetTarget::local() {
-            if let Some((slot, source)) = self.reuse_local_core(&manifest)? {
-                set_pending(&self.root, slot.clone())
-                    .map_err(|error| AppError::Message(error.to_string()))?;
-                record.phase = UpdatePhase::Applied;
-                record.download_total = 0;
-                record.download_bytes = 0;
-                record.staged_asset = None;
-                record.staged_target = None;
-                self.save(&state)?;
-                let slots = CoreSlots::load(&self.root);
-                let keep_previous = slots.previous.as_ref().is_some_and(|previous| {
-                    launched_core_version(&self.root) == Some(previous.version.clone())
-                });
-                self.settle_pending_core(
-                    slot,
-                    &format!("core tree identical to {source}; download skipped"),
-                    keep_previous,
-                )?;
-                return Ok(UpdateOperation {
-                    phase: UpdatePhase::Applied,
-                    ..op
-                });
-            }
-        }
         record.download_total = asset.size;
         record.download_bytes = 0;
         self.save(&state)?;
@@ -908,60 +789,6 @@ impl UpdateEngine {
                     self.record_journal(&op, phase, reason)?;
                     return Ok(op);
                 }
-                if component == UpdateComponent::Core {
-                    let Some(core) = manifest.core.as_ref() else {
-                        record.phase = UpdatePhase::Failed;
-                        record.failure_reason = Some("missingCoreManifest".into());
-                        self.save(&state)?;
-                        return Ok(op);
-                    };
-                    let previous_launch = CoreSlots::load(&self.root)
-                        .active
-                        .and_then(|slot| slot.launch_id);
-                    match load_checked_manifest(&self.root, component, &manifest.version)
-                        .and_then(|(raw, sig)| {
-                            verify_signed_manifest(&raw, &sig, &self.trust)
-                                .map_err(|error| error.to_string())
-                                .and_then(|checked| {
-                                    if checked == manifest {
-                                        Ok((raw, sig))
-                                    } else {
-                                        Err("persisted core manifest does not match the selected release".into())
-                                    }
-                                })
-                        })
-                        .and_then(|(raw, sig)| {
-                            super::stage_verified_core(&self.root, &path, &manifest.version, core)
-                                .and_then(|slot| {
-                                    super::core_slots::persist_signed_core_trust(
-                                        &self.root,
-                                        &manifest.version,
-                                        &raw,
-                                        &sig,
-                                    )
-                                    .map_err(|error| error.to_string())?;
-                                    set_pending(&self.root, slot).map_err(|error| error.to_string())
-                                })
-                        }) {
-                        Ok(_) => {
-                            debug_assert_eq!(
-                                CoreSlots::load(&self.root)
-                                    .active
-                                    .and_then(|slot| slot.launch_id),
-                                previous_launch
-                            );
-                        }
-                        Err(error) => {
-                            record.phase = UpdatePhase::Failed;
-                            record.failure_reason = Some(error);
-                            let phase = record.phase;
-                            let reason = record.failure_reason.clone();
-                            self.save(&state)?;
-                            self.record_journal(&op, phase, reason)?;
-                            return Ok(op);
-                        }
-                    }
-                }
                 record.staged_asset = Some(path.clone());
                 record.staged_version = Some(manifest.version.clone());
                 record.staged_target = Some(target.clone());
@@ -981,67 +808,7 @@ impl UpdateEngine {
         let reason = record.failure_reason.clone();
         self.save(&state)?;
         self.record_journal(&op, phase, reason)?;
-        if component == UpdateComponent::Core && phase == UpdatePhase::WaitingForRestart {
-            match self.settle_pending_identical_to_active() {
-                Ok(true) => {
-                    return Ok(UpdateOperation {
-                        phase: UpdatePhase::Applied,
-                        ..op
-                    })
-                }
-                Ok(false) => {}
-                Err(error) => log::warn!("[Updates] identical core stays pending: {error}"),
-            }
-        }
         Ok(op)
-    }
-
-    fn reuse_local_core(
-        &self,
-        manifest: &UpdateManifest,
-    ) -> AppResult<Option<(super::core_slots::CoreSlot, String)>> {
-        // State is only an index. Recheck the original signed bytes before
-        // trusting the new file list, just as archive staging does.
-        let (raw, sig) =
-            load_checked_manifest(&self.root, UpdateComponent::Core, &manifest.version)
-                .map_err(AppError::Message)?;
-        let checked = verify_signed_manifest(&raw, &sig, &self.trust)
-            .map_err(|error| AppError::Message(error.to_string()))?;
-        if checked != *manifest {
-            return Err(AppError::Message(
-                "persisted core manifest does not match the selected release".into(),
-            ));
-        }
-        let core = manifest
-            .core
-            .as_ref()
-            .ok_or_else(|| AppError::Message("missingCoreManifest".into()))?;
-        let Some(target) = core.target(current_platform(), current_arch()) else {
-            return Ok(None);
-        };
-        let bundled =
-            crate::enhanced_runtime::desktop_manager::packaged_enhanced_executable(&self.root);
-        let Some((source, files)) = super::core_slots::matching_local_core(
-            &self.root,
-            core,
-            target,
-            &self.trust,
-            bundled.as_deref(),
-        ) else {
-            return Ok(None);
-        };
-        let slot = super::core_package::stage_local_core(
-            &self.root,
-            &manifest.version,
-            core,
-            target,
-            &files,
-            |from, to| std::fs::hard_link(from, to),
-        )
-        .map_err(AppError::Message)?;
-        super::core_slots::persist_signed_core_trust(&self.root, &manifest.version, &raw, &sig)
-            .map_err(|error| AppError::Message(error.to_string()))?;
-        Ok(Some((slot, source)))
     }
 
     pub fn cancel(&self, component: UpdateComponent) -> AppResult<UpdateOperation> {
@@ -1182,108 +949,6 @@ impl UpdateEngine {
         self.save(&state)
     }
 
-    fn reconcile_identical_bundled_core(&self) -> AppResult<()> {
-        if self.settle_pending_identical_to_active()? {
-            return Ok(());
-        }
-        let bundled =
-            crate::enhanced_runtime::desktop_manager::packaged_enhanced_executable(&self.root);
-        self.reconcile_core_with_bundled(bundled.as_deref())
-    }
-
-    /// Settles a pending core whose signed files are the active core's. A Mac
-    /// ships no bundled core, so such a pending used to wait for a managed
-    /// Codex restart that the update panel never offers, and the panel kept
-    /// asking for an update after every Vellum restart.
-    fn settle_pending_identical_to_active(&self) -> AppResult<bool> {
-        let slots = CoreSlots::load(&self.root);
-        // The running launch is on `previous` when an earlier identical core
-        // settled since Codex last started; that tree has to stay a slot.
-        let launched_previous = slots.previous.as_ref().is_some_and(|previous| {
-            launched_core_version(&self.root) == Some(previous.version.clone())
-        });
-        let (Some(active), Some(pending)) = (slots.active, slots.pending) else {
-            return Ok(false);
-        };
-        if !super::core_slots::same_core_tree(&active, &pending)
-            || !super::core_slots::verified_slot(&self.root, &pending, &self.trust)
-            || !super::core_slots::verified_slot(&self.root, &active, &self.trust)
-        {
-            return Ok(false);
-        }
-        self.settle_pending_core(
-            pending,
-            "pending core has the same signed files as the active core",
-            launched_previous,
-        )?;
-        Ok(true)
-    }
-
-    fn reconcile_core_with_bundled(&self, bundled: Option<&Path>) -> AppResult<()> {
-        // A verified active slot is still a runnable core; do not bypass its
-        // managed next-start handoff merely because no bundled image exists.
-        if bundled.is_none()
-            && CoreSlots::load(&self.root)
-                .active
-                .as_ref()
-                .is_some_and(|active| {
-                    super::core_slots::verified_slot(&self.root, active, &self.trust)
-                })
-        {
-            return Ok(());
-        }
-        let Some(slot) = CoreSlots::load(&self.root).pending else {
-            return Ok(());
-        };
-        if !super::core_slots::verified_slot(&self.root, &slot, &self.trust)
-            || bundled.is_some_and(|path| !super::core_slots::bundled_tree_matches(&slot, path))
-        {
-            return Ok(());
-        }
-        self.settle_pending_core(
-            slot,
-            if bundled.is_some() {
-                "pending core already matches the verified bundled tree"
-            } else {
-                "verified pending core recovered a missing bundled core"
-            },
-            false,
-        )
-    }
-
-    fn settle_pending_core(
-        &self,
-        slot: super::core_slots::CoreSlot,
-        note: &str,
-        keep_previous: bool,
-    ) -> AppResult<()> {
-        if keep_previous {
-            super::core_slots::promote_pending_keeping_previous(&self.root)
-        } else {
-            super::core_slots::promote_pending(&self.root)
-        }
-        .map_err(|error| AppError::Message(error.to_string()))?;
-        let mut state = self.load();
-        let record = Self::layer_mut(&mut state, UpdateComponent::Core, &slot.version);
-        record.current_version = slot.version.clone();
-        record.phase = UpdatePhase::Applied;
-        record.failure_reason = None;
-        record.available_version = None;
-        record.target_version = Some(slot.version.clone());
-        record.staged_version = None;
-        let op = UpdateOperation {
-            operation_id: record
-                .operation_id
-                .clone()
-                .unwrap_or_else(|| ulid::Ulid::new().to_string()),
-            component: UpdateComponent::Core,
-            phase: UpdatePhase::Applied,
-            target_version: Some(slot.version),
-        };
-        self.save(&state)?;
-        self.record_journal(&op, UpdatePhase::Applied, Some(note.into()))
-    }
-
     pub fn apply(
         &self,
         component: UpdateComponent,
@@ -1360,17 +1025,10 @@ impl UpdateEngine {
                             AppError::Message("remote apply requires live idle evidence".into())
                         })?,
                     }),
-                    UpdateComponent::Core => self.executor.install_core(&staged, &version),
                 };
                 match installed {
                     Ok(()) => {
-                        if component == UpdateComponent::Core {
-                            // The downloaded tree is pending, but only a live
-                            // bridge attestation may promote it. Keep the UI in
-                            // waiting-for-restart until that observation exists.
-                            super::arm_core_pending_apply();
-                            record.phase = UpdatePhase::WaitingForRestart;
-                        } else if component == UpdateComponent::Desktop {
+                        if component == UpdateComponent::Desktop {
                             // The installer has only been started; this process
                             // is about to exit. The relaunched build settles the
                             // outcome in `reconcile_desktop_after_restart`.
@@ -1414,10 +1072,6 @@ impl UpdateEngine {
             .get(component.as_str())
             .map(|layer| layer.current_version.clone())
             .unwrap_or_else(|| "0.0.0".into());
-        if component == UpdateComponent::Core {
-            super::core_slots::rollback_to_previous(&self.root)
-                .map_err(|error| AppError::Message(error.to_string()))?;
-        }
         let record = Self::layer_mut(&mut state, component, &current);
         record.phase = UpdatePhase::RolledBack;
         let op = new_operation(component, UpdatePhase::RolledBack);
@@ -1453,7 +1107,6 @@ impl UpdateEngine {
 pub struct Currents<'a> {
     pub desktop: &'a str,
     pub remote: &'a str,
-    pub core: &'a str,
     pub bridge_api: &'a str,
     pub remote_protocol: &'a str,
 }
@@ -1463,7 +1116,6 @@ impl<'a> Currents<'a> {
         match component {
             UpdateComponent::Desktop => self.desktop,
             UpdateComponent::Remote => self.remote,
-            UpdateComponent::Core => self.core,
         }
     }
 }
@@ -1496,22 +1148,37 @@ impl Drop for PruneClaim {
     }
 }
 
-/// The `updates/core/<version>` tree the running bridge was launched from.
-fn launched_core_version(root: &Path) -> Option<String> {
-    use crate::enhanced_runtime::launch_manifest::LaunchManifestV1;
-    let manifest = LaunchManifestV1::read(&LaunchManifestV1::path_in(root)).ok()?;
-    core_version_in(&manifest.enhanced?.executable)
-}
-
-fn core_version_in(executable: &Path) -> Option<String> {
-    let parts = executable
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    parts
-        .windows(3)
-        .find(|window| window[0] == "updates" && window[1] == "core")
-        .map(|window| window[2].clone())
+/// Deletes the core trees and archives of versions that installed the Enhanced
+/// core. Each is about 400 MB and nothing reads them. A bridge from before the
+/// upgrade may still be running one, so they stay until none is.
+fn remove_enhanced_core_leftovers(updates: &Path) {
+    let dirs = [
+        updates.join("core"),
+        updates.join("cache").join("core"),
+        updates.join("manifests").join("core"),
+    ];
+    if !dirs.iter().any(|dir| dir.is_dir()) {
+        return;
+    }
+    let root = std::fs::canonicalize(&dirs[0]).unwrap_or_else(|_| dirs[0].clone());
+    let in_use = crate::enhanced_runtime::process_info::process_images_matching(|image| {
+        image.components().any(|part| part.as_os_str() == "updates")
+    })
+    .into_iter()
+    .any(|image| {
+        std::fs::canonicalize(&image.executable)
+            .unwrap_or(image.executable)
+            .starts_with(&root)
+    });
+    if in_use {
+        return;
+    }
+    for dir in dirs.iter().filter(|dir| dir.is_dir()) {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => log::info!("[Updates] removed {}", dir.display()),
+            Err(error) => log::warn!("[Updates] cannot remove {}: {error}", dir.display()),
+        }
+    }
 }
 
 /// `commit_candidate` keeps the replaced tree as `previous` only so a crash
@@ -1560,9 +1227,9 @@ fn load_checked_manifest(
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     let dir = checked_manifest_dir(root, component, version);
     let raw = std::fs::read(dir.join("update-manifest.json"))
-        .map_err(|_| "signed core manifest is missing after check".to_string())?;
+        .map_err(|_| "signed manifest is missing after check".to_string())?;
     let signature = std::fs::read(dir.join("update-manifest.json.sig"))
-        .map_err(|_| "signed core signature is missing after check".to_string())?;
+        .map_err(|_| "signed manifest signature is missing after check".to_string())?;
     Ok((raw, signature))
 }
 
@@ -1574,16 +1241,13 @@ fn apply_condition(component: UpdateComponent, phase: UpdatePhase) -> String {
         (UpdateComponent::Remote, UpdatePhase::WaitingForIdle | UpdatePhase::Staged) => {
             "hostIdle".into()
         }
-        (UpdateComponent::Core, UpdatePhase::WaitingForRestart | UpdatePhase::Staged) => {
-            "nextCoreStart".into()
-        }
         (_, UpdatePhase::Failed | UpdatePhase::RolledBack) => "failed".into(),
         (_, UpdatePhase::Available) => "download".into(),
         _ => phase.as_str().into(),
     }
 }
 
-fn attention_from(layers: [&LayerStatus; 3]) -> UpdateAttention {
+fn attention_from(layers: [&LayerStatus; 2]) -> UpdateAttention {
     if layers
         .iter()
         .any(|layer| matches!(layer.phase, UpdatePhase::Failed | UpdatePhase::RolledBack))
@@ -1629,9 +1293,8 @@ fn now_secs() -> i64 {
 
 pub fn get_status(state: &AppState) -> UpdateStatusSnapshot {
     let engine = super::engine(&state.data_root());
-    let core_version = current_core_version(state);
-    let currents = current_versions(&core_version);
-    let mut snapshot = engine.snapshot(currents.desktop, currents.remote, currents.core);
+    let currents = current_versions();
+    let mut snapshot = engine.snapshot(currents.desktop, currents.remote);
     snapshot.restart_schedule = super::restart_schedule(state);
     snapshot
 }
@@ -1641,10 +1304,9 @@ pub async fn check_updates(
     component: Option<UpdateComponent>,
 ) -> AppResult<UpdateStatusSnapshot> {
     let engine = super::engine(&state.data_root());
-    let core_version = current_core_version(state);
-    let currents = current_versions(&core_version);
+    let currents = current_versions();
     engine.check(component, currents).await?;
-    let mut snapshot = engine.snapshot(currents.desktop, currents.remote, currents.core);
+    let mut snapshot = engine.snapshot(currents.desktop, currents.remote);
     snapshot.restart_schedule = super::restart_schedule(state);
     Ok(snapshot)
 }
@@ -1667,11 +1329,10 @@ pub async fn download_update(
             .map_err(|error| AppError::Message(error.to_string()))?
             .map_err(AppError::Message)?
         }
-        UpdateComponent::Desktop | UpdateComponent::Core => AssetTarget::local(),
+        UpdateComponent::Desktop => AssetTarget::local(),
     };
     let engine = super::engine(&state.data_root());
-    let core_version = current_core_version(state);
-    let currents = current_versions(&core_version);
+    let currents = current_versions();
     let reasons = state
         .runtime_status()
         .restart_reasons
@@ -1693,12 +1354,7 @@ pub fn reconcile_desktop_after_restart(state: &AppState) -> AppResult<Option<Upd
     }
     let integrity = super::install_integrity::installed_bridge_integrity();
     let engine = super::engine(&state.data_root());
-    let settled =
-        engine.reconcile_desktop_with_integrity(env!("CARGO_PKG_VERSION"), integrity.clone())?;
-    if integrity.is_ok() {
-        engine.reconcile_identical_bundled_core()?;
-    }
-    Ok(settled)
+    engine.reconcile_desktop_with_integrity(env!("CARGO_PKG_VERSION"), integrity)
 }
 
 pub fn cancel_download(state: &AppState, component: UpdateComponent) -> AppResult<UpdateOperation> {
@@ -1748,8 +1404,7 @@ fn apply_update_with_ui(
             host_id: host_id.clone().unwrap_or_default(),
         }),
     );
-    let core_version = current_core_version(state);
-    let currents = current_versions(&core_version);
+    let currents = current_versions();
     let evidence = match component {
         UpdateComponent::Remote => host_id
             .as_deref()
@@ -1777,10 +1432,6 @@ fn apply_update_with_ui(
                 evidence: evidence.clone(),
             })
         }
-        UpdateComponent::Core => crate::updates::idle_handoff_decision(
-            engine.load().preferences.core_idle_handoff,
-            &evidence,
-        ),
     };
     engine.apply(
         component,
@@ -1859,85 +1510,19 @@ impl ApplyExecutor for AppApplyExecutor {
             | crate::updates::ApplyDecision::Refuse { reason } => Err(reason),
         }
     }
-
-    fn install_core(&self, staged: &Path, version: &str) -> Result<(), String> {
-        FsApplyExecutor::new(self.state.data_root()).install_core(staged, version)
-    }
 }
 
 pub fn rollback_update(state: &AppState, component: UpdateComponent) -> AppResult<UpdateOperation> {
     super::engine(&state.data_root()).rollback(component)
 }
 
-fn current_versions(core: &str) -> Currents<'_> {
+fn current_versions() -> Currents<'static> {
     Currents {
         desktop: env!("CARGO_PKG_VERSION"),
         remote: env!("CARGO_PKG_VERSION"),
-        core,
         bridge_api: "1.0.0",
         remote_protocol: "3.0.0",
     }
-}
-
-fn current_core_version(state: &AppState) -> String {
-    current_core_version_at(&state.data_root())
-}
-
-/// What the cached core version was verified against: the slot index and
-/// the active executable's size and mtime. Any install, rollback or edit of
-/// the executable changes one of them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CoreVersionKey {
-    root: PathBuf,
-    slots: Option<Vec<u8>>,
-    executable: Option<(u64, Option<SystemTime>)>,
-}
-
-impl CoreVersionKey {
-    fn read(root: &Path) -> Self {
-        let slots = std::fs::read(CoreSlots::path(root)).ok();
-        let executable = CoreSlots::load(root).active.and_then(|slot| {
-            let metadata = std::fs::metadata(&slot.path).ok()?;
-            Some((metadata.len(), metadata.modified().ok()))
-        });
-        Self {
-            root: root.to_path_buf(),
-            slots,
-            executable,
-        }
-    }
-}
-
-static CORE_VERSION_CACHE: std::sync::Mutex<Option<(CoreVersionKey, String)>> =
-    std::sync::Mutex::new(None);
-
-/// Status, check and apply only need the running core's version. Verifying
-/// it hashes the whole signed tree (about 400 MB on macOS), and the update
-/// panel asks for status every second, so reuse the last verification until
-/// the slot index or the executable changes. Launch still verifies the
-/// tree itself through `resolve_enhanced_runtime`.
-fn current_core_version_at(root: &Path) -> String {
-    let key = CoreVersionKey::read(root);
-    if let Ok(cache) = CORE_VERSION_CACHE.lock() {
-        if let Some((cached_key, version)) = cache.as_ref() {
-            if *cached_key == key {
-                return version.clone();
-            }
-        }
-    }
-    let version = match super::resolve_enhanced_runtime(root) {
-        Some(runtime) if super::manifest::parse_version(&runtime.version).is_some() => {
-            runtime.version
-        }
-        Some(_) => env!("CARGO_PKG_VERSION").to_string(),
-        // Missing is not the installed Desktop version. Offer the compatible
-        // core release even when it matches the current Desktop version.
-        None => "0.0.0".into(),
-    };
-    if let Ok(mut cache) = CORE_VERSION_CACHE.lock() {
-        *cache = Some((key, version.clone()));
-    }
-    version
 }
 
 pub fn progress_from(op: &UpdateOperation) -> UpdateProgress {
@@ -1956,39 +1541,6 @@ pub fn progress_from(op: &UpdateOperation) -> UpdateProgress {
 mod tests {
     use super::*;
 
-    #[test]
-    fn cached_core_version_is_keyed_on_the_slot_index_and_executable() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let empty = CoreVersionKey::read(root);
-        assert_eq!(empty, CoreVersionKey::read(root));
-
-        let exe = root.join("codex");
-        std::fs::write(&exe, b"core-a").unwrap();
-        let slots = CoreSlots::path(root);
-        std::fs::create_dir_all(slots.parent().unwrap()).unwrap();
-        let index = serde_json::json!({
-            "active": {
-                "version": "0.2.10",
-                "digest": "sha256:00",
-                "protocol": "",
-                "path": exe,
-                "helpers": []
-            }
-        });
-        std::fs::write(&slots, serde_json::to_vec(&index).unwrap()).unwrap();
-        let installed = CoreVersionKey::read(root);
-        assert_ne!(empty, installed, "an install changes the slot index");
-        assert!(installed.executable.is_some());
-
-        std::fs::write(&exe, b"core-a-but-longer").unwrap();
-        assert_ne!(
-            installed,
-            CoreVersionKey::read(root),
-            "replacing the executable invalidates the cached verification"
-        );
-    }
-    use crate::updates::core_slots::CoreSlot;
     use crate::updates::github::{GithubAsset, GithubRelease, ListedReleases, MemorySource};
     use crate::updates::manifest::{
         sign_raw, AssetRef, CompatRange, DataFormat, MANIFEST_SCHEMA_VERSION,
@@ -1997,34 +1549,15 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
-    use std::io::Write;
     use std::sync::Arc;
 
     /// A name each layer's asset rules accept on the platform running the test.
     fn fixture_asset_name(component: UpdateComponent) -> &'static str {
         match component {
-            UpdateComponent::Core => "payload.zip",
             UpdateComponent::Remote => "vellum-remote-fixture.tar.gz",
             UpdateComponent::Desktop if cfg!(target_os = "macos") => "Vellum.app.tar.gz",
             UpdateComponent::Desktop => "Vellum_x64-setup.exe",
         }
-    }
-
-    #[test]
-    fn missing_core_is_reported_in_the_update_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let (engine, _) = fixture_engine(
-            dir.path(),
-            UpdateComponent::Core,
-            "0.3.2",
-            &core_archive(),
-            Arc::new(RecordingExecutor::default()),
-        );
-        let snapshot = engine.snapshot("0.3.1", "0.3.1", "0.0.0");
-        assert!(snapshot.core_runtime.missing);
-        assert!(snapshot.core_runtime.active_version.is_none());
-        assert!(snapshot.core_runtime.pending_version.is_none());
-        assert_eq!(snapshot.core.current_version, "0.0.0");
     }
 
     fn signed_fixture(
@@ -2034,42 +1567,6 @@ mod tests {
         bytes: &[u8],
     ) -> (Vec<u8>, Vec<u8>, UpdateManifest) {
         let hash = hex::encode(Sha256::digest(bytes));
-        let core = (component == UpdateComponent::Core).then(|| {
-            use crate::updates::manifest::{CoreFile, CoreManifest, CoreTarget};
-            CoreManifest {
-                upstream_commit: "a".repeat(40),
-                enhanced_commit: "b".repeat(40),
-                feature_profile: "test".into(),
-                protocol_schema_sha256: format!(
-                    "sha256:{}",
-                    hex::encode(Sha256::digest(b"schema"))
-                ),
-                protocol_compat: CompatRange::new(">=1 <2"),
-                targets: vec![CoreTarget {
-                    platform: current_platform().into(),
-                    arch: current_arch().into(),
-                    asset: "payload.zip".into(),
-                    executable: "codex.exe".into(),
-                    helpers: vec!["codex-command-runner.exe".into()],
-                    uncompressed_size: 10,
-                    protocol_schema_sha256: String::new(),
-                    files: vec![
-                        CoreFile {
-                            path: "codex.exe".into(),
-                            size: 4,
-                            sha256: hex::encode(Sha256::digest(b"core")),
-                            executable: true,
-                        },
-                        CoreFile {
-                            path: "codex-command-runner.exe".into(),
-                            size: 6,
-                            sha256: hex::encode(Sha256::digest(b"helper")),
-                            executable: true,
-                        },
-                    ],
-                }],
-            }
-        });
         let manifest = UpdateManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             component,
@@ -2091,184 +1588,70 @@ mod tests {
                 size: bytes.len() as u64,
                 sha256: hash,
             }],
-            core,
         };
         let raw = serde_json::to_vec(&manifest).unwrap();
         let sig = sign_raw(&raw, signing).to_vec();
         (raw, sig, manifest)
     }
 
-    fn core_archive() -> Vec<u8> {
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        {
-            let mut zip = zip::ZipWriter::new(&mut bytes);
-            let options = zip::write::SimpleFileOptions::default();
-            zip.start_file("codex.exe", options).unwrap();
-            zip.write_all(b"core").unwrap();
-            zip.start_file("codex-command-runner.exe", options).unwrap();
-            zip.write_all(b"helper").unwrap();
-            zip.finish().unwrap();
-        }
-        bytes.into_inner()
-    }
-
     #[tokio::test]
-    async fn download_does_not_clear_restart_reasons_or_active_core() {
+    async fn a_downloaded_desktop_keeps_restart_reasons_and_keeps_waiting_when_checked_again() {
         let dir = tempfile::tempdir().unwrap();
-        let signing = SigningKey::from_bytes(&[3u8; 32]);
-        let trust = TrustStore::from_key("test-key", signing.verifying_key());
-        let payload = core_archive();
-        let (raw, sig, _) = signed_fixture(&signing, UpdateComponent::Core, "0.2.0", &payload);
-        let mut releases = HashMap::new();
-        releases.insert("https://example/manifest".into(), raw);
-        releases.insert("https://example/sig".into(), sig);
-        releases.insert("asset://payload.zip".into(), payload);
-        let listed = ListedReleases {
-            etag: None,
-            not_modified: false,
-            rate_limited: false,
-            retry_after_secs: 0,
-            releases: vec![GithubRelease {
-                tag_name: "core-v0.2.0".into(),
-                prerelease: false,
-                draft: false,
-                published_at: None,
-                assets: vec![
-                    GithubAsset {
-                        name: "update-manifest.json".into(),
-                        size: 1,
-                        browser_download_url: "https://example/manifest".into(),
-                    },
-                    GithubAsset {
-                        name: "update-manifest.json.sig".into(),
-                        size: 64,
-                        browser_download_url: "https://example/sig".into(),
-                    },
-                ],
-            }],
-        };
-        let engine = UpdateEngine::open(
+        let (engine, currents) = fixture_engine(
             dir.path(),
-            trust,
-            Arc::new(MemorySource { releases, listed }),
+            UpdateComponent::Desktop,
+            "0.3.0",
+            b"desk",
+            Arc::new(RecordingExecutor::default()),
         );
-        let slots = CoreSlots {
-            active: Some(CoreSlot {
-                version: "bundled".into(),
-                digest: "sha256:old".into(),
-                protocol: "p".into(),
-                protocol_compat: "*".into(),
-                path: PathBuf::from("old"),
-                helpers: Vec::new(),
-                files: Vec::new(),
-                enhanced_commit: String::new(),
-                feature_profile: String::new(),
-                launch_id: Some("launch-keep".into()),
-            }),
-            ..CoreSlots::default()
-        };
-        slots.save(dir.path()).unwrap();
-        let currents = Currents {
-            desktop: "0.2.9",
-            remote: "0.2.9",
-            core: "bundled",
-            bridge_api: "1.0.0",
-            remote_protocol: "3.0.0",
-        };
-        engine
-            .check(Some(UpdateComponent::Core), currents)
-            .await
-            .unwrap();
+        assert!(engine.snapshot("0.2.9", "0.2.9").checked_at.is_none());
+        engine.check(None, currents).await.unwrap();
+        let available = engine.snapshot("0.2.9", "0.2.9");
+        assert_eq!(available.desktop.phase, UpdatePhase::Available);
+        // The panel says when Vellum last looked, so the check must be remembered.
+        assert!(available.checked_at.is_some());
         engine
             .download(
-                UpdateComponent::Core,
+                UpdateComponent::Desktop,
                 currents,
                 vec!["catalogRestored".into()],
             )
             .await
             .unwrap();
-        let persisted = engine.load();
         assert_eq!(
-            persisted.restart_reasons_at_stage,
+            engine.load().restart_reasons_at_stage,
             vec!["catalogRestored".to_string()]
         );
-        let slots = CoreSlots::load(dir.path());
+        let staged = engine.snapshot("0.2.9", "0.2.9").desktop;
+        assert_eq!(staged.phase, UpdatePhase::WaitingForRestart);
+        assert_eq!(staged.current_version, "0.2.9");
+        assert_eq!(staged.staged_version.as_deref(), Some("0.3.0"));
+
+        // Checking again finds the same release. It is already staged, so it
+        // keeps waiting instead of being offered (and downloaded) again.
+        engine
+            .check(Some(UpdateComponent::Desktop), currents)
+            .await
+            .unwrap();
         assert_eq!(
-            slots.active.unwrap().launch_id.as_deref(),
-            Some("launch-keep")
+            engine.snapshot("0.2.9", "0.2.9").desktop.phase,
+            UpdatePhase::WaitingForRestart
         );
-        assert_eq!(slots.pending.unwrap().version, "0.2.0");
-        let snap = engine.snapshot("0.2.9", "0.2.9", "bundled");
-        assert_eq!(snap.core.phase, UpdatePhase::WaitingForRestart);
-        assert_eq!(snap.core.current_version, "bundled");
-        assert_eq!(snap.core.staged_version.as_deref(), Some("0.2.0"));
-        assert_eq!(snap.core.available_version.as_deref(), Some("0.2.0"));
-        assert_eq!(snap.core_runtime.pending_version.as_deref(), Some("0.2.0"));
 
-        // Checking again finds the same release. It is already pending, so it
-        // keeps waiting instead of being offered (and re-staged) again.
-        engine
-            .check(Some(UpdateComponent::Core), currents)
-            .await
+        // Once the staged installer is gone the same release is offered again.
+        let asset = engine.load().layers["desktop"]
+            .staged_asset
+            .clone()
             .unwrap();
-        let rechecked = engine.snapshot("0.2.9", "0.2.9", "bundled");
-        assert_eq!(rechecked.core.phase, UpdatePhase::WaitingForRestart);
-        assert_eq!(rechecked.core.staged_version.as_deref(), Some("0.2.0"));
-
-        // Once the pending slot is gone the same release is offered again.
-        let mut without_pending = CoreSlots::load(dir.path());
-        without_pending.pending = None;
-        without_pending.save(dir.path()).unwrap();
+        std::fs::remove_file(asset).unwrap();
         engine
-            .check(Some(UpdateComponent::Core), currents)
+            .check(Some(UpdateComponent::Desktop), currents)
             .await
             .unwrap();
         assert_eq!(
-            engine.snapshot("0.2.9", "0.2.9", "bundled").core.phase,
+            engine.snapshot("0.2.9", "0.2.9").desktop.phase,
             UpdatePhase::Available
         );
-        engine
-            .download(UpdateComponent::Core, currents, Vec::new())
-            .await
-            .unwrap();
-        assert_eq!(
-            CoreSlots::load(dir.path()).pending.unwrap().version,
-            "0.2.0"
-        );
-
-        super::super::core_slots::promote_pending(dir.path()).unwrap();
-        let promoted = engine.snapshot("0.2.9", "0.2.9", "0.2.0");
-        assert_eq!(promoted.core.phase, UpdatePhase::Applied);
-        assert_eq!(promoted.core.current_version, "0.2.0");
-        assert!(promoted.core.available_version.is_none());
-        assert!(!promoted.core_runtime.missing);
-        assert_eq!(
-            promoted.core_runtime.active_version.as_deref(),
-            Some("0.2.0")
-        );
-        assert!(promoted.core_runtime.pending_version.is_none());
-    }
-
-    #[tokio::test]
-    async fn automatic_check_includes_signed_core_releases() {
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Arc::new(RecordingExecutor::default());
-        let (engine, currents) = fixture_engine(
-            dir.path(),
-            UpdateComponent::Core,
-            "0.3.0",
-            b"ignored-for-core",
-            recorder,
-        );
-        assert!(engine
-            .snapshot("0.2.9", "0.2.9", "bundled")
-            .checked_at
-            .is_none());
-        engine.check(None, currents).await.unwrap();
-        let snapshot = engine.snapshot("0.2.9", "0.2.9", "bundled");
-        assert_eq!(snapshot.core.phase, UpdatePhase::Available);
-        // The panel says when Vellum last looked, so the check must be remembered.
-        assert!(snapshot.checked_at.is_some());
     }
 
     #[tokio::test]
@@ -2308,9 +1691,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut engine, currents) = fixture_engine(
             dir.path(),
-            UpdateComponent::Core,
+            UpdateComponent::Desktop,
             "0.3.0",
-            b"core",
+            b"desk",
             Arc::new(RecordingExecutor::default()),
         );
         let source = Arc::new(ConditionalSource {
@@ -2329,8 +1712,8 @@ mod tests {
         assert_eq!(source.fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(
             reopened
-                .snapshot("0.2.9", "0.2.9", "bundled")
-                .core
+                .snapshot("0.2.9", "0.2.9")
+                .desktop
                 .available_version
                 .as_deref(),
             Some("0.3.0")
@@ -2383,7 +1766,6 @@ mod tests {
         let currents = Currents {
             desktop: "0.2.9",
             remote: "0.2.9",
-            core: "bundled",
             bridge_api: "1.0.0",
             remote_protocol: "3.0.0",
         };
@@ -2460,51 +1842,40 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_slot_index_keeps_the_rollback_core_and_is_never_replaced() {
+    fn state_with_a_core_layer_from_an_earlier_version_still_loads() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let engine = engine_without_releases(root);
-        let mut state = PersistedState::default();
-        state
-            .layers
-            .insert("core".into(), LayerRecord::new("0.3.0"));
-        engine.save(&state).unwrap();
-        let rollback = root.join("updates").join("core").join("0.2.0");
-        std::fs::create_dir_all(&rollback).unwrap();
-        // A directory in its place: it exists, but reading it fails.
-        let index = CoreSlots::path(root);
-        std::fs::create_dir_all(&index).unwrap();
-
-        engine.prune_retired_versions();
-        assert!(rollback.is_dir(), "the slots it cannot read may name it");
-
-        assert!(super::super::core_slots::promote_pending(root).is_err());
-        assert!(index.is_dir(), "the index must not be replaced");
-    }
-
-    #[test]
-    fn an_unparseable_slot_index_is_kept_aside_before_starting_over() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let index = CoreSlots::path(root);
-        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
-        std::fs::write(&index, b"{\"active\": tru").unwrap();
-
-        super::super::core_slots::promote_pending(root).unwrap();
-
-        let kept: Vec<_> = std::fs::read_dir(index.parent().unwrap())
-            .unwrap()
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("core-slots.json.unreadable-")
+        let engine = engine_without_releases(dir.path());
+        std::fs::create_dir_all(engine.state_path().parent().unwrap()).unwrap();
+        let layer = |phase: &str, staged: &str| {
+            serde_json::json!({
+                "phase": phase, "currentVersion": "0.4.0", "availableVersion": staged,
+                "stagedVersion": staged, "operationId": "op", "targetVersion": staged,
+                "failureReason": null, "releaseNotes": null, "downloadBytes": 1,
+                "downloadTotal": 1, "stagedAsset": null, "manifest": null,
+                "signedManifestPath": null, "signedSignaturePath": null, "stagedTarget": null
             })
-            .collect();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(std::fs::read(kept[0].path()).unwrap(), b"{\"active\": tru");
-        assert_eq!(CoreSlots::load(root), CoreSlots::default());
+        };
+        let mut stored = serde_json::to_value(PersistedState::default()).unwrap();
+        stored["layers"] = serde_json::json!({
+            "desktop": layer("waitingForRestart", "0.5.0"),
+            "core": layer("waitingForRestart", "0.6.0"),
+        });
+        stored["preferences"]["autoCheck"] = false.into();
+        stored["preferences"]["coreIdleHandoff"] = true.into();
+        std::fs::write(engine.state_path(), serde_json::to_vec(&stored).unwrap()).unwrap();
+
+        let state = engine.load();
+
+        assert!(!state.unreadable);
+        assert_eq!(state.layers.keys().collect::<Vec<_>>(), ["desktop"]);
+        assert_eq!(
+            state.layers["desktop"].staged_version.as_deref(),
+            Some("0.5.0")
+        );
+        assert!(!state.preferences.auto_check);
+        engine.save(&state).unwrap();
+        let saved = std::fs::read_to_string(engine.state_path()).unwrap();
+        assert!(!saved.contains("coreIdleHandoff") && !saved.contains("\"core\""));
     }
 
     #[test]
@@ -2547,51 +1918,40 @@ mod tests {
             path
         };
         // Nothing is pruned until there is state to say what is in use.
+        tree(&["desktop", "0.1.0", "current"]);
         tree(&["core", "0.1.0", "current"]);
         engine.prune_retired_versions();
+        assert!(updates.join("desktop").join("0.1.0").is_dir());
         assert!(updates.join("core").join("0.1.0").is_dir());
 
         let mut state = PersistedState::default();
-        state
-            .layers
-            .insert("desktop".into(), LayerRecord::new("0.2.0"));
-        let mut core = LayerRecord::new("0.4.0");
-        core.staged_version = Some("0.5.0".into());
-        state.layers.insert("core".into(), core);
+        let mut desktop = LayerRecord::new("0.4.0");
+        desktop.staged_version = Some("0.5.0".into());
+        state.layers.insert("desktop".into(), desktop);
         engine.save(&state).unwrap();
-        let slot = |version: &str| {
-            serde_json::json!({"version": version, "digest": "d", "protocol": "p",
-                "path": "x", "helpers": [], "launchId": null})
-        };
-        let slots: CoreSlots = serde_json::from_value(serde_json::json!({
-            "active": slot("0.4.0"), "pending": slot("0.5.0"), "previous": slot("0.3.0")
-        }))
-        .unwrap();
-        slots.save(root).unwrap();
 
-        for version in ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0", "0.6.0"] {
-            tree(&["core", version, "current"]);
-            tree(&["cache", "core", version]);
-        }
-        for version in ["0.1.0", "0.2.0", "0.3.0"] {
+        for version in ["0.1.0", "0.2.0", "0.4.0", "0.5.0", "0.6.0"] {
             tree(&["desktop", version, "current"]);
             tree(&["cache", "desktop", version]);
         }
-        tree(&["core", "not-a-version"]);
+        tree(&["desktop", "not-a-version"]);
         // A finished switch leaves its backup behind; an unfinished one keeps it.
-        tree(&["core", "0.5.0", "previous"]);
-        std::fs::write(updates.join("core/0.5.0/current/.complete"), b"ok").unwrap();
+        tree(&["desktop", "0.5.0", "previous"]);
+        std::fs::write(updates.join("desktop/0.5.0/current/.complete"), b"ok").unwrap();
         std::fs::write(
-            updates.join("core/0.5.0/switch.json"),
+            updates.join("desktop/0.5.0/switch.json"),
             br#"{"phase":"done"}"#,
         )
         .unwrap();
-        tree(&["core", "0.4.0", "previous"]);
+        tree(&["desktop", "0.4.0", "previous"]);
         std::fs::write(
-            updates.join("core/0.4.0/switch.json"),
+            updates.join("desktop/0.4.0/switch.json"),
             br#"{"phase":"renamingCandidate"}"#,
         )
         .unwrap();
+        tree(&["cache", "core", "0.4.0"]);
+        tree(&["manifests", "core", "0.4.0"]);
+        tree(&["manifests", "desktop", "0.4.0"]);
 
         engine.prune_retired_versions();
 
@@ -2601,29 +1961,30 @@ mod tests {
                 .fold(updates.clone(), |p, part| p.join(part))
                 .exists()
         };
-        for base in [&["core"][..], &["cache", "core"][..]] {
+        for base in [&["desktop"][..], &["cache", "desktop"][..]] {
             let at = |version: &str| present(&[base, &[version]].concat());
             assert!(
                 !at("0.1.0") && !at("0.2.0"),
-                "retired cores stay in {base:?}"
+                "retired installers stay in {base:?}"
             );
-            assert!(
-                at("0.3.0") && at("0.4.0") && at("0.5.0"),
-                "slot versions go"
-            );
+            assert!(at("0.4.0") && at("0.5.0"), "referenced versions go");
             assert!(
                 at("0.6.0"),
                 "a version newer than every reference is a download in flight"
             );
         }
-        assert!(present(&["core", "not-a-version"]));
-        assert!(!present(&["core", "0.5.0", "previous"]));
-        assert!(present(&["core", "0.4.0", "previous"]));
-        for base in [&["desktop"][..], &["cache", "desktop"][..]] {
-            let at = |version: &str| present(&[base, &[version]].concat());
-            assert!(!at("0.1.0"), "old desktop installer stays in {base:?}");
-            assert!(at("0.2.0") && at("0.3.0"));
+        assert!(present(&["desktop", "not-a-version"]));
+        assert!(!present(&["desktop", "0.5.0", "previous"]));
+        assert!(present(&["desktop", "0.4.0", "previous"]));
+        // Nothing uses the Enhanced core an earlier version downloaded.
+        for retired in [
+            &["core"][..],
+            &["cache", "core"][..],
+            &["manifests", "core"][..],
+        ] {
+            assert!(!present(retired), "{retired:?} stays");
         }
+        assert!(present(&["manifests", "desktop", "0.4.0"]));
     }
 
     #[test]
@@ -2675,7 +2036,6 @@ mod tests {
     struct RecordingExecutor {
         desktop: std::sync::Mutex<Vec<String>>,
         remote: std::sync::Mutex<Vec<String>>,
-        core: std::sync::Mutex<Vec<String>>,
         fail: bool,
     }
 
@@ -2684,7 +2044,6 @@ mod tests {
             Self {
                 desktop: std::sync::Mutex::new(Vec::new()),
                 remote: std::sync::Mutex::new(Vec::new()),
-                core: std::sync::Mutex::new(Vec::new()),
                 fail: false,
             }
         }
@@ -2714,18 +2073,6 @@ mod tests {
                 Ok(())
             }
         }
-
-        fn install_core(&self, staged: &Path, version: &str) -> Result<(), String> {
-            self.core
-                .lock()
-                .expect("core recorder")
-                .push(format!("{}:{version}", staged.display()));
-            if self.fail {
-                Err("install skipped".into())
-            } else {
-                Ok(())
-            }
-        }
     }
 
     fn fixture_engine(
@@ -2737,8 +2084,6 @@ mod tests {
     ) -> (UpdateEngine, Currents<'static>) {
         let signing = SigningKey::from_bytes(&[7u8; 32]);
         let trust = TrustStore::from_key("test-key", signing.verifying_key());
-        let core_payload = (component == UpdateComponent::Core).then(core_archive);
-        let payload = core_payload.as_deref().unwrap_or(payload);
         let (raw, sig, _) = signed_fixture(&signing, component, version, payload);
         let mut releases = HashMap::new();
         releases.insert("https://example/manifest".into(), raw);
@@ -2780,7 +2125,6 @@ mod tests {
         let currents = Currents {
             desktop: "0.2.9",
             remote: "0.2.9",
-            core: "bundled",
             bridge_api: "1.0.0",
             remote_protocol: "3.0.0",
         };
@@ -2838,7 +2182,7 @@ mod tests {
             "Allow must invoke install_desktop; a phase-only flip is a bug"
         );
         assert_eq!(
-            engine.snapshot("0.2.9", "0.2.9", "bundled").desktop.phase,
+            engine.snapshot("0.2.9", "0.2.9").desktop.phase,
             UpdatePhase::Applying
         );
 
@@ -2846,7 +2190,7 @@ mod tests {
             engine.reconcile_desktop_after_restart("0.3.1").unwrap(),
             Some(UpdatePhase::Applied)
         );
-        let snap = engine.snapshot("0.3.1", "0.2.9", "bundled");
+        let snap = engine.snapshot("0.3.1", "0.2.9");
         assert_eq!(snap.desktop.phase, UpdatePhase::Applied);
         assert_eq!(snap.desktop.current_version, "0.3.1");
         assert_eq!(snap.desktop.staged_version, None);
@@ -2890,7 +2234,7 @@ mod tests {
             engine.reconcile_desktop_after_restart("0.2.9").unwrap(),
             Some(UpdatePhase::Failed)
         );
-        let snap = engine.snapshot("0.2.9", "0.2.9", "bundled");
+        let snap = engine.snapshot("0.2.9", "0.2.9");
         assert_eq!(snap.desktop.phase, UpdatePhase::Failed);
         assert_eq!(
             snap.desktop.failure_reason.as_deref(),
@@ -2948,12 +2292,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            engine.snapshot("0.3.1", "0.2.9", "bundled").desktop.phase,
+            engine.snapshot("0.3.1", "0.2.9").desktop.phase,
             UpdatePhase::Failed
         );
         engine.prepare_cached_desktop_repair().unwrap();
         assert_eq!(
-            engine.snapshot("0.3.1", "0.2.9", "bundled").desktop.phase,
+            engine.snapshot("0.3.1", "0.2.9").desktop.phase,
             UpdatePhase::WaitingForRestart
         );
     }
@@ -3005,7 +2349,7 @@ mod tests {
                 next.check(Some(UpdateComponent::Desktop), current)
                     .await
                     .unwrap();
-                let desktop = next.snapshot(running, "0.2.9", "bundled").desktop;
+                let desktop = next.snapshot(running, "0.2.9").desktop;
                 if published != "0.3.2" {
                     assert_eq!(desktop.phase, UpdatePhase::Failed);
                     assert_eq!(
@@ -3019,14 +2363,14 @@ mod tests {
                     assert!(desktop.failure_reason.is_none());
                     next.prepare_cached_desktop_repair().unwrap();
                     assert_eq!(
-                        next.snapshot(running, "0.2.9", "bundled").desktop.phase,
+                        next.snapshot(running, "0.2.9").desktop.phase,
                         UpdatePhase::Available
                     );
                     next.download(UpdateComponent::Desktop, current, Vec::new())
                         .await
                         .unwrap();
                     assert_eq!(
-                        next.snapshot(running, "0.2.9", "bundled")
+                        next.snapshot(running, "0.2.9")
                             .desktop
                             .staged_version
                             .as_deref(),
@@ -3035,341 +2379,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[tokio::test]
-    async fn a_core_with_the_active_cores_files_settles_without_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let (first, currents) = fixture_engine(
-            dir.path(),
-            UpdateComponent::Core,
-            "0.3.1",
-            &core_archive(),
-            Arc::new(RecordingExecutor::default()),
-        );
-        first
-            .check(Some(UpdateComponent::Core), currents)
-            .await
-            .unwrap();
-        first
-            .download(UpdateComponent::Core, currents, Vec::new())
-            .await
-            .unwrap();
-        // Nothing is active yet, so the first core still waits for its launch.
-        assert_eq!(
-            first.load().layers["core"].phase,
-            UpdatePhase::WaitingForRestart
-        );
-        super::super::core_slots::promote_pending(dir.path()).unwrap();
-
-        // The next nightly re-labels the same build.
-        let (second, currents) = fixture_engine(
-            dir.path(),
-            UpdateComponent::Core,
-            "0.3.2",
-            &core_archive(),
-            Arc::new(RecordingExecutor::default()),
-        );
-        let currents = Currents {
-            core: "0.3.1",
-            ..currents
-        };
-        second
-            .check(Some(UpdateComponent::Core), currents)
-            .await
-            .unwrap();
-        let settled = second
-            .download(UpdateComponent::Core, currents, Vec::new())
-            .await
-            .unwrap();
-        assert_eq!(settled.phase, UpdatePhase::Applied);
-        let slots = CoreSlots::load(dir.path());
-        assert!(slots.pending.is_none());
-        assert_eq!(slots.active.unwrap().version, "0.3.2");
-        assert_eq!(slots.previous.unwrap().version, "0.3.1");
-        let record = &second.load().layers["core"];
-        assert_eq!(record.phase, UpdatePhase::Applied);
-        assert_eq!(record.current_version, "0.3.2");
-        assert!(record.staged_version.is_none());
-    }
-
-    #[test]
-    fn a_core_with_one_different_file_is_not_the_same_core() {
-        let file = |name: &str, sha: &str| super::super::core_slots::CoreSlotFile {
-            path: PathBuf::from(format!("/data/updates/core/0.3.1/current/{name}")),
-            size: 4,
-            sha256: sha.into(),
-        };
-        let active = CoreSlot {
-            version: "0.3.1".into(),
-            digest: "sha256:aa".into(),
-            path: PathBuf::from("/data/updates/core/0.3.1/current/codex"),
-            helpers: vec![PathBuf::from("/data/updates/core/0.3.1/current/helper")],
-            files: vec![file("codex", "aa"), file("helper", "bb")],
-            ..CoreSlot::default()
-        };
-        let relabeled = CoreSlot {
-            version: "0.3.2".into(),
-            digest: "AA".into(),
-            path: PathBuf::from("/data/updates/core/0.3.2/current/codex"),
-            helpers: vec![PathBuf::from("/data/updates/core/0.3.2/current/helper")],
-            files: vec![file("helper", "sha256:BB"), file("codex", "aa")],
-            ..active.clone()
-        };
-        assert!(super::super::core_slots::same_core_tree(
-            &active, &relabeled
-        ));
-        let rebuilt = CoreSlot {
-            files: vec![file("codex", "aa"), file("helper", "cc")],
-            ..relabeled.clone()
-        };
-        assert!(!super::super::core_slots::same_core_tree(&active, &rebuilt));
-        let other_protocol = CoreSlot {
-            protocol: "next".into(),
-            ..relabeled
-        };
-        assert!(!super::super::core_slots::same_core_tree(
-            &active,
-            &other_protocol
-        ));
-    }
-
-    #[tokio::test]
-    async fn identical_active_or_pending_core_skips_every_asset_fetch() {
-        struct CountFetch {
-            inner: SharedSource,
-            calls: std::sync::atomic::AtomicUsize,
-        }
-        impl super::super::github::ReleaseSource for CountFetch {
-            fn list_releases(
-                &self,
-                repo: &str,
-                etag: Option<&str>,
-            ) -> Result<ListedReleases, String> {
-                self.inner.list_releases(repo, etag)
-            }
-            fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
-                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.inner.fetch_bytes(url)
-            }
-        }
-        for (active, changed_helper) in [(true, false), (false, false), (true, true)] {
-            let dir = tempfile::tempdir().unwrap();
-            let (first, currents) = fixture_engine(
-                dir.path(),
-                UpdateComponent::Core,
-                "0.3.1",
-                &core_archive(),
-                Arc::new(RecordingExecutor::default()),
-            );
-            first
-                .check(Some(UpdateComponent::Core), currents)
-                .await
-                .unwrap();
-            first
-                .download(UpdateComponent::Core, currents, Vec::new())
-                .await
-                .unwrap();
-            if active {
-                super::super::core_slots::promote_pending(dir.path()).unwrap();
-            }
-            let (mut next, currents) = fixture_engine(
-                dir.path(),
-                UpdateComponent::Core,
-                "0.3.2",
-                &core_archive(),
-                Arc::new(RecordingExecutor::default()),
-            );
-            let currents = Currents {
-                core: "0.3.1",
-                ..currents
-            };
-            next.check(Some(UpdateComponent::Core), currents)
-                .await
-                .unwrap();
-            if changed_helper {
-                let mut state = next.load();
-                let record = state.layers.get_mut("core").unwrap();
-                let manifest = record.manifest.as_mut().unwrap();
-                manifest.core.as_mut().unwrap().targets[0].files[1].sha256 =
-                    hex::encode(Sha256::digest(b"Helper"));
-                let raw = serde_json::to_vec(manifest).unwrap();
-                let sig = sign_raw(&raw, &SigningKey::from_bytes(&[7u8; 32]));
-                persist_checked_manifest(dir.path(), UpdateComponent::Core, "0.3.2", &raw, &sig)
-                    .unwrap();
-                next.save(&state).unwrap();
-            }
-            let source = Arc::new(CountFetch {
-                inner: next.source.clone(),
-                calls: Default::default(),
-            });
-            next.source = source.clone();
-            let operation = next
-                .download(UpdateComponent::Core, currents, Vec::new())
-                .await
-                .unwrap();
-            let calls = source.calls.load(std::sync::atomic::Ordering::SeqCst);
-            if changed_helper {
-                assert_eq!(calls, 1, "a different signed helper must download");
-                continue;
-            }
-            assert_eq!(calls, 0);
-            assert_eq!(operation.phase, UpdatePhase::Applied);
-            let slots = CoreSlots::load(dir.path());
-            let slot = slots.active.unwrap();
-            assert_eq!(slot.version, "0.3.2");
-            assert!(slots.pending.is_none());
-            assert!(super::super::core_slots::verified_slot(
-                dir.path(),
-                &slot,
-                &next.trust
-            ));
-            let state = next.load();
-            assert_eq!(state.layers["core"].phase, UpdatePhase::Applied);
-            assert_eq!(state.layers["core"].download_total, 0);
-            assert!(state.layers["core"].staged_version.is_none());
-            assert!(Journal::load(dir.path())
-                .by_id(&operation.operation_id)
-                .unwrap()
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains("download skipped"));
-        }
-    }
-
-    #[test]
-    fn the_launched_core_version_is_read_from_its_tree() {
-        assert_eq!(
-            core_version_in(Path::new(
-                "/Users/me/Library/Application Support/vellum/updates/core/0.2.10-nightly.1/current/codex"
-            ))
-            .as_deref(),
-            Some("0.2.10-nightly.1")
-        );
-        assert_eq!(
-            core_version_in(Path::new("/Applications/Vellum.app/codex")),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn missing_bundled_core_recovers_verified_pending_with_helpers() {
-        let dir = tempfile::tempdir().unwrap();
-        let (engine, currents) = fixture_engine(
-            dir.path(),
-            UpdateComponent::Core,
-            "0.3.1",
-            &core_archive(),
-            Arc::new(RecordingExecutor::default()),
-        );
-        engine
-            .check(Some(UpdateComponent::Core), currents)
-            .await
-            .unwrap();
-        engine
-            .download(UpdateComponent::Core, currents, Vec::new())
-            .await
-            .unwrap();
-        let pending = CoreSlots::load(dir.path()).pending.unwrap();
-        engine.reconcile_core_with_bundled(None).unwrap();
-        let resolved =
-            super::super::core_slots::resolve_enhanced_runtime_with(dir.path(), &engine.trust)
-                .unwrap();
-        assert_eq!(resolved.path, pending.path);
-        assert_eq!(resolved.helpers, pending.helpers);
-        assert!(!resolved.helpers.is_empty());
-        assert!(CoreSlots::load(dir.path()).pending.is_none());
-        let record = &engine.load().layers["core"];
-        assert_eq!(record.phase, UpdatePhase::Applied);
-        assert_eq!(record.current_version, "0.3.1");
-        assert_eq!(record.target_version.as_deref(), Some("0.3.1"));
-    }
-
-    #[tokio::test]
-    async fn missing_bundled_core_does_not_promote_a_tampered_pending_helper() {
-        let dir = tempfile::tempdir().unwrap();
-        let (engine, currents) = fixture_engine(
-            dir.path(),
-            UpdateComponent::Core,
-            "0.3.1",
-            &core_archive(),
-            Arc::new(RecordingExecutor::default()),
-        );
-        engine
-            .check(Some(UpdateComponent::Core), currents)
-            .await
-            .unwrap();
-        engine
-            .download(UpdateComponent::Core, currents, Vec::new())
-            .await
-            .unwrap();
-        let pending = CoreSlots::load(dir.path()).pending.unwrap();
-        std::fs::write(&pending.helpers[0], b"tampered").unwrap();
-        engine.reconcile_core_with_bundled(None).unwrap();
-        assert!(CoreSlots::load(dir.path()).pending.is_some());
-        assert!(CoreSlots::load(dir.path()).active.is_none());
-    }
-
-    #[tokio::test]
-    async fn identical_bundled_core_settles_pending_only_after_all_signed_files_match() {
-        let dir = tempfile::tempdir().unwrap();
-        let payload = core_archive();
-        let (engine, currents) = fixture_engine(
-            dir.path(),
-            UpdateComponent::Core,
-            "0.3.1",
-            &payload,
-            Arc::new(RecordingExecutor::default()),
-        );
-        engine
-            .check(Some(UpdateComponent::Core), currents)
-            .await
-            .unwrap();
-        let downloaded = engine
-            .download(UpdateComponent::Core, currents, Vec::new())
-            .await
-            .unwrap();
-        assert_eq!(downloaded.target_version.as_deref(), Some("0.3.1"));
-        assert_eq!(
-            Journal::load(dir.path())
-                .by_id(&downloaded.operation_id)
-                .unwrap()
-                .target_version
-                .as_deref(),
-            Some("0.3.1")
-        );
-        let bundled_dir = dir.path().join("bundled");
-        std::fs::create_dir(&bundled_dir).unwrap();
-        let bundled = bundled_dir.join("vellum-enhanced-codex.exe");
-        std::fs::write(&bundled, b"core").unwrap();
-        engine.reconcile_core_with_bundled(Some(&bundled)).unwrap();
-        assert!(
-            CoreSlots::load(dir.path()).pending.is_some(),
-            "matching executable alone cannot skip helper verification"
-        );
-        std::fs::write(bundled_dir.join("codex-command-runner.exe"), b"helper").unwrap();
-        engine.reconcile_core_with_bundled(Some(&bundled)).unwrap();
-        let slots = CoreSlots::load(dir.path());
-        assert!(slots.pending.is_none());
-        assert_eq!(slots.active.unwrap().version, "0.3.1");
-        engine
-            .check(
-                Some(UpdateComponent::Core),
-                Currents {
-                    core: "0.3.1",
-                    ..currents
-                },
-            )
-            .await
-            .unwrap();
-        let state = engine.load();
-        assert_eq!(state.layers["core"].phase, UpdatePhase::Applied);
-        assert_eq!(state.layers["core"].current_version, "0.3.1");
-        assert_eq!(
-            state.layers["core"].target_version.as_deref(),
-            Some("0.3.1")
-        );
     }
 
     #[test]
@@ -3405,31 +2414,22 @@ mod tests {
         });
         let (engine, currents) = fixture_engine(
             dir.path(),
-            UpdateComponent::Core,
+            UpdateComponent::Desktop,
             "0.4.0",
-            b"core-payload",
+            b"desk-payload",
             recorder.clone(),
         );
         engine
-            .check(Some(UpdateComponent::Core), currents)
+            .check(Some(UpdateComponent::Desktop), currents)
             .await
             .unwrap();
         engine
-            .download(UpdateComponent::Core, currents, Vec::new())
+            .download(UpdateComponent::Desktop, currents, Vec::new())
             .await
             .unwrap();
-        let before = CoreSlots::load(dir.path());
-        assert_eq!(
-            before
-                .active
-                .as_ref()
-                .and_then(|slot| slot.launch_id.as_deref()),
-            None
-        );
-        assert_eq!(before.pending.as_ref().unwrap().version, "0.4.0");
         let op = engine
             .apply(
-                UpdateComponent::Core,
+                UpdateComponent::Desktop,
                 ApplyDecision::Allow,
                 currents,
                 None,
@@ -3438,12 +2438,14 @@ mod tests {
             .unwrap();
         assert_eq!(op.phase, UpdatePhase::Failed);
         assert!(
-            !recorder.core.lock().unwrap().is_empty(),
-            "failed apply still has to attempt install_core"
+            !recorder.desktop.lock().unwrap().is_empty(),
+            "failed apply still has to attempt install_desktop"
         );
-        let after = CoreSlots::load(dir.path());
-        assert_eq!(after.pending.unwrap().version, "0.4.0");
-        assert!(after.active.is_none());
+        assert_eq!(
+            engine.load().layers["desktop"].staged_version.as_deref(),
+            Some("0.4.0"),
+            "the staged installer stays for a retry"
+        );
     }
 
     #[tokio::test]
@@ -3500,7 +2502,6 @@ mod tests {
                 size: payload.len() as u64,
                 sha256: hash,
             }],
-            core: None,
         };
         let raw = serde_json::to_vec(&manifest).unwrap();
         let sig = sign_raw(&raw, &signing).to_vec();
@@ -3547,7 +2548,6 @@ mod tests {
         let currents = Currents {
             desktop: "0.2.9",
             remote: "0.2.9",
-            core: "bundled",
             bridge_api: "1.0.0",
             remote_protocol: "3.0.0",
         };
@@ -3648,96 +2648,6 @@ mod tests {
         assert_eq!(
             recorder.remote.lock().unwrap().clone(),
             vec![format!("host-a:{}:0.6.0", op.operation_id)]
-        );
-    }
-
-    #[test]
-    fn core_rollback_does_not_report_success_when_slot_save_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let signing = SigningKey::from_bytes(&[5u8; 32]);
-        let trust = TrustStore::from_key("test-key", signing.verifying_key());
-        let engine = UpdateEngine::open(
-            dir.path(),
-            trust,
-            Arc::new(MemorySource {
-                releases: HashMap::new(),
-                listed: ListedReleases {
-                    etag: None,
-                    not_modified: false,
-                    rate_limited: false,
-                    retry_after_secs: 0,
-                    releases: Vec::new(),
-                },
-            }),
-        );
-        CoreSlots {
-            active: Some(CoreSlot {
-                version: "new".into(),
-                digest: "sha256:new".into(),
-                protocol: "p".into(),
-                protocol_compat: "*".into(),
-                path: PathBuf::from("new"),
-                helpers: Vec::new(),
-                files: Vec::new(),
-                enhanced_commit: String::new(),
-                feature_profile: String::new(),
-                launch_id: None,
-            }),
-            previous: Some(CoreSlot {
-                version: "old".into(),
-                digest: "sha256:old".into(),
-                protocol: "p".into(),
-                protocol_compat: "*".into(),
-                path: PathBuf::from("old"),
-                helpers: Vec::new(),
-                files: Vec::new(),
-                enhanced_commit: String::new(),
-                feature_profile: String::new(),
-                launch_id: None,
-            }),
-            ..CoreSlots::default()
-        }
-        .save(dir.path())
-        .unwrap();
-        let mut state = PersistedState::default();
-        state.layers.insert(
-            UpdateComponent::Core.as_str().to_string(),
-            LayerRecord {
-                phase: UpdatePhase::Applied,
-                current_version: "new".into(),
-                available_version: None,
-                staged_version: None,
-                operation_id: None,
-                target_version: None,
-                failure_reason: None,
-                release_notes: None,
-                download_bytes: 0,
-                download_total: 0,
-                staged_asset: None,
-                manifest: None,
-                signed_manifest_path: None,
-                signed_signature_path: None,
-                staged_target: None,
-            },
-        );
-        engine.save(&state).unwrap();
-        let slots_path = super::super::core_slots::CoreSlots::path(dir.path());
-        std::fs::remove_file(&slots_path).unwrap();
-        std::fs::create_dir_all(&slots_path).unwrap();
-        let result = engine.rollback(UpdateComponent::Core);
-        assert!(
-            result.is_err(),
-            "slot-save failure must not return RolledBack"
-        );
-        let after = engine.load();
-        assert_eq!(
-            after.layers.get("core").map(|layer| layer.phase),
-            Some(UpdatePhase::Applied),
-            "persisted phase must stay Applied when the slot switch fails"
-        );
-        assert_ne!(
-            after.layers.get("core").map(|layer| layer.phase),
-            Some(UpdatePhase::RolledBack)
         );
     }
 }

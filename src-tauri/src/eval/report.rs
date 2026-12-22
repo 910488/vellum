@@ -426,7 +426,7 @@ pub fn write_html_report_with_baseline(
             format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
                  <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
-                 <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                 <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 escape(&result.task_id),
                 escape(&result.model),
                 gate_text(result.layers.task_acceptance),
@@ -441,8 +441,6 @@ pub fn write_html_report_with_baseline(
                 gate_text(result.task_correctness_passed),
                 gate_text(result.performance_qualified),
                 gate_text(result.protocol_qualified),
-                gate_text(result.layers.runtime_attribution),
-                gate_text(result.layers.mechanism_exercised),
                 escape(
                     result
                         .requested_compaction_engine
@@ -775,7 +773,6 @@ pub fn write_html_report_with_baseline(
          <th>Compaction applied</th>\
          <th>Session resumed</th><th>Continuity</th><th>Budget</th>\
          <th>Task correctness</th><th>Performance</th><th>Protocol</th>\
-         <th>Runtime attributed</th><th>Mechanism exercised</th>\
          <th>Requested engine</th><th>Observed engine</th><th>Engine matched</th>\
          </tr></thead><tbody>{layer_rows}</tbody></table>\
          <h2>Case diagnostics</h2><table><thead><tr>\
@@ -1276,11 +1273,6 @@ mod tests {
             canonical_contract_version: 2,
             schedule: "round-robin".into(),
             fail_fast: None,
-            ablation_profile: None,
-            runtime_digest: None,
-            enhanced_codex_commit: None,
-            enhanced_feature_flags: None,
-            enhanced_artifact_sha256: None,
             started_at: "now".into(),
             completed_at: Some("later".into()),
             task_count: 1,
@@ -1391,8 +1383,6 @@ mod tests {
                 session_resumed: true,
                 continuity_preserved: true,
                 resource_budget: true,
-                runtime_attribution: true,
-                mechanism_exercised: true,
                 promotion_eligible: passed,
             },
         }

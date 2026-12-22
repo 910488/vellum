@@ -1452,7 +1452,7 @@ fn write_vellum_provider(
 /// requires a `/backend-api/codex` base URL -- stays false, and Codex does not
 /// send ChatGPT backend routes to a gateway that has none.
 ///
-/// The Enhanced model map binds Official catalog slugs to this table by name;
+/// The bridge's model map binds Official catalog slugs to this table by name;
 /// see `TrustedModelProviderMap::from_catalog`.
 fn write_vellum_official_provider(
     document: &mut DocumentMut,
@@ -1687,7 +1687,7 @@ pub fn apply_proxy_config(
     // switch is off, so a fresh install remains opt-in.
     set_feature(&mut document, "standalone_web_search", true);
     // Preserve Codex's native remote-compaction transport for Official models,
-    // which Enhanced binds to the `vellum-official` provider. The proxy
+    // which the bridge binds to the `vellum-official` provider. The proxy
     // forwards an Official `/responses/compact` upstream unchanged. The
     // non-OpenAI `vellum` provider does not satisfy the capability gate and
     // therefore uses native local compaction for third-party routes.
@@ -1698,8 +1698,7 @@ pub fn apply_proxy_config(
     // comes from the catalog instead: `remote_compaction_v2` above carries an
     // Official trigger to Vellum, and a third-party model that advertises a
     // `context_window` with no `auto_compact_token_limit` makes Codex derive
-    // its own threshold and compact the thread locally, which is what the
-    // Enhanced runtime is there to do.
+    // its own threshold and compact the thread locally.
     set_feature(&mut document, "enable_request_compression", false);
     // `image_generation` is left to the user. Codex 0.160's image extension
     // posts `images/generations` and `images/edits` to the provider base URL,
@@ -2567,7 +2566,7 @@ mod tests {
         assert_eq!(
             provider["name"].as_str(),
             Some("Vellum"),
-            "third-party Enhanced threads must use Codex native local compaction"
+            "third-party threads must use Codex native local compaction"
         );
         assert_eq!(
             provider["base_url"].as_str(),

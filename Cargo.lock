@@ -5655,7 +5655,6 @@ dependencies = [
  "ulid",
  "url",
  "vellum-codex-package",
- "vellum-enhanced-codex",
  "vellum-proxy-runtime",
  "vellum-proxy-testkit",
  "vellum-remote-agent",
@@ -5703,13 +5702,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vellum-codex-gate-child"
-version = "0.2.4"
-dependencies = [
- "vellum",
-]
-
-[[package]]
 name = "vellum-codex-package"
 version = "0.1.0"
 dependencies = [
@@ -5718,18 +5710,6 @@ dependencies = [
  "serde_json",
  "tar",
  "tempfile",
-]
-
-[[package]]
-name = "vellum-enhanced-codex"
-version = "0.1.0"
-dependencies = [
- "hex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.19",
 ]
 
 [[package]]

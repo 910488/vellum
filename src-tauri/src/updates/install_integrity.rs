@@ -2,11 +2,10 @@
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const SIDECARS: [&str; 3] = [
-    "vellum-codex-app-server.exe",
-    "vellum-enhanced-codex.exe",
-    "vellum-codex-relay.exe",
-];
+const SIDECARS: [&str; 2] = ["vellum-codex-app-server.exe", "vellum-codex-relay.exe"];
+/// The core earlier versions installed (about 400 MB). No installer replaces
+/// it any more, so nothing else would remove it after an upgrade.
+const RETIRED_CORE: &str = "vellum-enhanced-codex.exe";
 
 pub fn verify_bridge(path: Option<&Path>, expected: Option<&str>) -> Result<(), String> {
     let Some(expected) = expected else {
@@ -34,10 +33,14 @@ pub fn cleanup_retired_images(directory: &Path) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if SIDECARS.iter().any(|base| {
+            let retired_core =
+                name == RETIRED_CORE || name.starts_with(&format!("{RETIRED_CORE}.old-"));
+            let replaced_sidecar = SIDECARS.iter().any(|base| {
                 name.starts_with(&format!("{base}.old-"))
                     && entry.path().with_file_name(base).is_file()
-            }) && entry.file_type().is_ok_and(|kind| kind.is_file())
+            });
+            if (retired_core || replaced_sidecar)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
             {
                 let _ = std::fs::remove_file(entry.path()); // Running images remain until a later startup.
             }
@@ -77,12 +80,28 @@ mod tests {
         let keep = dir.path().join("unrelated.exe.old-1-2");
         std::fs::write(&old, b"old").unwrap();
         std::fs::write(&keep, b"keep").unwrap();
-        // An unreplaced image may be the user's only remaining core.
+        // An unreplaced image may be the user's only remaining bridge.
         cleanup_retired_images(dir.path());
         assert!(old.exists());
         std::fs::write(dir.path().join("vellum-codex-app-server.exe"), b"new").unwrap();
         cleanup_retired_images(dir.path());
         assert!(!old.exists());
         assert!(keep.exists());
+    }
+
+    #[test]
+    fn cleanup_removes_the_core_an_earlier_version_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let binaries = dir.path().join("binaries");
+        std::fs::create_dir_all(&binaries).unwrap();
+        let core = binaries.join("vellum-enhanced-codex.exe");
+        let retired = binaries.join("vellum-enhanced-codex.exe.old-1-2");
+        let relay = binaries.join("vellum-codex-relay.exe");
+        for path in [&core, &retired, &relay] {
+            std::fs::write(path, b"image").unwrap();
+        }
+        cleanup_retired_images(dir.path());
+        assert!(!core.exists() && !retired.exists());
+        assert!(relay.exists());
     }
 }

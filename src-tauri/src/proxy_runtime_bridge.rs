@@ -1077,7 +1077,7 @@ fn desktop_catalog_snapshot(state: &AppState) -> Result<DesktopCatalogSnapshot, 
     let paths = crate::codex::CodexPaths::discover(&state.data_root());
     let official = crate::catalog::read_official_catalog(&paths.models_cache);
     // Same projection start_proxy writes: publish context capacity for the
-    // Desktop meter and Enhanced native local compaction, but no legacy
+    // Desktop meter and Codex's native local compaction, but no legacy
     // Vellum-authored compact threshold.
     let json = crate::catalog::catalog_json_with_official_and_compaction(
         &desktop_routes,

@@ -192,8 +192,8 @@ fn get_sessions_inner(state: &AppState) -> AppResult<Vec<SessionStatus>> {
         .map(|snapshot| snapshot.conversation_key.clone())
         .collect::<std::collections::HashSet<_>>();
     let runtime = crate::codex::read_session_runtime(&keys);
-    let execution_planes =
-        crate::enhanced_runtime::desktop_manager::thread_execution_planes(&state.data_root());
+    let bridged_threads =
+        crate::enhanced_runtime::desktop_manager::bridged_conversations(&state.data_root());
     Ok(snapshots
         .into_iter()
         .filter_map(|snapshot| {
@@ -271,17 +271,11 @@ fn get_sessions_inner(state: &AppState) -> AppResult<Vec<SessionStatus>> {
                 window_tokens,
                 compact_threshold_percent,
                 last_activity_at: snapshot.last_activity_at,
-                core: if route.provider_kind == ProviderKind::Official {
-                    Some("official".into())
-                } else {
-                    execution_planes
-                        .get(&snapshot.conversation_key)
-                        .map(|plane| match plane {
-                            crate::enhanced_runtime::ExecutionPlane::OfficialCodex => "official",
-                            crate::enhanced_runtime::ExecutionPlane::EnhancedCodex => "enhanced",
-                        })
-                        .map(str::to_string)
-                },
+                // Every thread the bridge knows runs on the Official core,
+                // whichever core its stored binding names.
+                core: (route.provider_kind == ProviderKind::Official
+                    || bridged_threads.contains(&snapshot.conversation_key))
+                .then(|| "official".into()),
             })
         })
         .collect())
@@ -563,8 +557,8 @@ pub(crate) fn refresh_catalog_if_running(state: &AppState) -> AppResult<()> {
         // Provider/probe/budget/Grok account change would republish a
         // different catalog than the one the running proxy was started with.
         // Match startup: expose context capacity for the Desktop meter and
-        // Enhanced native local compaction, without publishing a legacy
-        // Vellum compaction schedule.
+        // Codex's own local compaction, without publishing a Vellum compaction
+        // schedule.
         crate::catalog::write_catalog_with_model_routes_and_search_and_compaction(
             &paths.catalog,
             &active_routes,
@@ -584,10 +578,10 @@ pub(crate) fn refresh_catalog_if_running(state: &AppState) -> AppResult<()> {
             &active_models,
         ) {
             Ok(true) => {
-                log::info!("[Enhanced] model provider map refreshed for the current launch")
+                log::info!("[Bridge] model provider map refreshed for the current launch")
             }
             Ok(false) => {}
-            Err(error) => log::warn!("[Enhanced] model provider map refresh failed: {error}"),
+            Err(error) => log::warn!("[Bridge] model provider map refresh failed: {error}"),
         }
         let current = std::fs::read(&paths.catalog)
             .map_err(|error| AppError::Message(format!("無法讀取更新後的模型型錄：{error}")))?;
@@ -1224,8 +1218,8 @@ mod tests {
         assert!(state.route_for_active_catalog_model(&catalog_id).is_some());
     }
 
-    /// Desktop exposes context capacity so Codex can render usage and Enhanced
-    /// can derive its native local-compaction threshold. Vellum still must not
+    /// Desktop exposes context capacity so Codex can render usage and derive
+    /// its own local-compaction threshold. Vellum still must not
     /// project a legacy `auto_compact_token_limit` of its own.
     #[test]
     fn refresh_catalog_if_running_advertises_context_without_legacy_compact_limit() {

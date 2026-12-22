@@ -105,8 +105,8 @@ pub fn core_version(binary: &Path) -> AppResult<String> {
 /// so the newest copy was the current core. 26.1209 runs the core it ships in
 /// its package and no longer makes the copy, so the newest copy left behind
 /// is whatever an older Desktop unpacked: on 2026-12-12 a 0.174 core under a
-/// Desktop shipping 0.177.1. Vellum pinned that, checked Enhanced
-/// compatibility against it, and every launch then reported Official drift.
+/// Desktop shipping 0.177.1. Vellum pinned that, and every launch then
+/// reported Official drift.
 ///
 /// So the core shipped beside the running Desktop (or, with none running, the
 /// newest installed package) decides. A copy with the same bytes is still

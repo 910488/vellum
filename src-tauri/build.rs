@@ -18,7 +18,6 @@ fn main() {
         println!("cargo:rustc-env=VELLUM_BUNDLED_MANIFEST_SHA256={digest:x}");
     }
     record_bridge_sidecar();
-    record_enhanced_runtime();
     let relay_pointer = std::path::PathBuf::from("binaries/vellum-codex-relay.dev-path");
     println!("cargo:rerun-if-changed={}", relay_pointer.display());
     let relay = if std::env::var("PROFILE").as_deref() == Ok("debug") {
@@ -103,40 +102,4 @@ fn record_bridge_sidecar() {
         .unwrap_or_default();
     println!("cargo:rustc-env=VELLUM_BUNDLED_BRIDGE_SHA256={digest}");
     println!("cargo:rustc-env=VELLUM_BUNDLED_BRIDGE_RELATIVE_PATH={relative}");
-}
-
-/// Records where the packaged Enhanced Codex core lives.
-///
-/// Unlike the bridge, no digest is recorded here. The Enhanced core's identity
-/// is already pinned by `enhanced-runtime.lock.json` (`artifactSha256`), which
-/// `verify_settings` checks against the real file before Enhanced can be armed
-/// — a second digest baked in at build time could only ever agree or contradict
-/// the lockfile, and the lockfile is the one the qualification journal cites.
-///
-/// A release stages the core into `binaries/`; a dev build writes a pointer at
-/// `binaries/vellum-enhanced-codex.dev-path` instead, because the core is a
-/// ~300 MB build output that nobody wants copied on every rebuild. When neither
-/// exists the value is empty rather than wrong, and
-/// `packaged_enhanced_executable()` reports the gap at runtime.
-fn record_enhanced_runtime() {
-    let suffix = if std::env::var("TARGET")
-        .unwrap_or_default()
-        .contains("windows")
-    {
-        ".exe"
-    } else {
-        ""
-    };
-    let pointer = std::path::PathBuf::from("binaries/vellum-enhanced-codex.dev-path");
-    println!("cargo:rerun-if-changed={}", pointer.display());
-    let relative = if std::env::var("PROFILE").as_deref() == Ok("debug") {
-        std::fs::read_to_string(&pointer)
-            .ok()
-            .map(|value| value.trim().replace('\\', "/"))
-            .filter(|value| !value.is_empty() && !value.contains(".."))
-            .unwrap_or_default()
-    } else {
-        format!("binaries/vellum-enhanced-codex{suffix}")
-    };
-    println!("cargo:rustc-env=VELLUM_BUNDLED_ENHANCED_RELATIVE_PATH={relative}");
 }

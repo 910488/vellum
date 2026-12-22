@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::machine::UpdatePhase;
 use super::write_atomic;
@@ -24,7 +24,24 @@ pub struct JournalEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Journal {
+    #[serde(deserialize_with = "known_entries")]
     pub entries: Vec<JournalEntry>,
+}
+
+/// Drops entries of components this build does not have, so one of them does
+/// not make the whole journal unreadable.
+fn known_entries<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<JournalEntry>, D::Error> {
+    Vec::<serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .filter(|entry| {
+            entry["component"]
+                .as_str()
+                .is_none_or(|name| UpdateComponent::parse(name).is_some())
+        })
+        .map(|entry| serde_json::from_value(entry).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 impl Journal {
@@ -99,5 +116,23 @@ mod tests {
         });
         assert_eq!(journal.entries.len(), 1);
         assert!(journal.already_applied("op-1"));
+    }
+
+    #[test]
+    fn a_core_entry_from_an_earlier_version_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Journal::path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"entries":[
+                {"operationId":"op-c","component":"core","phase":"applied","targetVersion":"0.4.0","reason":null,"hostId":null,"createdAt":1,"updatedAt":1},
+                {"operationId":"op-d","component":"desktop","phase":"applied","targetVersion":"0.4.0","reason":null,"hostId":null,"createdAt":2,"updatedAt":2}
+            ]}"#,
+        )
+        .unwrap();
+        let journal = Journal::load(dir.path());
+        assert_eq!(journal.entries.len(), 1);
+        assert_eq!(journal.entries[0].operation_id, "op-d");
     }
 }

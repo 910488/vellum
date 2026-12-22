@@ -1,4 +1,4 @@
-//! Keeps Codex Desktop on the current Enhanced launch without restarting it.
+//! Keeps Codex Desktop on the current bridge launch without restarting it.
 //!
 //! Codex Desktop reads `CODEX_CLI_PATH` once, but it starts the bridge that
 //! variable names every time its App Server exits, within a fraction of a
@@ -79,7 +79,7 @@ async fn steward_pass(state: &AppState, recycled: &mut HashSet<String>, loss: &m
         if let Err(error) =
             crate::enhanced_runtime::desktop_manager::refresh_official_successors(&pass_root)
         {
-            log::warn!("[Enhanced] Official successor refresh failed kind={error:?}");
+            log::warn!("[Bridge] Official successor refresh failed kind={error:?}");
         }
         crate::enhanced_runtime::desktop_manager::roll_forward_official_successor(&pass_root)
             .unwrap_or(false)
@@ -96,9 +96,7 @@ async fn steward_pass(state: &AppState, recycled: &mut HashSet<String>, loss: &m
         if guard.is_ok() {
             status_state
                 .reconcile_codex_restart(crate::commands::runtime::codex_process_identity());
-            status_state.reconcile_enhanced_adoption(
-                (status.ready || status.bridge_protection_active) && !status.restart_required,
-            );
+            status_state.reconcile_bridge_adoption(status.serving && !status.restart_required);
         }
         status
     })
@@ -172,19 +170,18 @@ async fn recover_lost_bridge(
     status: &crate::enhanced_runtime::DesktopRuntimeStatus,
     loss: &mut LossWatch,
 ) {
-    let lost =
-        if state.proxy_status().running && status.enabled && status.environment_state == "leased" {
-            let root = state.data_root();
-            tokio::task::spawn_blocking(move || {
-                crate::enhanced_runtime::desktop_manager::lost_bridge_attestation(&root)
-                    .map(|attestation| attestation.bridge_pid)
-            })
-            .await
-            .ok()
-            .flatten()
-        } else {
-            None
-        };
+    let lost = if state.proxy_status().running && status.environment_state == "leased" {
+        let root = state.data_root();
+        tokio::task::spawn_blocking(move || {
+            crate::enhanced_runtime::desktop_manager::lost_bridge_attestation(&root)
+                .map(|attestation| attestation.bridge_pid)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     match loss.observe(lost, Instant::now()) {
         LossStep::Present => state.retract_restart_reason(BRIDGE_LOST),
         LossStep::Waiting => {}
@@ -220,7 +217,6 @@ async fn recover_lost_bridge(
 struct RecycleTarget {
     launch_id: String,
     attestation_path: std::path::PathBuf,
-    bridge_only: bool,
     bridge_pid: u32,
     reason: &'static str,
 }
@@ -267,10 +263,7 @@ fn recycle_target(
     status: &crate::enhanced_runtime::DesktopRuntimeStatus,
     recycled: &HashSet<String>,
 ) -> Option<RecycleTarget> {
-    // A pending Enhanced core is promoted or rolled back by the managed
-    // restart, which watches the new launch through its first turn. Swapping
-    // the bridge underneath it here would skip that verdict.
-    if !state.proxy_status().running || !status.enabled || status.environment_state != "leased" {
+    if !state.proxy_status().running || status.environment_state != "leased" {
         return None;
     }
     let manifest = LaunchManifestV1::read(&LaunchManifestV1::path_in(data_root)).ok()?;
@@ -282,7 +275,6 @@ fn recycle_target(
         return None;
     };
     if let Some(reason) = recycle_skip(
-        status.pending_core,
         recycled.contains(&manifest.launch_id),
         attestation.has_open_turn(),
     ) {
@@ -311,16 +303,13 @@ fn recycle_target(
     Some(RecycleTarget {
         launch_id: manifest.launch_id.clone(),
         attestation_path: manifest.attestation_path.clone(),
-        bridge_only: manifest.enhanced.is_none(),
         bridge_pid: attestation.bridge_pid,
         reason,
     })
 }
 
-fn recycle_skip(pending: bool, spent: bool, open: bool) -> Option<&'static str> {
-    if pending {
-        Some("pendingPromotion")
-    } else if spent {
+fn recycle_skip(spent: bool, open: bool) -> Option<&'static str> {
+    if spent {
         Some("alreadyRecycled")
     } else if open {
         Some("openTurn")
@@ -356,17 +345,12 @@ async fn recycle(state: &AppState, target: RecycleTarget) -> bool {
             return false;
         }
         let status = crate::enhanced_runtime::desktop_runtime_status(&data_root);
-        if status.pending_core {
-            log::info!("[Launch] bridge recycle skipped reason=pendingPromotion pid={bridge_pid}");
-            return false;
-        }
         let Ok(manifest) = LaunchManifestV1::read(&LaunchManifestV1::path_in(&data_root)) else {
             return false;
         };
         let lease = crate::enhanced_runtime::env_lease::EnvironmentLease::read(&data_root);
         if manifest.launch_id != expected_launch
             || !kill_state.proxy_status().running
-            || !status.enabled
             || status.environment_state != "leased"
             || !lease.is_some_and(|lease| lease.launch_id == manifest.launch_id)
             || !crate::enhanced_runtime::desktop_manager::adopted_by_codex_desktop(&current)
@@ -394,7 +378,7 @@ async fn recycle(state: &AppState, target: RecycleTarget) -> bool {
         match crate::enhanced_runtime::process_info::terminate_tree(bridge_pid) {
             Ok(()) => true,
             Err(error) => {
-                log::warn!("[Enhanced] cannot recycle bridge pid={bridge_pid}: {error}");
+                log::warn!("[Bridge] cannot recycle bridge pid={bridge_pid}: {error}");
                 false
             }
         }
@@ -418,11 +402,8 @@ async fn recycle(state: &AppState, target: RecycleTarget) -> bool {
         // #77 settles older reasons before any new process identity is bound.
         // Bridge recycling itself does not satisfy catalog/config reasons.
         status_state.reconcile_codex_restart(crate::commands::runtime::codex_process_identity());
-        status_state.reconcile_enhanced_adoption(
-            observed
-                && (status.ready || status.bridge_protection_active)
-                && !status.restart_required,
-        );
+        status_state
+            .reconcile_bridge_adoption(observed && status.serving && !status.restart_required);
     })
     .await;
     state.record_live_applied(
@@ -439,25 +420,12 @@ async fn recycle(state: &AppState, target: RecycleTarget) -> bool {
     true
 }
 
-fn served(attestation: &BridgeAttestationV1, launch_id: &str, bridge_only: bool) -> bool {
-    if bridge_only {
-        attestation.matches_launch(launch_id)
-            && attestation.fallback.is_none()
-            && attestation.incomplete_official.is_empty()
-            && attestation.is_live()
-            && attestation.official.initialized
-            && !attestation.official.exited
-    } else {
-        attestation.is_active_for(launch_id)
-    }
-}
-
 async fn await_launch_served(target: &RecycleTarget) -> bool {
     let deadline = std::time::Instant::now() + RECYCLE_READY_TIMEOUT;
     while std::time::Instant::now() < deadline {
         if let Ok(attestation) = BridgeAttestationV1::read(&target.attestation_path) {
             if attestation.bridge_pid != target.bridge_pid
-                && served(&attestation, &target.launch_id, target.bridge_only)
+                && attestation.is_active_for(&target.launch_id)
                 && crate::enhanced_runtime::desktop_manager::adopted_by_codex_desktop(&attestation)
             {
                 return true;
@@ -489,8 +457,6 @@ mod tests {
             "bindingDb": "C:/bindings.sqlite3",
             "officialProviderIds": ["openai-official"],
             "thirdPartyProviderIds": [],
-            "featureProfile": {},
-            "enhancedCommit": "",
             "attestationPath": "C:/bridge-attestation.json",
             "qualificationJournalPath": "C:/journal.jsonl",
             "relay": null
@@ -509,12 +475,9 @@ mod tests {
             updated_at: 0,
             state: BridgeLifecycle::Ready,
             official: ChildAttestation::default(),
-            enhanced: ChildAttestation::default(),
             model_provider_map_sha256: String::new(),
             binding_db: "C:/bindings.sqlite3".into(),
             binding_db_identity: String::new(),
-            enhanced_identity: None,
-            session_features_applied: 0,
             open_turns: 0,
             fallback: fallback.map(str::to_owned),
             incomplete_official: Vec::new(),
@@ -659,20 +622,19 @@ mod tests {
         let mut recycled = HashSet::new();
         bridge.open_turns = 1;
         assert_eq!(
-            recycle_skip(false, recycled.contains("L2"), bridge.has_open_turn()),
+            recycle_skip(recycled.contains("L2"), bridge.has_open_turn()),
             Some("openTurn")
         );
         bridge.open_turns = 0;
         assert_eq!(
-            recycle_skip(false, recycled.contains("L2"), bridge.has_open_turn()),
+            recycle_skip(recycled.contains("L2"), bridge.has_open_turn()),
             None
         );
         recycled.insert("L2");
         assert_eq!(
-            recycle_skip(false, recycled.contains("L2"), false),
+            recycle_skip(recycled.contains("L2"), false),
             Some("alreadyRecycled")
         );
-        assert_eq!(recycle_skip(true, false, false), Some("pendingPromotion"));
     }
 
     #[test]

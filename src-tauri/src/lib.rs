@@ -96,7 +96,7 @@ fn shutdown_proxy_and_restore(app: &tauri::AppHandle, apply_desktop_update: bool
 }
 
 /// Exit, tray Stop, the explicit Stop command, and restart-to-update share one
-/// teardown. This is also where the Enhanced CODEX_CLI_PATH lease is released;
+/// teardown. This is also where the CODEX_CLI_PATH lease is released;
 /// keeping a duplicate exit-only restore path previously left the bridge
 /// armed. Returns the Desktop apply outcome when one was requested.
 pub(crate) async fn shutdown_for_exit(
@@ -107,11 +107,11 @@ pub(crate) async fn shutdown_for_exit(
         log::error!("[ClaudeCode] exit-time restore failed: {error}");
     }
     if let Err(error) = crate::commands::proxy::stop_proxy_gracefully(state).await {
-        log::error!("[Codex] 結束前還原 Proxy/Enhanced 啟動接管失敗：{error}");
+        log::error!("[Codex] 結束前還原 Proxy 與 bridge 啟動接管失敗：{error}");
     }
     // The lease is back, but Codex Desktop still runs the bridge and the
-    // Enhanced core it started; closing Vellum has to end those too.
-    crate::commands::proxy::stop_enhanced_sidecars();
+    // core it started; closing Vellum has to end those too.
+    crate::commands::proxy::stop_bundled_sidecars();
     // Hiding the main window leaves this process alive, so an installer
     // may only start when the process is about to exit.
     if !apply_desktop_update {
@@ -260,7 +260,7 @@ pub fn run() {
             // Leaving the Proxy alive behind a hidden tray window made users
             // reasonably believe Vellum was closed while Codex config and an
             // old account connection were still managed. Keep the tray process
-            // available, but restore Codex and release the Enhanced launch
+            // available, but restore Codex and release the bridge launch
             // lease before the window disappears.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -377,16 +377,8 @@ pub fn run() {
             commands::cancel_update_download,
             commands::rollback_update,
             commands::set_remote_update_policy,
-            commands::get_enhanced_desktop_runtime_status,
-            commands::get_enhanced_runtime_overview,
-            commands::list_enhanced_runtime_sessions,
-            commands::get_enhanced_remote_control_status,
-            commands::recheck_enhanced_runtime_compatibility,
-            commands::export_enhanced_runtime_diagnostics,
+            commands::get_desktop_bridge_status,
             commands::export_vellum_logs,
-            commands::configure_enhanced_desktop_runtime,
-            commands::disable_enhanced_desktop_runtime,
-            commands::run_enhanced_installed_gate,
             commands::get_web_search_settings,
             commands::set_web_search_settings,
             commands::probe_web_search,
@@ -483,7 +475,7 @@ static EXIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Windows ends the event loop directly on `WM_ENDSESSION` (shutdown,
 /// restart, sign-out): no window is closed and no Vellum exit command runs,
 /// so without this the Codex config, the CODEX_CLI_PATH lease and the
-/// Enhanced sidecars all outlive Vellum. Left alone, tao then panics on the
+/// bundled sidecars all outlive Vellum. Left alone, tao then panics on the
 /// next window's `WM_ENDSESSION` ("cannot move state from Destroyed") and the
 /// process aborts, so this is the last point where Vellum can still restore
 /// Codex.

@@ -46,7 +46,6 @@ pub async fn set_update_preferences(
     channel: Option<String>,
     auto_check: Option<bool>,
     auto_download: Option<bool>,
-    core_idle_handoff: Option<bool>,
     state: State<'_, AppState>,
 ) -> AppResult<UpdatePreferences> {
     off_main_thread(&state, move |state| {
@@ -59,9 +58,6 @@ pub async fn set_update_preferences(
         }
         if let Some(auto_download) = auto_download {
             preferences.auto_download = auto_download;
-        }
-        if let Some(core_idle_handoff) = core_idle_handoff {
-            preferences.core_idle_handoff = core_idle_handoff;
         }
         crate::updates::set_preferences(&state, preferences)
     })

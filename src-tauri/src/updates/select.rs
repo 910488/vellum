@@ -156,7 +156,6 @@ mod tests {
                 size: 1,
                 sha256: "aa".into(),
             }],
-            core: None,
         }
     }
 
