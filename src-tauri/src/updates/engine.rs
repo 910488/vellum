@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{watch, Mutex};
 
-use super::apply::{wait_kind_for, ApplyDecision};
+use super::apply::ApplyDecision;
 
 use super::cache::{recover_switch, stage_bytes, HostDisk};
 use super::core_slots::{set_pending, CoreSlots};
 use super::github::{matching_tags, SharedSource};
 use super::journal::{Journal, JournalEntry};
-use super::machine::{transition, UpdateEvent, UpdatePhase, WaitKind};
+use super::machine::{transition, UpdateEvent, UpdatePhase};
 use super::manifest::{
     current_arch, current_platform, select_asset, verify_signed_manifest, AssetTarget,
     UpdateManifest,
@@ -23,8 +23,8 @@ use super::select::{select_compatible, ReleaseCandidate, SelectContext};
 use super::trust::TrustStore;
 use super::write_atomic;
 use super::{
-    HostUpdateStatus, LayerStatus, RemoteUpdatePolicy, UpdateAttention, UpdateComponent,
-    UpdateOperation, UpdatePreferences, UpdateProgress, UpdateStatusSnapshot,
+    LayerStatus, UpdateAttention, UpdateComponent, UpdateOperation, UpdatePreferences,
+    UpdateProgress, UpdateStatusSnapshot,
 };
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -39,7 +39,7 @@ enum Flight {
 #[serde(rename_all = "camelCase")]
 struct PersistedState {
     preferences: UpdatePreferences,
-    remote_policies: Vec<RemoteUpdatePolicy>,
+    #[serde(deserialize_with = "known_layers")]
     layers: HashMap<String, LayerRecord>,
     restart_reasons_at_stage: Vec<String>,
     /// Unix seconds of the last check that reached GitHub.
@@ -50,6 +50,22 @@ struct PersistedState {
     /// state.json exists but could not be read. Shown as defaults; never saved.
     #[serde(skip)]
     unreadable: bool,
+}
+
+/// Drops layers of components this build does not have, so one of them does
+/// not make the whole state unreadable.
+fn known_layers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, LayerRecord>, D::Error> {
+    HashMap::<String, serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .filter(|(name, _)| UpdateComponent::parse(name).is_some())
+        .map(|(name, layer)| {
+            serde_json::from_value(layer)
+                .map(|layer| (name, layer))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,10 +93,6 @@ struct LayerRecord {
     signed_manifest_path: Option<PathBuf>,
     #[serde(default)]
     signed_signature_path: Option<PathBuf>,
-    /// Platform the staged asset was picked for. Remote stages one host's
-    /// package, so another host must not be given it.
-    #[serde(default)]
-    staged_target: Option<AssetTarget>,
 }
 
 impl LayerRecord {
@@ -100,33 +112,17 @@ impl LayerRecord {
             manifest: None,
             signed_manifest_path: None,
             signed_signature_path: None,
-            staged_target: None,
         }
     }
 }
 
-pub struct RemoteDeployRequest<'a> {
-    pub host_id: &'a str,
-    pub operation_id: &'a str,
-    pub version: &'a str,
-    pub sha256: &'a str,
-    pub staged: &'a Path,
-    /// Platform the staged package was built for; `None` for state written
-    /// before targets were recorded, which the executor must not deploy.
-    pub staged_target: Option<&'a AssetTarget>,
-    pub policy_enabled: bool,
-    pub evidence: &'a crate::updates::IdleEvidence,
-}
-
 pub trait ApplyExecutor: Send + Sync {
     fn install_desktop(&self, staged: &Path, version: &str) -> Result<(), String>;
-    fn deploy_remote(&self, request: RemoteDeployRequest<'_>) -> Result<(), String>;
     fn install_core(&self, staged: &Path, version: &str) -> Result<(), String>;
 }
 
 /// Cache/tree helper used when an `ApplyExecutor` is not injected.
-/// Desktop apply still has to launch NSIS / replace the macOS app; remote
-/// apply requires `AppApplyExecutor` (SSH + host helper).
+/// Desktop apply still has to launch NSIS / replace the macOS app.
 pub struct FsApplyExecutor {
     pub root: PathBuf,
     pub desktop_runner: std::sync::Arc<dyn super::desktop_install::DesktopRunner>,
@@ -154,10 +150,6 @@ impl ApplyExecutor for FsApplyExecutor {
             self.desktop_runner.as_ref(),
         )
         .map(|_| ())
-    }
-
-    fn deploy_remote(&self, _request: RemoteDeployRequest<'_>) -> Result<(), String> {
-        Err("signed remote-v* apply requires AppApplyExecutor (SSH host helper)".into())
     }
 
     fn install_core(&self, staged: &Path, version: &str) -> Result<(), String> {
@@ -365,18 +357,12 @@ impl UpdateEngine {
             .or_insert_with(|| LayerRecord::new(current))
     }
 
-    pub fn snapshot(
-        &self,
-        current_desktop: &str,
-        current_remote: &str,
-        current_core: &str,
-    ) -> UpdateStatusSnapshot {
+    pub fn snapshot(&self, current_desktop: &str, current_core: &str) -> UpdateStatusSnapshot {
         let state = self.load();
         let live = self.trust.live_enabled();
         let desktop = self.layer_status(&state, UpdateComponent::Desktop, current_desktop, live);
-        let remote = self.layer_status(&state, UpdateComponent::Remote, current_remote, live);
         let core = self.layer_status(&state, UpdateComponent::Core, current_core, live);
-        let attention = attention_from([&desktop, &remote, &core]);
+        let attention = attention_from([&desktop, &core]);
         // The command already resolves and verifies current_core. Do not hash
         // the runtime again on each progress poll. Pending is a staged candidate,
         // not an attestation that it is running; launch still verifies its tree.
@@ -390,7 +376,6 @@ impl UpdateEngine {
         };
         UpdateStatusSnapshot {
             desktop,
-            remote,
             core,
             core_runtime,
             preferences: state.preferences,
@@ -437,22 +422,6 @@ impl UpdateEngine {
             record.phase = UpdatePhase::Failed;
             record.failure_reason = Some("pendingCoreRejectedBeforeLaunch".into());
         }
-        let hosts = if component == UpdateComponent::Remote {
-            state
-                .remote_policies
-                .iter()
-                .map(|policy| HostUpdateStatus {
-                    host_id: policy.host_id.clone(),
-                    phase: record.phase,
-                    current_version: Some(current.to_string()),
-                    staged_version: record.staged_version.clone(),
-                    idle_auto_update: policy.idle_auto_update,
-                    failure_reason: record.failure_reason.clone(),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         LayerStatus {
             component,
             current_version: current.to_string(),
@@ -468,7 +437,6 @@ impl UpdateEngine {
             download_bytes: record.download_bytes,
             download_total: record.download_total,
             live_auto_update: live,
-            hosts,
         }
     }
 
@@ -534,11 +502,7 @@ impl UpdateEngine {
         let mut state = self.load();
         let components = match component {
             Some(one) => vec![one],
-            None => vec![
-                UpdateComponent::Desktop,
-                UpdateComponent::Remote,
-                UpdateComponent::Core,
-            ],
+            None => vec![UpdateComponent::Desktop, UpdateComponent::Core],
         };
         let mut listings = HashMap::new();
         for item in &components {
@@ -681,7 +645,6 @@ impl UpdateEngine {
                 arch: current_arch(),
                 installed_desktop: currents.desktop,
                 bridge_api: currents.bridge_api,
-                remote_protocol: currents.remote_protocol,
             };
             if let Some(picked) = select_compatible(&candidates, &ctx) {
                 let selected = candidates
@@ -748,31 +711,17 @@ impl UpdateEngine {
         Ok(op)
     }
 
-    /// Downloads the asset for this machine (Desktop, Core).
+    /// Downloads the asset for this machine.
     pub async fn download(
         &self,
         component: UpdateComponent,
         currents: Currents<'_>,
         restart_reasons: Vec<String>,
     ) -> AppResult<UpdateOperation> {
-        self.download_for(component, currents, restart_reasons, AssetTarget::local())
-            .await
-    }
-
-    /// Downloads the asset for `target`. Remote passes the SSH host's
-    /// platform; using this machine's would stage, say, the macOS package for
-    /// a Linux host.
-    pub async fn download_for(
-        &self,
-        component: UpdateComponent,
-        currents: Currents<'_>,
-        restart_reasons: Vec<String>,
-        target: AssetTarget,
-    ) -> AppResult<UpdateOperation> {
         let key = format!("download:{}", component.as_str());
         self.single_flight(
             key,
-            self.download_inner(component, currents, restart_reasons, target),
+            self.download_inner(component, currents, restart_reasons),
         )
         .await
     }
@@ -782,7 +731,6 @@ impl UpdateEngine {
         component: UpdateComponent,
         currents: Currents<'_>,
         restart_reasons: Vec<String>,
-        target: AssetTarget,
     ) -> AppResult<UpdateOperation> {
         tokio::task::yield_now().await;
         let op = new_operation(component, UpdatePhase::Downloading);
@@ -807,7 +755,7 @@ impl UpdateEngine {
             target_version: Some(manifest.version.clone()),
             ..op
         };
-        let asset = select_asset(&manifest, component, &target).cloned();
+        let asset = select_asset(&manifest, component, &AssetTarget::local()).cloned();
         if asset.is_none() {
             record.phase = UpdatePhase::Failed;
             record.failure_reason = Some("missingAsset".into());
@@ -816,7 +764,7 @@ impl UpdateEngine {
             self.save(&state)?;
             return Ok(op);
         };
-        if component == UpdateComponent::Core && target == AssetTarget::local() {
+        if component == UpdateComponent::Core {
             if let Some((slot, source)) = self.reuse_local_core(&manifest)? {
                 set_pending(&self.root, slot.clone())
                     .map_err(|error| AppError::Message(error.to_string()))?;
@@ -824,7 +772,6 @@ impl UpdateEngine {
                 record.download_total = 0;
                 record.download_bytes = 0;
                 record.staged_asset = None;
-                record.staged_target = None;
                 self.save(&state)?;
                 let slots = CoreSlots::load(&self.root);
                 let keep_previous = slots.previous.as_ref().is_some_and(|previous| {
@@ -964,13 +911,8 @@ impl UpdateEngine {
                 }
                 record.staged_asset = Some(path.clone());
                 record.staged_version = Some(manifest.version.clone());
-                record.staged_target = Some(target.clone());
-                let wait = wait_kind_for(component);
-                record.phase =
-                    transition(record.phase, &UpdateEvent::Staged { wait }).unwrap_or(match wait {
-                        WaitKind::Idle => UpdatePhase::WaitingForIdle,
-                        WaitKind::Restart => UpdatePhase::WaitingForRestart,
-                    });
+                record.phase = transition(record.phase, &UpdateEvent::Staged)
+                    .unwrap_or(UpdatePhase::WaitingForRestart);
             }
             Err(error) => {
                 record.phase = UpdatePhase::Failed;
@@ -1074,21 +1016,6 @@ impl UpdateEngine {
         Ok(preferences)
     }
 
-    pub fn set_host_policy(&self, policy: RemoteUpdatePolicy) -> AppResult<RemoteUpdatePolicy> {
-        let mut state = self.load();
-        if let Some(existing) = state
-            .remote_policies
-            .iter_mut()
-            .find(|item| item.host_id == policy.host_id)
-        {
-            *existing = policy.clone();
-        } else {
-            state.remote_policies.push(policy.clone());
-        }
-        self.save(&state)?;
-        Ok(policy)
-    }
-
     /// Settles a Desktop update the previous process handed to the installer.
     /// Only the relaunched build can tell whether the install happened, so
     /// Applied is decided here by the running version, never at launch time.
@@ -1126,7 +1053,6 @@ impl UpdateEngine {
             record.available_version = None;
             record.staged_asset = None;
             record.staged_version = None;
-            record.staged_target = None;
             record.failure_reason = None;
         } else {
             // The staged installer stays, so downloading again reuses it.
@@ -1289,8 +1215,6 @@ impl UpdateEngine {
         component: UpdateComponent,
         decision: ApplyDecision,
         currents: Currents<'_>,
-        host_id: Option<&str>,
-        evidence: Option<&crate::updates::IdleEvidence>,
     ) -> AppResult<UpdateOperation> {
         let mut state = self.load();
         let current = currents.of(component).to_string();
@@ -1321,22 +1245,6 @@ impl UpdateEngine {
                     .staged_version
                     .clone()
                     .unwrap_or_else(|| current.clone());
-                let staged_name = staged
-                    .as_deref()
-                    .and_then(Path::file_name)
-                    .and_then(|name| name.to_str());
-                let sha = record
-                    .manifest
-                    .as_ref()
-                    .and_then(|manifest| {
-                        manifest
-                            .assets
-                            .iter()
-                            .find(|asset| Some(asset.name.as_str()) == staged_name)
-                    })
-                    .map(|asset| asset.sha256.clone())
-                    .unwrap_or_default();
-                let staged_target = record.staged_target.clone();
                 let Some(staged) = staged else {
                     record.phase = UpdatePhase::Failed;
                     record.failure_reason = Some("nothingStaged".into());
@@ -1348,18 +1256,6 @@ impl UpdateEngine {
                 };
                 let installed = match component {
                     UpdateComponent::Desktop => self.executor.install_desktop(&staged, &version),
-                    UpdateComponent::Remote => self.executor.deploy_remote(RemoteDeployRequest {
-                        host_id: host_id.unwrap_or(""),
-                        operation_id: &op.operation_id,
-                        version: &version,
-                        sha256: &sha,
-                        staged: &staged,
-                        staged_target: staged_target.as_ref(),
-                        policy_enabled: true,
-                        evidence: evidence.ok_or_else(|| {
-                            AppError::Message("remote apply requires live idle evidence".into())
-                        })?,
-                    }),
                     UpdateComponent::Core => self.executor.install_core(&staged, &version),
                 };
                 match installed {
@@ -1370,17 +1266,11 @@ impl UpdateEngine {
                             // waiting-for-restart until that observation exists.
                             super::arm_core_pending_apply();
                             record.phase = UpdatePhase::WaitingForRestart;
-                        } else if component == UpdateComponent::Desktop {
+                        } else {
                             // The installer has only been started; this process
                             // is about to exit. The relaunched build settles the
                             // outcome in `reconcile_desktop_after_restart`.
                             record.phase = UpdatePhase::Applying;
-                        } else {
-                            record.phase = transition(record.phase, &UpdateEvent::StartValidate)
-                                .unwrap_or(UpdatePhase::Validating);
-                            record.phase = transition(record.phase, &UpdateEvent::Succeeded)
-                                .unwrap_or(UpdatePhase::Applied);
-                            record.current_version = version;
                         }
                         record.failure_reason = None;
                     }
@@ -1439,7 +1329,6 @@ impl UpdateEngine {
             phase,
             target_version: op.target_version.clone(),
             reason,
-            host_id: None,
             created_at: now_secs(),
             updated_at: now_secs(),
         });
@@ -1452,17 +1341,14 @@ impl UpdateEngine {
 #[derive(Clone, Copy)]
 pub struct Currents<'a> {
     pub desktop: &'a str,
-    pub remote: &'a str,
     pub core: &'a str,
     pub bridge_api: &'a str,
-    pub remote_protocol: &'a str,
 }
 
 impl<'a> Currents<'a> {
     fn of(self, component: UpdateComponent) -> &'a str {
         match component {
             UpdateComponent::Desktop => self.desktop,
-            UpdateComponent::Remote => self.remote,
             UpdateComponent::Core => self.core,
         }
     }
@@ -1571,9 +1457,6 @@ fn apply_condition(component: UpdateComponent, phase: UpdatePhase) -> String {
         (UpdateComponent::Desktop, UpdatePhase::WaitingForRestart | UpdatePhase::Staged) => {
             "restartVellum".into()
         }
-        (UpdateComponent::Remote, UpdatePhase::WaitingForIdle | UpdatePhase::Staged) => {
-            "hostIdle".into()
-        }
         (UpdateComponent::Core, UpdatePhase::WaitingForRestart | UpdatePhase::Staged) => {
             "nextCoreStart".into()
         }
@@ -1583,7 +1466,7 @@ fn apply_condition(component: UpdateComponent, phase: UpdatePhase) -> String {
     }
 }
 
-fn attention_from(layers: [&LayerStatus; 3]) -> UpdateAttention {
+fn attention_from(layers: [&LayerStatus; 2]) -> UpdateAttention {
     if layers
         .iter()
         .any(|layer| matches!(layer.phase, UpdatePhase::Failed | UpdatePhase::RolledBack))
@@ -1631,7 +1514,7 @@ pub fn get_status(state: &AppState) -> UpdateStatusSnapshot {
     let engine = super::engine(&state.data_root());
     let core_version = current_core_version(state);
     let currents = current_versions(&core_version);
-    let mut snapshot = engine.snapshot(currents.desktop, currents.remote, currents.core);
+    let mut snapshot = engine.snapshot(currents.desktop, currents.core);
     snapshot.restart_schedule = super::restart_schedule(state);
     snapshot
 }
@@ -1644,7 +1527,7 @@ pub async fn check_updates(
     let core_version = current_core_version(state);
     let currents = current_versions(&core_version);
     engine.check(component, currents).await?;
-    let mut snapshot = engine.snapshot(currents.desktop, currents.remote, currents.core);
+    let mut snapshot = engine.snapshot(currents.desktop, currents.core);
     snapshot.restart_schedule = super::restart_schedule(state);
     Ok(snapshot)
 }
@@ -1652,23 +1535,7 @@ pub async fn check_updates(
 pub async fn download_update(
     state: &AppState,
     component: UpdateComponent,
-    host_id: Option<String>,
 ) -> AppResult<UpdateOperation> {
-    let target = match component {
-        UpdateComponent::Remote => {
-            let host_id = host_id
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| AppError::Message("remoteHostRequired".into()))?;
-            let state = state.clone();
-            tokio::task::spawn_blocking(move || {
-                super::remote_host::host_asset_target(&state, &host_id)
-            })
-            .await
-            .map_err(|error| AppError::Message(error.to_string()))?
-            .map_err(AppError::Message)?
-        }
-        UpdateComponent::Desktop | UpdateComponent::Core => AssetTarget::local(),
-    };
     let engine = super::engine(&state.data_root());
     let core_version = current_core_version(state);
     let currents = current_versions(&core_version);
@@ -1678,9 +1545,7 @@ pub async fn download_update(
         .iter()
         .map(|notice| notice.code.clone())
         .collect();
-    engine
-        .download_for(component, currents, reasons, target)
-        .await
+    engine.download(component, currents, reasons).await
 }
 
 /// Startup half of a Desktop update: see
@@ -1712,31 +1577,19 @@ pub fn set_preferences(
     super::engine(&state.data_root()).set_prefs(preferences)
 }
 
-pub fn set_remote_policy(
-    state: &AppState,
-    policy: RemoteUpdatePolicy,
-) -> AppResult<RemoteUpdatePolicy> {
-    super::engine(&state.data_root()).set_host_policy(policy)
-}
-
-pub fn apply_update(
-    state: &AppState,
-    component: UpdateComponent,
-    host_id: Option<String>,
-) -> AppResult<UpdateOperation> {
-    apply_update_with_ui(state, component, host_id, true)
+pub fn apply_update(state: &AppState, component: UpdateComponent) -> AppResult<UpdateOperation> {
+    apply_update_with_ui(state, component, true)
 }
 
 /// Called when the Vellum window is closing. Desktop apply is allowed only
 /// when the UI is no longer open and Proxy/core are idle.
 pub fn apply_staged_on_exit(state: &AppState) -> AppResult<UpdateOperation> {
-    apply_update_with_ui(state, UpdateComponent::Desktop, None, false)
+    apply_update_with_ui(state, UpdateComponent::Desktop, false)
 }
 
 fn apply_update_with_ui(
     state: &AppState,
     component: UpdateComponent,
-    host_id: Option<String>,
     ui_open: bool,
 ) -> AppResult<UpdateOperation> {
     let engine = UpdateEngine::open_with(
@@ -1745,55 +1598,24 @@ fn apply_update_with_ui(
         std::sync::Arc::new(crate::updates::github::GithubSource::new()),
         std::sync::Arc::new(AppApplyExecutor {
             state: state.clone(),
-            host_id: host_id.clone().unwrap_or_default(),
         }),
     );
     let core_version = current_core_version(state);
     let currents = current_versions(&core_version);
-    let evidence = match component {
-        UpdateComponent::Remote => host_id
-            .as_deref()
-            .map(|id| crate::updates::observe_remote_host(state, id))
-            .unwrap_or(crate::updates::IdleEvidence {
-                unknown_work: true,
-                observation_fresh: false,
-                ..crate::updates::IdleEvidence::default()
-            }),
-        _ => crate::updates::live_idle_evidence(state, false),
-    };
     let decision = match component {
         UpdateComponent::Desktop => {
             crate::updates::desktop_may_apply(&crate::updates::desktop_apply_input(state, ui_open))
         }
-        UpdateComponent::Remote => {
-            let enabled = engine
-                .load()
-                .remote_policies
-                .iter()
-                .find(|policy| host_id.as_deref() == Some(policy.host_id.as_str()))
-                .is_some_and(|policy| policy.idle_auto_update);
-            crate::updates::remote_idle_decision(&crate::updates::RemoteIdleInput {
-                policy_enabled: enabled,
-                evidence: evidence.clone(),
-            })
-        }
         UpdateComponent::Core => crate::updates::idle_handoff_decision(
             engine.load().preferences.core_idle_handoff,
-            &evidence,
+            &crate::updates::live_idle_evidence(state, false),
         ),
     };
-    engine.apply(
-        component,
-        decision,
-        currents,
-        host_id.as_deref(),
-        Some(&evidence),
-    )
+    engine.apply(component, decision, currents)
 }
 
 pub struct AppApplyExecutor {
     pub state: AppState,
-    pub host_id: String,
 }
 
 impl ApplyExecutor for AppApplyExecutor {
@@ -1810,56 +1632,6 @@ impl ApplyExecutor for AppApplyExecutor {
         .map(|_| ())
     }
 
-    fn deploy_remote(&self, request: RemoteDeployRequest<'_>) -> Result<(), String> {
-        let host = if request.host_id.is_empty() {
-            self.host_id.as_str()
-        } else {
-            request.host_id
-        };
-        // The Remote layer stages one package for every host, so a package
-        // downloaded for a Linux host must not reach a Mac (and vice versa).
-        let host_target = super::remote_host::host_asset_target(&self.state, host)?;
-        match request.staged_target {
-            Some(staged) if *staged == host_target => {}
-            Some(_) => return Err("stagedForDifferentHost".into()),
-            None => return Err("stagedTargetUnknown".into()),
-        }
-        let expected =
-            super::remote_host::expected_identity_from_staged(request.staged, request.version);
-        let mut ops = super::remote_host::SshRemoteHostOps::from_state(
-            &self.state,
-            host,
-            request.operation_id,
-        )
-        .map_err(|error| error.to_string())?;
-        ops.expected = expected.clone();
-        let mut journal = super::journal::Journal::load(&self.state.data_root());
-        let mut backend = super::remote_host::AppRemoteBackend {
-            ops,
-            staged_local: request.staged.to_path_buf(),
-            package_sha256: request.sha256.to_string(),
-            uploaded_sha256: None,
-            expected,
-        };
-        let outcome = super::remote_helper::apply_remote_package(
-            &self.state.data_root(),
-            &mut journal,
-            &mut backend,
-            &super::remote_helper::RemoteApplyPlan {
-                operation_id: request.operation_id.into(),
-                host_id: host.into(),
-                target_version: request.version.into(),
-                package_sha256: request.sha256.into(),
-            },
-            request.policy_enabled,
-        )?;
-        match outcome.decision {
-            crate::updates::ApplyDecision::Allow => Ok(()),
-            crate::updates::ApplyDecision::Wait { reason }
-            | crate::updates::ApplyDecision::Refuse { reason } => Err(reason),
-        }
-    }
-
     fn install_core(&self, staged: &Path, version: &str) -> Result<(), String> {
         FsApplyExecutor::new(self.state.data_root()).install_core(staged, version)
     }
@@ -1872,10 +1644,8 @@ pub fn rollback_update(state: &AppState, component: UpdateComponent) -> AppResul
 fn current_versions(core: &str) -> Currents<'_> {
     Currents {
         desktop: env!("CARGO_PKG_VERSION"),
-        remote: env!("CARGO_PKG_VERSION"),
         core,
         bridge_api: "1.0.0",
-        remote_protocol: "3.0.0",
     }
 }
 
@@ -2004,7 +1774,6 @@ mod tests {
     fn fixture_asset_name(component: UpdateComponent) -> &'static str {
         match component {
             UpdateComponent::Core => "payload.zip",
-            UpdateComponent::Remote => "vellum-remote-fixture.tar.gz",
             UpdateComponent::Desktop if cfg!(target_os = "macos") => "Vellum.app.tar.gz",
             UpdateComponent::Desktop => "Vellum_x64-setup.exe",
         }
@@ -2020,7 +1789,7 @@ mod tests {
             &core_archive(),
             Arc::new(RecordingExecutor::default()),
         );
-        let snapshot = engine.snapshot("0.3.1", "0.3.1", "0.0.0");
+        let snapshot = engine.snapshot("0.3.1", "0.0.0");
         assert!(snapshot.core_runtime.missing);
         assert!(snapshot.core_runtime.active_version.is_none());
         assert!(snapshot.core_runtime.pending_version.is_none());
@@ -2082,7 +1851,6 @@ mod tests {
             release_notes: Some("fixture notes".into()),
             min_desktop_version: "0.1.0".into(),
             bridge_api_compat: CompatRange::new("*"),
-            remote_protocol_compat: CompatRange::new("*"),
             data_format: DataFormat::default(),
             assets: vec![AssetRef {
                 platform: current_platform().into(),
@@ -2170,10 +1938,8 @@ mod tests {
         slots.save(dir.path()).unwrap();
         let currents = Currents {
             desktop: "0.2.9",
-            remote: "0.2.9",
             core: "bundled",
             bridge_api: "1.0.0",
-            remote_protocol: "3.0.0",
         };
         engine
             .check(Some(UpdateComponent::Core), currents)
@@ -2198,7 +1964,7 @@ mod tests {
             Some("launch-keep")
         );
         assert_eq!(slots.pending.unwrap().version, "0.2.0");
-        let snap = engine.snapshot("0.2.9", "0.2.9", "bundled");
+        let snap = engine.snapshot("0.2.9", "bundled");
         assert_eq!(snap.core.phase, UpdatePhase::WaitingForRestart);
         assert_eq!(snap.core.current_version, "bundled");
         assert_eq!(snap.core.staged_version.as_deref(), Some("0.2.0"));
@@ -2211,7 +1977,7 @@ mod tests {
             .check(Some(UpdateComponent::Core), currents)
             .await
             .unwrap();
-        let rechecked = engine.snapshot("0.2.9", "0.2.9", "bundled");
+        let rechecked = engine.snapshot("0.2.9", "bundled");
         assert_eq!(rechecked.core.phase, UpdatePhase::WaitingForRestart);
         assert_eq!(rechecked.core.staged_version.as_deref(), Some("0.2.0"));
 
@@ -2224,7 +1990,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            engine.snapshot("0.2.9", "0.2.9", "bundled").core.phase,
+            engine.snapshot("0.2.9", "bundled").core.phase,
             UpdatePhase::Available
         );
         engine
@@ -2237,7 +2003,7 @@ mod tests {
         );
 
         super::super::core_slots::promote_pending(dir.path()).unwrap();
-        let promoted = engine.snapshot("0.2.9", "0.2.9", "0.2.0");
+        let promoted = engine.snapshot("0.2.9", "0.2.0");
         assert_eq!(promoted.core.phase, UpdatePhase::Applied);
         assert_eq!(promoted.core.current_version, "0.2.0");
         assert!(promoted.core.available_version.is_none());
@@ -2260,12 +2026,9 @@ mod tests {
             b"ignored-for-core",
             recorder,
         );
-        assert!(engine
-            .snapshot("0.2.9", "0.2.9", "bundled")
-            .checked_at
-            .is_none());
+        assert!(engine.snapshot("0.2.9", "bundled").checked_at.is_none());
         engine.check(None, currents).await.unwrap();
-        let snapshot = engine.snapshot("0.2.9", "0.2.9", "bundled");
+        let snapshot = engine.snapshot("0.2.9", "bundled");
         assert_eq!(snapshot.core.phase, UpdatePhase::Available);
         // The panel says when Vellum last looked, so the check must be remembered.
         assert!(snapshot.checked_at.is_some());
@@ -2329,7 +2092,7 @@ mod tests {
         assert_eq!(source.fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(
             reopened
-                .snapshot("0.2.9", "0.2.9", "bundled")
+                .snapshot("0.2.9", "bundled")
                 .core
                 .available_version
                 .as_deref(),
@@ -2382,10 +2145,8 @@ mod tests {
         ));
         let currents = Currents {
             desktop: "0.2.9",
-            remote: "0.2.9",
             core: "bundled",
             bridge_api: "1.0.0",
-            remote_protocol: "3.0.0",
         };
         engine
             .check(Some(UpdateComponent::Desktop), currents)
@@ -2674,7 +2435,6 @@ mod tests {
 
     struct RecordingExecutor {
         desktop: std::sync::Mutex<Vec<String>>,
-        remote: std::sync::Mutex<Vec<String>>,
         core: std::sync::Mutex<Vec<String>>,
         fail: bool,
     }
@@ -2683,7 +2443,6 @@ mod tests {
         fn default() -> Self {
             Self {
                 desktop: std::sync::Mutex::new(Vec::new()),
-                remote: std::sync::Mutex::new(Vec::new()),
                 core: std::sync::Mutex::new(Vec::new()),
                 fail: false,
             }
@@ -2698,18 +2457,6 @@ mod tests {
                 .push(format!("{}:{version}", staged.display()));
             if self.fail {
                 Err("install skipped".into())
-            } else {
-                Ok(())
-            }
-        }
-
-        fn deploy_remote(&self, request: RemoteDeployRequest<'_>) -> Result<(), String> {
-            self.remote.lock().expect("remote recorder").push(format!(
-                "{}:{}:{}",
-                request.host_id, request.operation_id, request.version
-            ));
-            if self.fail {
-                Err("deploy skipped".into())
             } else {
                 Ok(())
             }
@@ -2779,10 +2526,8 @@ mod tests {
         );
         let currents = Currents {
             desktop: "0.2.9",
-            remote: "0.2.9",
             core: "bundled",
             bridge_api: "1.0.0",
-            remote_protocol: "3.0.0",
         };
         (engine, currents)
     }
@@ -2813,8 +2558,6 @@ mod tests {
                     reason: "waitingForRestart".into(),
                 },
                 currents,
-                None,
-                None,
             )
             .unwrap();
         assert_eq!(waiting.phase, UpdatePhase::WaitingForRestart);
@@ -2822,13 +2565,7 @@ mod tests {
         assert_ne!(waiting.phase, UpdatePhase::Applied);
 
         let applied = engine
-            .apply(
-                UpdateComponent::Desktop,
-                ApplyDecision::Allow,
-                currents,
-                None,
-                None,
-            )
+            .apply(UpdateComponent::Desktop, ApplyDecision::Allow, currents)
             .unwrap();
         // Launching the installer is not success: this process still runs
         // the old build until it exits.
@@ -2838,7 +2575,7 @@ mod tests {
             "Allow must invoke install_desktop; a phase-only flip is a bug"
         );
         assert_eq!(
-            engine.snapshot("0.2.9", "0.2.9", "bundled").desktop.phase,
+            engine.snapshot("0.2.9", "bundled").desktop.phase,
             UpdatePhase::Applying
         );
 
@@ -2846,7 +2583,7 @@ mod tests {
             engine.reconcile_desktop_after_restart("0.3.1").unwrap(),
             Some(UpdatePhase::Applied)
         );
-        let snap = engine.snapshot("0.3.1", "0.2.9", "bundled");
+        let snap = engine.snapshot("0.3.1", "bundled");
         assert_eq!(snap.desktop.phase, UpdatePhase::Applied);
         assert_eq!(snap.desktop.current_version, "0.3.1");
         assert_eq!(snap.desktop.staged_version, None);
@@ -2876,13 +2613,7 @@ mod tests {
             .await
             .unwrap();
         engine
-            .apply(
-                UpdateComponent::Desktop,
-                ApplyDecision::Allow,
-                currents,
-                None,
-                None,
-            )
+            .apply(UpdateComponent::Desktop, ApplyDecision::Allow, currents)
             .unwrap();
 
         // The installer was cancelled or failed; the old build came back.
@@ -2890,7 +2621,7 @@ mod tests {
             engine.reconcile_desktop_after_restart("0.2.9").unwrap(),
             Some(UpdatePhase::Failed)
         );
-        let snap = engine.snapshot("0.2.9", "0.2.9", "bundled");
+        let snap = engine.snapshot("0.2.9", "bundled");
         assert_eq!(snap.desktop.phase, UpdatePhase::Failed);
         assert_eq!(
             snap.desktop.failure_reason.as_deref(),
@@ -2919,13 +2650,7 @@ mod tests {
             .await
             .unwrap();
         engine
-            .apply(
-                UpdateComponent::Desktop,
-                ApplyDecision::Allow,
-                currents,
-                None,
-                None,
-            )
+            .apply(UpdateComponent::Desktop, ApplyDecision::Allow, currents)
             .unwrap();
         assert_eq!(
             engine
@@ -2948,12 +2673,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            engine.snapshot("0.3.1", "0.2.9", "bundled").desktop.phase,
+            engine.snapshot("0.3.1", "bundled").desktop.phase,
             UpdatePhase::Failed
         );
         engine.prepare_cached_desktop_repair().unwrap();
         assert_eq!(
-            engine.snapshot("0.3.1", "0.2.9", "bundled").desktop.phase,
+            engine.snapshot("0.3.1", "bundled").desktop.phase,
             UpdatePhase::WaitingForRestart
         );
     }
@@ -2979,13 +2704,7 @@ mod tests {
                 .await
                 .unwrap();
             engine
-                .apply(
-                    UpdateComponent::Desktop,
-                    ApplyDecision::Allow,
-                    currents,
-                    None,
-                    None,
-                )
+                .apply(UpdateComponent::Desktop, ApplyDecision::Allow, currents)
                 .unwrap();
             engine
                 .reconcile_desktop_with_integrity("0.3.1", Err("stale bridge".into()))
@@ -3005,7 +2724,7 @@ mod tests {
                 next.check(Some(UpdateComponent::Desktop), current)
                     .await
                     .unwrap();
-                let desktop = next.snapshot(running, "0.2.9", "bundled").desktop;
+                let desktop = next.snapshot(running, "bundled").desktop;
                 if published != "0.3.2" {
                     assert_eq!(desktop.phase, UpdatePhase::Failed);
                     assert_eq!(
@@ -3019,14 +2738,14 @@ mod tests {
                     assert!(desktop.failure_reason.is_none());
                     next.prepare_cached_desktop_repair().unwrap();
                     assert_eq!(
-                        next.snapshot(running, "0.2.9", "bundled").desktop.phase,
+                        next.snapshot(running, "bundled").desktop.phase,
                         UpdatePhase::Available
                     );
                     next.download(UpdateComponent::Desktop, current, Vec::new())
                         .await
                         .unwrap();
                     assert_eq!(
-                        next.snapshot(running, "0.2.9", "bundled")
+                        next.snapshot(running, "bundled")
                             .desktop
                             .staged_version
                             .as_deref(),
@@ -3428,13 +3147,7 @@ mod tests {
         );
         assert_eq!(before.pending.as_ref().unwrap().version, "0.4.0");
         let op = engine
-            .apply(
-                UpdateComponent::Core,
-                ApplyDecision::Allow,
-                currents,
-                None,
-                None,
-            )
+            .apply(UpdateComponent::Core, ApplyDecision::Allow, currents)
             .unwrap();
         assert_eq!(op.phase, UpdatePhase::Failed);
         assert!(
@@ -3491,7 +3204,6 @@ mod tests {
             release_notes: Some("fixture notes".into()),
             min_desktop_version: "0.1.0".into(),
             bridge_api_compat: CompatRange::new("*"),
-            remote_protocol_compat: CompatRange::new("*"),
             data_format: crate::updates::manifest::DataFormat::default(),
             assets: vec![AssetRef {
                 platform: current_platform().into(),
@@ -3546,10 +3258,8 @@ mod tests {
         );
         let currents = Currents {
             desktop: "0.2.9",
-            remote: "0.2.9",
             core: "bundled",
             bridge_api: "1.0.0",
-            remote_protocol: "3.0.0",
         };
         engine
             .check(Some(UpdateComponent::Desktop), currents)
@@ -3560,13 +3270,7 @@ mod tests {
             .await
             .unwrap();
         engine
-            .apply(
-                UpdateComponent::Desktop,
-                ApplyDecision::Allow,
-                currents,
-                None,
-                None,
-            )
+            .apply(UpdateComponent::Desktop, ApplyDecision::Allow, currents)
             .unwrap();
         let current = dir
             .path()
@@ -3594,61 +3298,48 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn remote_allow_without_live_evidence_is_refused() {
+    #[test]
+    fn state_with_a_layer_this_build_does_not_have_still_loads() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Arc::new(RecordingExecutor::default());
-        let (engine, currents) = fixture_engine(
+        let engine = UpdateEngine::open(
             dir.path(),
-            UpdateComponent::Remote,
-            "0.6.0",
-            b"remote-pkg",
-            recorder.clone(),
+            TrustStore::bundled(),
+            Arc::new(MemorySource {
+                releases: HashMap::new(),
+                listed: ListedReleases {
+                    etag: None,
+                    not_modified: false,
+                    rate_limited: false,
+                    retry_after_secs: 0,
+                    releases: Vec::new(),
+                },
+            }),
         );
-        engine
-            .check(Some(UpdateComponent::Remote), currents)
-            .await
-            .unwrap();
-        engine
-            .download(UpdateComponent::Remote, currents, Vec::new())
-            .await
-            .unwrap();
-        let err = engine
-            .apply(
-                UpdateComponent::Remote,
-                ApplyDecision::Allow,
-                currents,
-                Some("host-a"),
-                None,
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("live idle evidence"));
-        assert!(recorder.remote.lock().unwrap().is_empty());
-        let idle = crate::updates::IdleEvidence {
-            proxy_idle: true,
-            native_sessions_idle: true,
-            tools_idle: true,
-            approvals_idle: true,
-            heartbeat_expired: false,
-            observation_fresh: true,
-            unknown_work: false,
-            open_turns: 0,
-            durable_handoff_ready: None,
-        };
-        let op = engine
-            .apply(
-                UpdateComponent::Remote,
-                ApplyDecision::Allow,
-                currents,
-                Some("host-a"),
-                Some(&idle),
-            )
-            .unwrap();
-        assert_eq!(op.phase, UpdatePhase::Applied);
-        assert_eq!(
-            recorder.remote.lock().unwrap().clone(),
-            vec![format!("host-a:{}:0.6.0", op.operation_id)]
+        let mut state = PersistedState::default();
+        state.preferences.channel = crate::updates::Channel::Preview;
+        state.layers.insert(
+            UpdateComponent::Desktop.as_str().into(),
+            LayerRecord {
+                phase: UpdatePhase::Applied,
+                ..LayerRecord::new("0.2.9")
+            },
         );
+        let mut stored = serde_json::to_value(&state).unwrap();
+        stored["remotePolicies"] =
+            serde_json::json!([{"hostId": "host-a", "idleAutoUpdate": true}]);
+        let mut remote = stored["layers"]["desktop"].clone();
+        remote["phase"] = "waitingForIdle".into();
+        remote["stagedTarget"] = serde_json::json!({"platform": "linux", "arch": "x64"});
+        remote["manifest"] = serde_json::json!({"component": "remote"});
+        stored["layers"]["remote"] = remote;
+        write_atomic(&engine.state_path(), &serde_json::to_vec(&stored).unwrap()).unwrap();
+
+        let loaded = engine.load();
+        assert_eq!(loaded.preferences.channel, crate::updates::Channel::Preview);
+        assert_eq!(loaded.layers["desktop"].phase, UpdatePhase::Applied);
+        assert_eq!(loaded.layers.len(), 1);
+        let snapshot = engine.snapshot("0.2.9", "0.0.0");
+        assert_eq!(snapshot.attention, UpdateAttention::None);
     }
 
     #[test]
@@ -3717,7 +3408,6 @@ mod tests {
                 manifest: None,
                 signed_manifest_path: None,
                 signed_signature_path: None,
-                staged_target: None,
             },
         );
         engine.save(&state).unwrap();

@@ -1,12 +1,8 @@
 [workspace]
 resolver = "2"
 default-members = [
-  "crates/vellum-codex-package",
   "src-tauri",
   "crates/vellum-proxy-runtime",
-  "crates/vellum-proxy-daemon",
-  "crates/vellum-remote-agent",
-  "crates/vellum-remote-protocol",
   "crates/vellum-harness-protocol",
   "crates/vellum-harness-runtime",
   "crates/vellum-acp-client",
@@ -15,7 +11,6 @@ default-members = [
   "crates/vellum-enhanced-codex",
 ]
 members = [
-  "crates/vellum-codex-package",
   "crates/vellum-quota-pool-replay",
   "src-tauri",
   "crates/vellum-codex-app-server",
@@ -23,11 +18,6 @@ members = [
   "crates/vellum-eval",
   "crates/vellum-proxy-runtime",
   "crates/vellum-proxy-testkit",
-  "crates/vellum-proxy-daemon",
-  "crates/vellum-remote-agent",
-  "crates/vellum-remote-broker",
-  "crates/vellum-remote-protocol",
-  "crates/vellum-remote-testkit",
   "crates/vellum-harness-protocol",
   "crates/vellum-harness-runtime",
   "crates/vellum-acp-client",
@@ -68,7 +58,6 @@ zstd = "0.13"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-clap = { version = "4", features = ["derive", "env"] }
 fs2 = "0.4"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 

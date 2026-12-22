@@ -1079,11 +1079,7 @@ fn desktop_catalog_snapshot(state: &AppState) -> Result<DesktopCatalogSnapshot, 
     // Same projection start_proxy writes: publish context capacity for the
     // Desktop meter and Enhanced native local compaction, but no legacy
     // Vellum-authored compact threshold.
-    let json = crate::catalog::catalog_json_with_official_and_compaction(
-        &desktop_routes,
-        official.as_ref(),
-        None,
-    );
+    let json = crate::catalog::catalog_json_with_official(&desktop_routes, official.as_ref());
     let entries = json
         .get("models")
         .and_then(Value::as_array)

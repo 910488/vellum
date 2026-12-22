@@ -41,17 +41,6 @@ pub fn binary_candidates_in(exe_dir: &Path, name: &OsStr) -> Vec<PathBuf> {
     candidates
 }
 
-/// Every directory the bundled Linux remote payload (`resources/remote`) can
-/// be in.
-pub fn remote_roots_in(exe_dir: &Path) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    for root in resource_roots_for(exe_dir) {
-        roots.push(root.join("resources").join("remote"));
-        roots.push(root.join("remote"));
-    }
-    roots
-}
-
 fn executable_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()?
@@ -64,20 +53,6 @@ pub fn bundled_binary_candidates(name: impl AsRef<OsStr>) -> Vec<PathBuf> {
     executable_dir()
         .map(|directory| binary_candidates_in(&directory, name.as_ref()))
         .unwrap_or_default()
-}
-
-/// [`remote_roots_in`] for the running executable, then the source tree's
-/// copy so `cargo run` finds what the build staged.
-pub fn remote_resource_roots() -> Vec<PathBuf> {
-    let mut roots = executable_dir()
-        .map(|directory| remote_roots_in(&directory))
-        .unwrap_or_default();
-    roots.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("remote"),
-    );
-    roots
 }
 
 /// Codex Desktop's app bundle on macOS, most likely first. It installs as
@@ -201,17 +176,6 @@ mod tests {
             .into_iter()
             .find(|candidate| candidate.is_file());
         assert_eq!(found, Some(shipped));
-    }
-
-    #[test]
-    fn the_remote_payload_is_found_inside_a_macos_bundle() {
-        let exe_dir = Path::new("/Applications/Vellum.app/Contents/MacOS");
-        assert!(remote_roots_in(exe_dir).contains(
-            &Path::new("/Applications/Vellum.app/Contents")
-                .join("Resources")
-                .join("resources")
-                .join("remote")
-        ));
     }
 
     #[test]

@@ -29,7 +29,6 @@ pub struct UpdateManifest {
     pub release_notes: Option<String>,
     pub min_desktop_version: String,
     pub bridge_api_compat: CompatRange,
-    pub remote_protocol_compat: CompatRange,
     #[serde(default)]
     pub data_format: DataFormat,
     pub assets: Vec<AssetRef>,
@@ -336,8 +335,7 @@ pub fn current_arch() -> &'static str {
     }
 }
 
-/// The machine an asset will run on: this one for Desktop and Core, the SSH
-/// host for Remote. Values use the manifest vocabulary (`windows`/`macos`/
+/// The machine an asset will run on. Values use the manifest vocabulary (`windows`/`macos`/
 /// `linux`, `x64`/`arm64`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -375,22 +373,12 @@ pub fn select_asset<'a>(
             && asset.arch == target.arch
             && match component {
                 UpdateComponent::Desktop => is_desktop_installer(&asset.name, &asset.platform),
-                UpdateComponent::Remote => is_remote_package(&asset.name),
                 UpdateComponent::Core => match core_asset {
                     Some(name) => asset.name == name,
                     None => is_core_archive(&asset.name),
                 },
             }
     })
-}
-
-/// Remote releases hold one package per host platform; the host is chosen
-/// only at download time, so a release qualifies if it has any package.
-pub fn has_remote_package(manifest: &UpdateManifest) -> bool {
-    manifest
-        .assets
-        .iter()
-        .any(|asset| is_remote_package(&asset.name))
 }
 
 fn is_desktop_installer(name: &str, platform: &str) -> bool {
@@ -400,11 +388,6 @@ fn is_desktop_installer(name: &str, platform: &str) -> bool {
         "macos" => name.ends_with(".app.tar.gz"),
         _ => false,
     }
-}
-
-fn is_remote_package(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with("vellum-remote-") && name.ends_with(".tar.gz")
 }
 
 fn is_core_archive(name: &str) -> bool {
@@ -507,7 +490,6 @@ mod asset_selection_tests {
             release_notes: None,
             min_desktop_version: "0.2.0".into(),
             bridge_api_compat: CompatRange::new("*"),
-            remote_protocol_compat: CompatRange::new("*"),
             data_format: DataFormat::default(),
             assets: vec![
                 asset(
@@ -554,33 +536,6 @@ mod asset_selection_tests {
             Some("enhanced-codex-core-x86_64-pc-windows-msvc.zip")
         );
     }
-
-    #[test]
-    fn remote_picks_the_package_for_the_host_not_this_machine() {
-        let mut manifest = bundled_desktop_manifest();
-        manifest.component = UpdateComponent::Remote;
-        manifest.assets = vec![
-            asset("linux", "arm64", "vellum-remote-linux-arm64.tar.gz"),
-            asset("linux", "x64", "vellum-remote-linux-x64.tar.gz"),
-            asset("macos", "arm64", "vellum-remote-darwin-arm64.tar.gz"),
-        ];
-        let pick = |platform, arch| {
-            select_asset(&manifest, UpdateComponent::Remote, &target(platform, arch))
-                .map(|asset| asset.name.as_str())
-        };
-        assert_eq!(pick("linux", "x64"), Some("vellum-remote-linux-x64.tar.gz"));
-        assert_eq!(
-            pick("linux", "arm64"),
-            Some("vellum-remote-linux-arm64.tar.gz")
-        );
-        assert_eq!(
-            pick("macos", "arm64"),
-            Some("vellum-remote-darwin-arm64.tar.gz")
-        );
-        assert_eq!(pick("windows", "x64"), None);
-        assert!(has_remote_package(&manifest));
-        assert!(!has_remote_package(&bundled_desktop_manifest()));
-    }
 }
 
 #[cfg(test)]
@@ -602,7 +557,6 @@ mod tests {
             release_notes: Some("notes".into()),
             min_desktop_version: "0.2.0".into(),
             bridge_api_compat: CompatRange::new(">=1.0.0 <2.0.0"),
-            remote_protocol_compat: CompatRange::new(">=3 <5"),
             data_format: DataFormat::default(),
             assets: vec![AssetRef {
                 platform: "windows".into(),

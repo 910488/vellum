@@ -10,7 +10,6 @@ use crate::policy::{
     resolve_route_policy, PolicyResolutionInput, ResolvedCompactionPolicy, SessionCompactionPolicy,
 };
 use crate::quota::QuotaService;
-use crate::remote::RemoteClientManager;
 use crate::usage::UsageStore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -27,11 +26,6 @@ const DATA_SUBDIR: &str = "vellum";
 ///
 /// Windows：`%LOCALAPPDATA%\vellum`（roaming 會跟著帳號走，不適合放可能變大的 JSON）。
 /// 測試一律傳 temp dir 進來，不靠這個函式。
-///
-/// 例外是 `ssh_trust::runtime_data_root()`：走 SSH 的呼叫點手上只有 client，
-/// 沒有 `AppState`，所以它固定讀這裡。`tests/remote_dev_host.rs` 需要知道那是
-/// 哪個目錄才能把 loopback 假主機的 host key 確認寫對地方，因此這個函式是
-/// 公開的——它只回傳路徑，不做任何事。
 pub fn app_data_dir() -> PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
     base.join(DATA_SUBDIR)
@@ -55,7 +49,6 @@ pub struct AppState {
     generation: Arc<vellum_proxy_runtime::GenerationController>,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     prepare: Arc<tokio::sync::Mutex<crate::proxy_prepare::PrepareCoordinator>>,
-    remote: Arc<RemoteClientManager>,
     grok_rewrite_error: Arc<Mutex<Option<String>>>,
     eval_canonical_engine:
         Arc<Mutex<Option<vellum_proxy_runtime::compaction::CanonicalEngineVersion>>>,
@@ -151,22 +144,6 @@ struct Inner {
     /// Proxy apply and hot-updates them while the Proxy is running.
     #[serde(default)]
     subagent: SubagentSettings,
-    #[serde(default)]
-    remote_sidebar_forced: bool,
-    /// Hide the Remote Manager even when managed hosts exist. Kept separate
-    /// from `remote_sidebar_forced` so older settings files read as "auto".
-    #[serde(default)]
-    remote_sidebar_hidden: bool,
-}
-
-/// Whether the Remote Manager sits in the sidebar. `Auto` shows it once a
-/// managed host exists; `Show` and `Hide` override that either way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RemoteSidebarMode {
-    Auto,
-    Show,
-    Hide,
 }
 
 pub struct ActiveRequestGuard {
@@ -258,8 +235,6 @@ impl AppState {
             findings: Vec::new(),
             web_search: crate::web_search::WebSearchSettings::default(),
             subagent: SubagentSettings::default(),
-            remote_sidebar_forced: false,
-            remote_sidebar_hidden: false,
         });
         let (free_tier_migrated, removed_free_routes) =
             migrate_opencode_free_tier_models(&mut inner.routes);
@@ -302,8 +277,6 @@ impl AppState {
         if let Err(error) = history.evict_older_than_days(DEFAULT_RETENTION_DAYS) {
             log::warn!("[History] startup retention cleanup failed: {error}");
         }
-        let remote = RemoteClientManager::open(root.clone())
-            .expect("failed to initialize Vellum remote client cache");
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
             data_root: root.clone(),
@@ -317,7 +290,6 @@ impl AppState {
             quota: Arc::new(QuotaService::with_grok(root)),
             usage,
             history: Arc::new(history),
-            remote: Arc::new(remote),
             grok_rewrite_error: Arc::new(Mutex::new(grok_rewrite_error)),
             eval_canonical_engine: Arc::new(Mutex::new(None)),
             eval_recovery_enabled: Arc::new(Mutex::new(false)),
@@ -1000,29 +972,6 @@ impl AppState {
         self.inner.lock().expect("state poisoned").subagent.clone()
     }
 
-    pub(crate) fn remote_sidebar_mode(&self) -> RemoteSidebarMode {
-        let inner = self.inner.lock().expect("app state poisoned");
-        if inner.remote_sidebar_hidden {
-            RemoteSidebarMode::Hide
-        } else if inner.remote_sidebar_forced {
-            RemoteSidebarMode::Show
-        } else {
-            RemoteSidebarMode::Auto
-        }
-    }
-
-    pub(crate) fn set_remote_sidebar_mode(&self, mode: RemoteSidebarMode) -> AppResult<()> {
-        let mut inner = self.inner.lock().expect("app state poisoned");
-        let previous = (inner.remote_sidebar_forced, inner.remote_sidebar_hidden);
-        inner.remote_sidebar_forced = mode == RemoteSidebarMode::Show;
-        inner.remote_sidebar_hidden = mode == RemoteSidebarMode::Hide;
-        if let Err(error) = try_persist_inner(&self.data_root, &inner) {
-            (inner.remote_sidebar_forced, inner.remote_sidebar_hidden) = previous;
-            return Err(AppError::Message(error));
-        }
-        Ok(())
-    }
-
     /// Validate and persist sub-agent defaults.
     ///
     /// `custom` requires an enabled Provider and a catalog model belonging to
@@ -1218,10 +1167,6 @@ impl AppState {
 
     pub fn history_store(&self) -> Arc<HistoryStore> {
         Arc::clone(&self.history)
-    }
-
-    pub fn remote(&self) -> Arc<RemoteClientManager> {
-        Arc::clone(&self.remote)
     }
 
     pub fn findings(&self) -> Vec<Finding> {
@@ -2645,8 +2590,6 @@ mod tests {
             findings: Vec::new(),
             web_search: crate::web_search::WebSearchSettings::default(),
             subagent: SubagentSettings::default(),
-            remote_sidebar_forced: false,
-            remote_sidebar_hidden: false,
         };
         inner
             .routes
@@ -3064,6 +3007,25 @@ mod tests {
         assert_eq!(state.subagent_settings().mode, SubagentMode::Inherit);
         assert_eq!(state.subagent_settings().catalog_id, None);
         assert_eq!(state.subagent_settings().reasoning_effort, None);
+    }
+
+    #[test]
+    fn settings_with_fields_this_build_does_not_have_still_load() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("settings.json"),
+            serde_json::json!({
+                "routes": [{
+                    "id": "kept", "name": "Kept", "baseUrl": "https://kept.example.com/v1"
+                }],
+                "remote_sidebar_forced": true,
+                "remote_sidebar_hidden": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let state = AppState::with_data_dir(temp.path().to_path_buf());
+        assert!(state.routes().iter().any(|route| route.id == "kept"));
     }
 
     /// Legacy shape from before Brave-only consolidation: an explicit

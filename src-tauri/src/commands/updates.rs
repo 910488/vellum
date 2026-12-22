@@ -72,12 +72,11 @@ pub async fn set_update_preferences(
 pub async fn download_update(
     app: tauri::AppHandle,
     component: String,
-    host_id: Option<String>,
     state: State<'_, AppState>,
 ) -> AppResult<UpdateOperation> {
     let component = UpdateComponent::parse(&component)
         .ok_or_else(|| crate::error::AppError::Message("unknown component".into()))?;
-    let op = crate::updates::download_update(&state, component, host_id).await?;
+    let op = crate::updates::download_update(&state, component).await?;
     emit_progress(&app, &op);
     Ok(op)
 }
@@ -86,13 +85,12 @@ pub async fn download_update(
 pub async fn apply_update(
     app: tauri::AppHandle,
     component: String,
-    host_id: Option<String>,
     state: State<'_, AppState>,
 ) -> AppResult<UpdateOperation> {
     let component = UpdateComponent::parse(&component)
         .ok_or_else(|| crate::error::AppError::Message("unknown component".into()))?;
     let op = off_main_thread(&state, move |state| {
-        crate::updates::apply_update(&state, component, host_id)
+        crate::updates::apply_update(&state, component)
     })
     .await?;
     emit_progress(&app, &op);
@@ -261,19 +259,4 @@ pub async fn rollback_update(
     .await?;
     emit_progress(&app, &op);
     Ok(op)
-}
-
-#[tauri::command(rename_all = "camelCase")]
-pub fn set_remote_update_policy(
-    host_id: String,
-    idle_auto_update: bool,
-    state: State<'_, AppState>,
-) -> AppResult<crate::updates::RemoteUpdatePolicy> {
-    crate::updates::set_remote_policy(
-        &state,
-        crate::updates::RemoteUpdatePolicy {
-            host_id,
-            idle_auto_update,
-        },
-    )
 }

@@ -1,4 +1,4 @@
-//! Independently releasable updates for desktop, remote, and Enhanced core.
+//! Independently releasable updates for desktop and Enhanced core.
 //!
 //! Trust is Ed25519 over the raw manifest bytes, then SHA-256 of each asset.
 //! SHA-256 alone is never a source of trust. Live GitHub auto-update stays
@@ -16,8 +16,6 @@ mod journal;
 mod machine;
 mod manifest;
 mod observe;
-mod remote_helper;
-mod remote_host;
 mod resume;
 mod schedule;
 mod select;
@@ -25,8 +23,7 @@ mod trust;
 
 pub use apply::{
     core_may_promote, desktop_may_apply, download_does_not_clear_restart_reasons,
-    idle_handoff_decision, remote_idle_decision, ApplyDecision, CorePromoteInput,
-    DesktopApplyInput, IdleEvidence, RemoteIdleInput,
+    idle_handoff_decision, ApplyDecision, CorePromoteInput, DesktopApplyInput, IdleEvidence,
 };
 pub use cache::{extract_verified_archive, stage_bytes, CacheError};
 pub use core_package::stage_verified_core;
@@ -40,14 +37,12 @@ pub use core_slots::{
 pub use engine::{
     apply_staged_on_exit, apply_update, cancel_download, check_updates, download_update,
     get_status, progress_from, reconcile_desktop_after_restart, rollback_update, set_preferences,
-    set_remote_policy, UpdateEngine,
+    UpdateEngine,
 };
 pub use github::{
     parse_github_releases, GithubAsset, GithubRelease, ListedReleases, MemorySource, ReleaseSource,
 };
 pub use observe::{desktop_apply_input, live_idle_evidence, live_idle_evidence_from};
-pub use remote_helper::{apply_remote_package, FakeRemoteHost, RemoteApplyPlan, RemoteBackend};
-pub use remote_host::{idle_from_host_facts, observe_remote_host, AppRemoteBackend};
 pub use schedule::{cancel_scheduled_restart, restart_schedule, schedule_restart, RestartSchedule};
 
 pub use journal::{Journal, JournalEntry};
@@ -183,7 +178,6 @@ const AUTO_CHECK_JITTER_SECS: u64 = 5 * 60;
 #[serde(rename_all = "camelCase")]
 pub enum UpdateComponent {
     Desktop,
-    Remote,
     Core,
 }
 
@@ -191,7 +185,6 @@ impl UpdateComponent {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Desktop => "desktop",
-            Self::Remote => "remote",
             Self::Core => "core",
         }
     }
@@ -199,7 +192,6 @@ impl UpdateComponent {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "desktop" => Some(Self::Desktop),
-            "remote" => Some(Self::Remote),
             "core" => Some(Self::Core),
             _ => None,
         }
@@ -207,14 +199,13 @@ impl UpdateComponent {
 
     pub fn github_repo(self) -> &'static str {
         match self {
-            Self::Desktop | Self::Remote | Self::Core => "910488/vellum",
+            Self::Desktop | Self::Core => "910488/vellum",
         }
     }
 
     pub fn tag_prefix(self) -> &'static str {
         match self {
             Self::Desktop => "desktop-v",
-            Self::Remote => "remote-v",
             Self::Core => "core-v",
         }
     }
@@ -241,13 +232,6 @@ impl Default for UpdatePreferences {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteUpdatePolicy {
-    pub host_id: String,
-    pub idle_auto_update: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LayerStatus {
@@ -265,25 +249,12 @@ pub struct LayerStatus {
     pub download_bytes: u64,
     pub download_total: u64,
     pub live_auto_update: bool,
-    pub hosts: Vec<HostUpdateStatus>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct HostUpdateStatus {
-    pub host_id: String,
-    pub phase: UpdatePhase,
-    pub current_version: Option<String>,
-    pub staged_version: Option<String>,
-    pub idle_auto_update: bool,
-    pub failure_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatusSnapshot {
     pub desktop: LayerStatus,
-    pub remote: LayerStatus,
     pub core: LayerStatus,
     pub core_runtime: CoreRuntimeStatus,
     pub preferences: UpdatePreferences,
@@ -376,9 +347,7 @@ pub fn spawn_auto_check(app: AppHandle, data_root: PathBuf) {
 ///
 /// Desktop is only staged; it installs when Vellum quits or on an explicit
 /// restart. A downloaded core is pending and the next Codex launch takes it.
-/// Remote hosts that opted into idle updates get their package and apply it
-/// when they are idle. A failure in one part is recorded on its layer and
-/// does not stop the others.
+/// A failure in one part is recorded on its layer and does not stop the other.
 pub async fn update_vellum(state: &AppState) -> crate::error::AppResult<UpdateStatusSnapshot> {
     let snapshot = check_updates(state, None).await?;
     let root = state.data_root();
@@ -392,30 +361,8 @@ pub async fn update_vellum(state: &AppState) -> crate::error::AppResult<UpdateSt
             _ => &snapshot.core,
         };
         if layer.phase == UpdatePhase::Available {
-            if let Err(error) = download_update(state, component, None).await {
+            if let Err(error) = download_update(state, component).await {
                 log::warn!("[Updates] {} download failed: {error}", component.as_str());
-            }
-        }
-    }
-    if matches!(
-        snapshot.remote.phase,
-        UpdatePhase::Available | UpdatePhase::Staged | UpdatePhase::WaitingForIdle
-    ) {
-        for host in snapshot
-            .remote
-            .hosts
-            .iter()
-            .filter(|host| host.idle_auto_update)
-        {
-            let id = host.host_id.clone();
-            let result = match download_update(state, UpdateComponent::Remote, Some(id.clone()))
-                .await
-            {
-                Ok(_) => apply_update(state, UpdateComponent::Remote, Some(id.clone())).map(|_| ()),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                log::warn!("[Updates] remote host {id} update failed: {error}");
             }
         }
     }

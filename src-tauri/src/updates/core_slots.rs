@@ -997,7 +997,6 @@ mod tests {
             release_notes: None,
             min_desktop_version: "0.1.0".into(),
             bridge_api_compat: CompatRange::new("*"),
-            remote_protocol_compat: CompatRange::new("*"),
             data_format: DataFormat::default(),
             assets: vec![AssetRef {
                 platform: current_platform().into(),

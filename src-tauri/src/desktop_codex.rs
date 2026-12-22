@@ -261,7 +261,7 @@ fn collect_files(root: &Path, current: &Path, files: &mut Vec<(String, PathBuf)>
     Ok(())
 }
 
-pub(crate) fn version_token(value: &str) -> Option<&str> {
+fn version_token(value: &str) -> Option<&str> {
     value.split_whitespace().find(|part| {
         part.chars()
             .next()
@@ -269,7 +269,7 @@ pub(crate) fn version_token(value: &str) -> Option<&str> {
     })
 }
 
-pub(crate) fn valid_version(value: &str) -> bool {
+fn valid_version(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 80
         && value
