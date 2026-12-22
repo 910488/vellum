@@ -3016,7 +3016,9 @@ mod tests {
             temp.path().join("settings.json"),
             serde_json::json!({
                 "routes": [{
-                    "id": "kept", "name": "Kept", "baseUrl": "https://kept.example.com/v1"
+                    "id": "kept", "name": "Kept", "baseUrl": "https://kept.example.com/v1",
+                    "model": "m", "wire": "chat", "isCurrent": false, "streaming": true,
+                    "serverSideResume": false, "reasoning": false
                 }],
                 "remote_sidebar_forced": true,
                 "remote_sidebar_hidden": false

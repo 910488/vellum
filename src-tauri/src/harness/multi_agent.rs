@@ -613,8 +613,8 @@ pub fn delegation_available() -> bool {
 }
 
 // M3 (refactor(proxy-runtime): move harness contract to runtime): the pure
-// delegation contracts now live in `vellum-proxy-runtime::harness::multi_agent`,
-// shared with the headless daemon. Re-exported here so every existing
+// delegation contracts now live in `vellum-proxy-runtime::harness::multi_agent`.
+// Re-exported here so every existing
 // `crate::harness::multi_agent::*` call site in this crate keeps resolving
 // identically. The runtime never decides whether a delegation runtime is
 // actually connected — that host fact stays in this module's

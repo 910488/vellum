@@ -1,8 +1,7 @@
 //! Desktop [`DiagnosticsSink`] backed by the usage sqlite database.
 //!
 //! The shared runtime emits structured [`DiagnosticEvent`] values through a
-//! trait seam; the headless daemon may project them to JSONL, while Desktop
-//! writes them into `diagnostic_events` for the two SQL acceptance queries.
+//! trait seam; Desktop writes them into `diagnostic_events` for the two SQL acceptance queries.
 
 use std::sync::{Arc, Mutex};
 

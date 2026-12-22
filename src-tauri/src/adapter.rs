@@ -6,7 +6,7 @@ use vellum_proxy_runtime::profile_adapter::ProfileAdapterRoute;
 
 // M3 (refactor(proxy-runtime): extract request adapters): the pure request/
 // response translation helpers that used to live in this file now live in
-// `vellum-proxy-runtime`, shared with the headless daemon. These re-exports
+// `vellum-proxy-runtime`. These re-exports
 // keep every existing `crate::adapter::*` call site in this crate resolving
 // exactly as before.
 pub use vellum_proxy_runtime::adapter::{
@@ -19,11 +19,9 @@ pub use vellum_proxy_runtime::body::error_envelope;
 pub use vellum_proxy_runtime::profile_adapter::normalize_compatible_responses_request;
 
 /// Thin wrapper: the harness-profile-aware request translation now lives in
-/// `vellum-proxy-runtime::profile_adapter`, shared with the headless daemon
-/// (plan M3B). Desktop resolves the profile, the route projection, and the
+/// `vellum-proxy-runtime::profile_adapter`. Desktop resolves the profile, the route projection, and the
 /// executor contract — the host facts this crate owns — then hands the pure
-/// runtime translation explicit inputs so Desktop and the daemon translate
-/// identical requests identically. The runtime reports `Result<_, String>`
+/// runtime translation explicit inputs. The runtime reports `Result<_, String>`
 /// (it must not depend on this crate's Desktop-flavored `AppError`); every
 /// existing call site here still gets `AppResult` via `?`.
 ///
@@ -186,8 +184,7 @@ pub fn harness_snapshot_with_shell(
 }
 
 /// Convert a canonical Responses body to Chat Completions. The pure
-/// translation now lives in `vellum-proxy-runtime::profile_adapter`, shared
-/// with the headless daemon.
+/// translation now lives in `vellum-proxy-runtime::profile_adapter`.
 pub fn responses_to_chat(body: &Value) -> AppResult<Value> {
     vellum_proxy_runtime::profile_adapter::responses_to_chat(body).map_err(AppError::Message)
 }
