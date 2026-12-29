@@ -10,6 +10,8 @@ use serde_json::{json, Map, Value};
 /// is a refusal.
 const HOLD_LIMIT: usize = 256 * 1024;
 
+const TOO_MANY_AT_ONCE: &str = "too many concurrent requests";
+
 const DETAIL_EVENT: &str = "conversation_detail_metadata";
 
 /// The codes on which Desktop itself ends a turn as "quota rejected".
@@ -179,6 +181,14 @@ pub fn read_refusal_body(status: u16, body: &[u8], now_ms: i64) -> Option<QuotaR
     read_refusal(&serde_json::from_slice(body).ok()?, now_ms)
 }
 
+/// Whether a refusal is about how many messages are sent at once, which has
+/// nothing to do with the account's quota.
+pub fn is_too_many_at_once(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains(TOO_MANY_AT_ONCE)
+}
+
 fn read_refusal(error: &Value, now_ms: i64) -> Option<QuotaReading> {
     if !QUOTA_CODES.contains(&error_code(error)?) || is_concurrency_limit(error) {
         return None;
@@ -210,7 +220,7 @@ fn is_concurrency_limit(error: &Value) -> bool {
     error
         .to_string()
         .to_ascii_lowercase()
-        .contains("too many concurrent requests")
+        .contains(TOO_MANY_AT_ONCE)
 }
 
 /// What the start of a 200 send stream turned out to be.
@@ -938,6 +948,8 @@ mod tests {
     #[test]
     fn too_many_requests_at_once_is_never_quota() {
         let message = "Too many concurrent requests. Please wait.";
+        assert!(is_too_many_at_once(message.as_bytes()));
+        assert!(!is_too_many_at_once(b"You have reached your limit."));
         for body in [
             json!({"detail": message}),
             json!({"detail": {"code": "usage_limit", "message": message}}),

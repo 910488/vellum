@@ -167,6 +167,7 @@ impl Keeper {
             message,
             state,
             write_attempts: 0,
+            replaced: false,
         };
         let owner = self.key.owner.clone();
         let saved = with_store(&self.host, move |store| store.save(&owner, &message)).await;

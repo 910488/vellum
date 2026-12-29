@@ -1,24 +1,28 @@
 //! Decides, for each of Desktop's chat requests, whether ChatGPT or the pool
 //! answers it.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
+use futures_util::stream::{self, BoxStream};
 use futures_util::{Stream, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
 use super::answer::{with_store, Answering};
 use super::files::{CachedFiles, ChatGptFiles, FileCache};
 use super::limits::{
-    clear_quota_blocks, read_quota_block, read_refusal_body, read_stream_start, read_usage,
-    QuotaReading, StreamBlockFilter, StreamStart,
+    clear_quota_blocks, is_too_many_at_once, read_quota_block, read_refusal_body,
+    read_stream_start, read_usage, QuotaReading, StreamBlockFilter, StreamStart,
 };
 use super::overlay::{
-    overlay_mapping, overlay_page, path_to, write_back, Overlaid, OverlayError, WriteBack,
+    newest_time, overlay_mapping, overlay_page, path_to, replaced_by, write_back, Overlaid,
+    OverlayError,
 };
 use super::prompt::{build_prompt, PromptError};
 use super::quota::QuotaBook;
@@ -35,7 +39,7 @@ use crate::desktop_backend::{bad_gateway, forwardable_headers, passthrough, resp
 /// are used up. Asking for it means the account is out.
 const USED_UP_MODEL: &str = "gpt-instant-fallback";
 /// Desktop gives up on a request without response headers after 60 seconds.
-const PREPARE_LIMIT: Duration = Duration::from_secs(50);
+const HEADERS_WITHIN: Duration = Duration::from_secs(50);
 /// How long ChatGPT's answer is held back to see whether it is a refusal.
 const HOLD_LIMIT: Duration = Duration::from_secs(15);
 /// Fits every model the pool offers, with room for the answer.
@@ -139,6 +143,16 @@ impl Caller {
     }
 }
 
+/// A send on its way through the relay.
+struct Sending<'a> {
+    request: &'a DesktopRequest,
+    caller: &'a Caller,
+    key: ChatKey,
+    chat: ChatSend,
+    /// When Desktop has to have an answer's headers.
+    deadline: Instant,
+}
+
 /// ChatGPT's answer to a send, once its beginning is known.
 enum Held {
     /// Out of quota. The response is what ChatGPT said, still unsent.
@@ -218,28 +232,42 @@ impl ChatRelay {
         let body = serde_json::from_slice::<Value>(&request.body).ok()?;
         let chat = ChatSend::parse(&body)?;
         let key = caller.key(&chat.conversation_id);
+        // Whatever still runs here ends with a new message, and what it had is
+        // stored by then.
+        self.turns.stop(&key).await;
         let mut local = self.local(&key).await?;
         let can_switch = self.can_switch(caller).await;
         if local.is_empty() && !can_switch {
             self.turns.forget(&key);
             return None;
         }
+        let sending = Sending {
+            request,
+            caller,
+            deadline: Instant::now() + HEADERS_WITHIN,
+            key,
+            chat,
+        };
+        let Sending { key, chat, .. } = &sending;
         let is_out = chat.model == USED_UP_MODEL || self.quota.is_out(&caller.owner, now_ms());
         let mut may_ask_pool = can_switch;
         if may_ask_pool && is_out {
-            if let Some(answer) = self
-                .ask_pool(request, caller, &key, &chat, &mut local)
-                .await
-            {
+            if let Some(answer) = self.ask_pool(&sending, &mut local, false).await {
                 return Some(answer);
             }
             // Nobody else has quota either. ChatGPT says so in its own words.
             may_ask_pool = false;
         }
 
-        let missing = self
-            .missing_turns(request, &key, &chat, &body, &mut local)
-            .await;
+        // Messages that were sent along before may have arrived by now. Sending
+        // them again would double them.
+        let follows_local = local.iter().any(|kept| kept.id == chat.parent_message_id);
+        let tree = if follows_local || local.iter().any(|message| !message.replaced) {
+            self.read_tree(request, key, &mut local).await
+        } else {
+            None
+        };
+        let missing = write_back(&body, &local, tree.as_ref());
         let sent = match &missing {
             Some(missing) => match serde_json::to_vec(&missing.body) {
                 Ok(bytes) => Bytes::from(bytes),
@@ -252,89 +280,114 @@ impl ChatRelay {
             Err(error) => return Some(bad_gateway(&error)),
         };
         let filter = can_switch.then(|| (self.quota.clone(), caller.owner.clone()));
-        let response = if may_ask_pool {
+        // With local messages about, a refusal has to be told from an answer
+        // even if nobody else could take over.
+        let response = if may_ask_pool || !local.is_empty() {
             let usage_is_out = self.quota.usage_is_out(&caller.owner, now_ms());
             match hold(upstream, usage_is_out, filter).await {
                 Held::Passed(response) => response,
                 Held::Refused(reading, refusal) => {
                     self.quota.note_chat(&caller.owner, reading, now_ms());
-                    return Some(
-                        self.ask_pool(request, caller, &key, &chat, &mut local)
-                            .await
-                            .unwrap_or(refusal),
-                    );
+                    // It may have kept the messages all the same.
+                    if let Some(missing) = missing {
+                        self.count_attempt(key, &mut local, &missing.carried).await;
+                    }
+                    if !may_ask_pool {
+                        return Some(refusal);
+                    }
+                    let answer = self.ask_pool(&sending, &mut local, true).await;
+                    return Some(answer.unwrap_or(refusal));
                 }
             }
         } else {
             pass_on(upstream, Vec::new(), filter)
         };
         if response.status().is_success() {
-            self.turns.forget(&key);
+            self.turns.forget(key);
             if let Some(missing) = missing {
-                self.count_attempt(&key, &local, &missing.carried).await;
+                self.count_attempt(key, &mut local, &missing.carried).await;
+            }
+            if let Some(tree) = tree {
+                self.note_replaced(key, chat, &tree, &mut local).await;
             }
         }
         Some(response)
     }
 
-    /// The send with the local turns it needs in front, if it needs any.
-    async fn missing_turns(
-        &self,
-        request: &DesktopRequest,
-        key: &ChatKey,
-        chat: &ChatSend,
-        body: &Value,
-        local: &mut Vec<LocalMessage>,
-    ) -> Option<WriteBack> {
-        if local.is_empty() {
-            return None;
-        }
-        // Turns that were sent along before may have arrived by now. Sending
-        // them twice would double them.
-        let certain = local.iter().all(|message| message.write_attempts == 0)
-            && local.iter().any(|kept| kept.id == chat.parent_message_id);
-        let history = if certain {
-            None
-        } else {
-            self.read_tree(request, key, local).await
-        };
-        write_back(body, local, history.as_ref())
-    }
-
-    async fn count_attempt(&self, key: &ChatKey, local: &[LocalMessage], carried: &[String]) {
-        let mut sent = local
-            .iter()
-            .filter(|message| carried.contains(&message.id))
-            .cloned()
-            .collect::<Vec<_>>();
+    async fn count_attempt(&self, key: &ChatKey, local: &mut [LocalMessage], carried: &[String]) {
         log::info!(
             "[ChatFallback] sent {} earlier messages along to ChatGPT",
-            sent.len()
+            carried.len()
         );
-        let owner = key.owner.clone();
-        let saved = with_store(&self.host, move |store| {
-            for message in &mut sent {
-                message.write_attempts += 1;
-                store.save(&owner, message)?;
-            }
-            Ok(())
+        self.change(key, local, |message| {
+            let was_sent = carried.contains(&message.id);
+            message.write_attempts += u32::from(was_sent);
+            was_sent
         })
         .await;
-        if let Err(error) = saved {
-            log::warn!("[ChatFallback] could not note a write-back: {error}");
+    }
+
+    /// Marks the branches the chat no longer runs through once this send has an
+    /// answer. Without the mark they would come back into it as soon as the
+    /// question is no longer kept here.
+    async fn note_replaced(
+        &self,
+        key: &ChatKey,
+        chat: &ChatSend,
+        tree: &Value,
+        local: &mut [LocalMessage],
+    ) {
+        let parent = &chat.parent_message_id;
+        let question = chat
+            .question()
+            .map_or(Some(parent.as_str()), |message| message["id"].as_str());
+        let Some(question) = question else { return };
+        let replaced = replaced_by(local, tree, parent, question);
+        self.change(key, local, |message| {
+            let is_new = !message.replaced && replaced.contains(&message.id);
+            message.replaced |= is_new;
+            is_new
+        })
+        .await;
+    }
+
+    /// Stores those messages again for which `change` returns true.
+    async fn change(
+        &self,
+        key: &ChatKey,
+        local: &mut [LocalMessage],
+        mut change: impl FnMut(&mut LocalMessage) -> bool,
+    ) {
+        let changed = local
+            .iter_mut()
+            .filter_map(|message| change(message).then(|| message.clone()))
+            .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return;
+        }
+        let owner = key.owner.clone();
+        let saved = with_store(&self.host, move |store| {
+            changed
+                .iter()
+                .try_for_each(|message| store.save(&owner, message))
+        });
+        if let Err(error) = saved.await {
+            log::warn!("[ChatFallback] could not update messages: {error}");
         }
     }
 
     /// Answers the send from another account. `None` when none can, with
-    /// nothing kept of the attempt.
+    /// nothing kept of the attempt. `was_sent` says that ChatGPT refused it
+    /// before.
     async fn ask_pool(
         &self,
-        request: &DesktopRequest,
-        caller: &Caller,
-        key: &ChatKey,
-        chat: &ChatSend,
+        sending: &Sending<'_>,
         local: &mut Vec<LocalMessage>,
+        was_sent: bool,
     ) -> Option<Response> {
+        let Sending {
+            request, key, chat, ..
+        } = sending;
         let mut turn = self.turns.begin(key).await;
         let language = Language::of(&request.headers);
         // Kept before anything else, as ChatGPT does, so the question stays in
@@ -350,7 +403,8 @@ impl ChatRelay {
                     sequence: 0,
                     message,
                     state: LocalMessageState::Complete,
-                    write_attempts: 0,
+                    write_attempts: u32::from(was_sent),
+                    replaced: false,
                 };
                 let id = question.id.clone();
                 let owner = key.owner.clone();
@@ -365,13 +419,11 @@ impl ChatRelay {
         };
         let prepared = tokio::select! {
             _ = turn.stopped() => return Some(event_stream(Body::from("data: [DONE]\n\n"))),
-            prepared = tokio::time::timeout(
-                PREPARE_LIMIT,
-                self.prepare(request, caller, key, chat, local),
-            ) => prepared.unwrap_or_else(|_| Err(NoAnswer::Failed("it took too long".into()))),
+            prepared = tokio::time::timeout_at(sending.deadline, self.prepare(sending, local))
+                => prepared.unwrap_or_else(|_| Err(NoAnswer::Failed("it took too long".into()))),
         };
-        let answer = match prepared {
-            Ok(answer) => answer,
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
             Err(NoAnswer::NobodyLeft) => {
                 let known = local.iter().any(|message| message.id == question_id);
                 if chat.action == SendAction::Next && !known {
@@ -388,7 +440,6 @@ impl ChatRelay {
                 return Some(event_stream(Body::from(error_stream(language.failed()))));
             }
         };
-        log::info!("[ChatFallback] another account answers, {}", answer.model);
         let answering = Answering {
             host: self.host.clone(),
             key: key.clone(),
@@ -398,9 +449,9 @@ impl ChatRelay {
                 answer_id: new_message_id(),
                 model_slug: chat.model.clone(),
                 delta_encoding: chat.delta_encoding,
-                created_at: now_ms() as f64 / 1000.0,
+                created_at: prepared.created_at,
             },
-            events: answer.events,
+            events: prepared.events,
             turn,
             failure_text: language.failed().to_string(),
         };
@@ -409,12 +460,16 @@ impl ChatRelay {
 
     async fn prepare(
         &self,
-        request: &DesktopRequest,
-        caller: &Caller,
-        key: &ChatKey,
-        chat: &ChatSend,
+        sending: &Sending<'_>,
         local: &mut Vec<LocalMessage>,
-    ) -> Result<PoolAnswer, NoAnswer> {
+    ) -> Result<Prepared, NoAnswer> {
+        let Sending {
+            request,
+            caller,
+            key,
+            chat,
+            deadline,
+        } = sending;
         let failed = |reason: &str| NoAnswer::Failed(reason.to_string());
         let tree = self
             .read_tree(request, key, local)
@@ -444,22 +499,26 @@ impl ChatRelay {
                 }
                 PromptError::Empty => failed("the question is empty"),
             })?;
-        let asked = self
-            .host
-            .ask_pool(PoolRequest {
-                request_id: new_message_id(),
-                conversation_id: chat.conversation_id.clone(),
-                signed_in: caller.account.clone(),
-                chat_model: chat.model.clone(),
-                thinking_effort: chat.thinking_effort.clone(),
-                input: prompt.input,
-                estimated_input_tokens: prompt.estimated_tokens,
-            })
-            .await;
-        asked.map_err(|error| match error {
-            PoolError::NoOtherAccount | PoolError::AllExhausted { .. } => NoAnswer::NobodyLeft,
-            PoolError::Failed(reason) => NoAnswer::Failed(reason),
-        })
+        let question = PoolRequest {
+            request_id: new_message_id(),
+            conversation_id: chat.conversation_id.clone(),
+            signed_in: caller.account.clone(),
+            chat_model: chat.model.clone(),
+            thinking_effort: chat.thinking_effort.clone(),
+            input: prompt.input,
+            estimated_input_tokens: prompt.estimated_tokens,
+        };
+        let host = self.host.clone();
+        let asking = async move { host.ask_pool(question).await };
+        // Leaves a moment to get the headers out.
+        let patience = *deadline - Duration::from_secs(1);
+        let events = answer_or_wait(asking, patience).await?;
+        self.note_replaced(key, chat, &tree, local).await;
+        // The server's clock may run ahead of this one. The newest message has
+        // to be this answer all the same.
+        let now = now_ms() as f64 / 1000.0;
+        let created_at = newest_time(&tree).map_or(now, |newest| now.max(newest + 0.001));
+        Ok(Prepared { events, created_at })
     }
 
     /// Reports a block to the quota book, and lifts it for an ordinary chat
@@ -664,12 +723,48 @@ impl ChatRelay {
     }
 }
 
+struct Prepared {
+    events: BoxStream<'static, Result<Vec<u8>, String>>,
+    created_at: f64,
+}
+
 /// Why the pool gave no answer.
 enum NoAnswer {
     NobodyLeft,
     /// Something the user can act on.
     Say(String),
     Failed(String),
+}
+
+impl From<PoolError> for NoAnswer {
+    fn from(error: PoolError) -> Self {
+        match error {
+            PoolError::NoOtherAccount | PoolError::AllExhausted { .. } => Self::NobodyLeft,
+            PoolError::Failed(reason) => Self::Failed(reason),
+        }
+    }
+}
+
+/// The pool's answer once it begins. A model may think for minutes before its
+/// first word, so after `patience` the wait goes on inside the stream, where
+/// Desktop can be kept from giving up.
+async fn answer_or_wait(
+    asking: impl Future<Output = Result<PoolAnswer, PoolError>> + Send + 'static,
+    patience: Instant,
+) -> Result<BoxStream<'static, Result<Vec<u8>, String>>, NoAnswer> {
+    let mut asking = Box::pin(asking);
+    if let Ok(answer) = tokio::time::timeout_at(patience, &mut asking).await {
+        let answer = answer?;
+        log::info!("[ChatFallback] another account answers, {}", answer.model);
+        return Ok(answer.events);
+    }
+    let late = async move {
+        match asking.await {
+            Ok(answer) => answer.events,
+            Err(error) => stream::iter([Err(format!("{error:?}"))]).boxed(),
+        }
+    };
+    Ok(stream::once(late).flatten().boxed())
 }
 
 /// Watches the start of ChatGPT's answer until it is clear whether it refuses
@@ -688,9 +783,10 @@ async fn hold(
         };
         // The exact form of a refusal has not been seen for every plan. A 429
         // while the account's usage is known to be spent is one.
-        let reading = read_refusal_body(status.as_u16(), &body, now_ms())
-            .or((usage_is_out && status == StatusCode::TOO_MANY_REQUESTS)
-                .then_some(QuotaReading::Exhausted { resets_at_ms: None }));
+        let reading = read_refusal_body(status.as_u16(), &body, now_ms()).or((usage_is_out
+            && status == StatusCode::TOO_MANY_REQUESTS
+            && !is_too_many_at_once(&body))
+        .then_some(QuotaReading::Exhausted { resets_at_ms: None }));
         let mut response = Response::new(Body::from(body));
         *response.status_mut() = status;
         *response.headers_mut() = headers;
@@ -736,7 +832,7 @@ fn pass_on(
 ) -> Response {
     let status = upstream.status();
     let headers = response_headers(upstream.headers(), true);
-    let start = futures_util::stream::iter((!received.is_empty()).then(|| Ok(received.into())));
+    let start = stream::iter((!received.is_empty()).then(|| Ok(received.into())));
     let bytes = start.chain(upstream.bytes_stream());
     let body = match filter {
         Some(filter) => Body::from_stream(without_blocks(bytes, filter)),
@@ -946,5 +1042,38 @@ impl Language {
             Self::SimplifiedChinese => format!("其他账号无法读取“{name}”。请等这个账号恢复额度后再发送，或直接粘贴文字内容。"),
             Self::TraditionalChinese => format!("其他帳號無法讀取「{name}」。請等這個帳號恢復額度後再送出，或直接貼上文字內容。"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn thinks_first(
+        answer: Result<&'static str, PoolError>,
+    ) -> Result<PoolAnswer, PoolError> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        answer.map(|text| PoolAnswer {
+            model: "pool-model".into(),
+            events: stream::iter([Ok(text.as_bytes().to_vec())]).boxed(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_model_that_thinks_for_long_answers_inside_the_stream() {
+        let soon = Instant::now() + Duration::from_millis(5);
+        let events = answer_or_wait(thinks_first(Ok("words")), soon).await;
+        let events = events.ok().unwrap().collect::<Vec<_>>().await;
+        assert_eq!(events, [Ok(b"words".to_vec())]);
+
+        let refusal = PoolError::AllExhausted { resets_at_ms: None };
+        let events = answer_or_wait(thinks_first(Err(refusal.clone())), soon).await;
+        let events = events.ok().unwrap().collect::<Vec<_>>().await;
+        assert!(matches!(events.as_slice(), [Err(_)]));
+
+        // In time, a refusal can still go to somebody else.
+        let later = Instant::now() + Duration::from_secs(60);
+        let refused = answer_or_wait(thinks_first(Err(refusal)), later).await;
+        assert!(matches!(refused, Err(NoAnswer::NobodyLeft)));
     }
 }

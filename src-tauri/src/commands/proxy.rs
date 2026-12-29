@@ -619,13 +619,9 @@ async fn run_desktop_backend_relay(
         return;
     }
     log::info!("[Proxy] Desktop backend relay on {}", listener.origin());
-    listener
-        .serve(
-            std::sync::Arc::new(DesktopBackendRelay::production()),
-            tls,
-            stop,
-        )
-        .await;
+    let relay = DesktopBackendRelay::production()
+        .with_chat_fallback(crate::chat_fallback::host(state.clone()));
+    listener.serve(std::sync::Arc::new(relay), tls, stop).await;
     // Stop withdraws too; this covers the relay ending on its own. A newer
     // start may have advertised by now, and its file must stay.
     let withdraw_state = state.clone();

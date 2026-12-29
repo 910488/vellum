@@ -24,8 +24,7 @@ const VARIANT_FIELDS: [&str; 5] = [
 pub struct Overlaid {
     /// Whether the history now differs from what the server sent.
     pub changed: bool,
-    /// Local ids that need no overlay any more: the server returned them
-    /// itself, or the user left their branch for one the server now has.
+    /// Local ids the server returned itself, so they need no overlay any more.
     pub confirmed: Vec<String>,
 }
 
@@ -39,73 +38,78 @@ pub enum OverlayError {
 }
 
 /// `GET /conversations/{id}?num_turns=N`: a flat `messages` list, newest last.
+/// On an error the history is as it was.
 pub fn overlay_page(history: &mut Value, local: &[LocalMessage]) -> Result<Overlaid, OverlayError> {
     let messages = history
         .get("messages")
         .and_then(Value::as_array)
         .ok_or(OverlayError::UnknownShape)?;
     let ids = messages.iter().filter_map(|message| message["id"].as_str());
-    let pending = Pending::new(local, &ids.collect(), newest(messages));
-    let mut done = Overlaid {
-        changed: false,
-        confirmed: pending.finished,
-    };
-    let (Some(first), Some(leaf)) = (pending.chain.first(), pending.chain.last()) else {
-        return Ok(done);
-    };
-    let after = 1 + messages
-        .iter()
-        .position(|message| message["id"] == first.parent_id.as_str())
-        .ok_or(OverlayError::AnchorNotOnPage)?;
-    let placement = place(
-        &messages[after..].iter().collect::<Vec<_>>(),
-        &pending.chain,
-    );
-    let end = match placement {
-        Placement::Last => messages.len(),
-        Placement::Before(newer) => after + newer,
-        Placement::Aside => return Ok(done),
-    };
-
-    if let Some(messages) = history["messages"].as_array_mut() {
-        messages.splice(after..end, pending.chain.iter().map(|m| emitted(m)));
+    let pending = Pending::new(local, &ids.collect());
+    let mut shown = messages.clone();
+    let mut leaf = None;
+    let mut changed = false;
+    for chain in &pending.chains {
+        let after = 1 + shown
+            .iter()
+            .position(|message| message["id"] == chain[0].parent_id.as_str())
+            .ok_or(OverlayError::AnchorNotOnPage)?;
+        let end = match place(&shown[after..].iter().collect::<Vec<_>>(), chain) {
+            Placement::Last => {
+                leaf = chain.last();
+                shown.len()
+            }
+            Placement::Before(newer) => after + newer,
+            Placement::Aside => continue,
+        };
+        shown.splice(after..end, chain.iter().map(|m| emitted(m)));
+        changed = true;
     }
-    if let Placement::Last = placement {
+    if changed {
+        history["messages"] = Value::Array(shown);
+    }
+    if let Some(leaf) = leaf {
         make_current(history, &leaf.id);
     }
-    done.changed = true;
-    Ok(done)
+    Ok(Overlaid {
+        changed,
+        confirmed: pending.confirmed,
+    })
 }
 
-/// `GET /conversation/{id}`: the whole tree in `mapping`.
+/// `GET /conversation/{id}`: the whole tree in `mapping`. Messages that hang
+/// from nothing in the tree are left out.
 pub fn overlay_mapping(
     history: &mut Value,
     local: &[LocalMessage],
 ) -> Result<Overlaid, OverlayError> {
     let mapping = history
-        .get("mapping")
-        .and_then(Value::as_object)
+        .get_mut("mapping")
+        .and_then(Value::as_object_mut)
         .ok_or(OverlayError::UnknownShape)?;
     let ids = mapping.keys().map(String::as_str);
-    let messages = mapping.values().map(|node| &node["message"]);
-    let pending = Pending::new(local, &ids.collect(), newest(messages));
-
-    let placement = place_in_tree(mapping, &history["current_node"], &pending.chain)?;
-
-    let mapping = history["mapping"]
-        .as_object_mut()
-        .ok_or(OverlayError::UnknownShape)?;
+    let pending = Pending::new(local, &ids.collect());
     let changed = attach(mapping, &pending.open);
-    if let Some(leaf) = pending.chain.last() {
-        match placement {
+    for chain in &pending.chains {
+        let (Some(leaf), Some(mapping)) = (chain.last(), history["mapping"].as_object()) else {
+            continue;
+        };
+        if !mapping.contains_key(&leaf.id) {
+            continue;
+        }
+        match place_in_tree(mapping, &history["current_node"], chain) {
             Placement::Last => make_current(history, &leaf.id),
-            Placement::Before(newer) => move_below(mapping, &newer, &leaf.id),
+            Placement::Before(newer) => {
+                if let Some(mapping) = history["mapping"].as_object_mut() {
+                    move_below(mapping, &newer, &leaf.id);
+                }
+            }
             Placement::Aside => {}
         }
     }
     Ok(Overlaid {
         changed,
-        confirmed: pending.finished,
+        confirmed: pending.confirmed,
     })
 }
 
@@ -122,6 +126,41 @@ pub fn path_to(history: &Value, leaf_id: &str) -> Option<Vec<Value>> {
     Some(messages)
 }
 
+/// The time of the newest message in a `mapping` history.
+pub fn newest_time(history: &Value) -> Option<f64> {
+    let nodes = history.get("mapping")?.as_object()?.values();
+    newest(nodes.map(|node| &node["message"]))
+}
+
+/// The local messages that are not part of the chat any more once `question`
+/// is asked, or asked again, below `parent`: all that are not on the way there.
+/// Other answers to a question asked again do not count, as the one used last
+/// is the current one anyway. `history` is the overlaid `mapping` history.
+pub fn replaced_by(
+    local: &[LocalMessage],
+    history: &Value,
+    parent: &str,
+    question: &str,
+) -> HashSet<String> {
+    let Some(path) = history
+        .get("mapping")
+        .and_then(Value::as_object)
+        .and_then(|mapping| path_ids(mapping, parent))
+    else {
+        return HashSet::new();
+    };
+    let index = by_id(local);
+    local
+        .iter()
+        .filter(|message| !path.contains(&message.id.as_str()))
+        .filter(|message| {
+            let mut chain = chain_to(&index, &message.id).into_iter();
+            !chain.any(|above| above.id == question || above.parent_id == question)
+        })
+        .map(|message| message.id.clone())
+        .collect()
+}
+
 /// A send that carries the missing turns along.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteBack {
@@ -135,8 +174,8 @@ pub struct WriteBack {
 ///
 /// `local` must no longer hold messages an overlay reported as confirmed;
 /// they would be sent a second time. `history` is the overlaid `mapping`
-/// history. It is only needed when the send's parent is a server message; the
-/// caller may pass `None` otherwise.
+/// history. Without it only a send that follows a local message brings
+/// anything along.
 /// Returns `None` when the send needs nothing written back.
 pub fn write_back(
     body: &Value,
@@ -145,22 +184,26 @@ pub fn write_back(
 ) -> Option<WriteBack> {
     let parent = body.get("parent_message_id")?.as_str()?;
     let index = by_id(local);
-    let (path, anchor) = if index.contains_key(parent) {
-        let chain = chain_to(&index, parent);
-        let anchor = chain.first()?.parent_id.as_str();
-        if index.contains_key(anchor) {
-            return None;
-        }
-        (chain, Some(anchor))
-    } else {
-        let mapping = history?.get("mapping")?.as_object()?;
-        let ids = path_ids(mapping, parent)?;
-        let path = ids.iter().filter_map(|id| index.get(id).copied());
-        (path.collect(), None)
+    let chain = chain_to(&index, parent);
+    let anchor = chain.first().map(|first| first.parent_id.as_str());
+    if anchor.is_some_and(|anchor| index.contains_key(anchor)) {
+        return None;
+    }
+    if anchor.is_none() && body["action"] == "variant" {
+        // Another answer to a question the server has. What is missing above
+        // it can only come along with a new question.
+        return None;
+    }
+    let shown = history
+        .and_then(|history| history.get("mapping")?.as_object())
+        .and_then(|mapping| path_ids(mapping, parent));
+    let path = match &shown {
+        Some(ids) => ids.iter().filter_map(|id| index.get(id).copied()).collect(),
+        None => chain,
     };
     // The server cannot answer a question again that it never got, so the
     // question becomes the send itself, however often it was tried before.
-    let asked_again = (anchor.is_some() && body["action"] == "variant").then_some(parent);
+    let asked_again = (body["action"] == "variant").then_some(parent);
 
     let mut carried = Vec::new();
     let mut messages = Vec::new();
@@ -199,70 +242,31 @@ pub fn write_back(
 struct Pending<'a> {
     /// All of them, in `sequence` order.
     open: Vec<&'a LocalMessage>,
-    /// Those the chat currently ends with, oldest first.
-    chain: Vec<&'a LocalMessage>,
-    finished: Vec<String>,
+    /// Those that belong to the chat, oldest first, by the server message they
+    /// follow. The one used last comes last.
+    chains: Vec<Vec<&'a LocalMessage>>,
+    confirmed: Vec<String>,
 }
 
 impl<'a> Pending<'a> {
-    fn new(
-        local: &'a [LocalMessage],
-        on_server: &HashSet<&str>,
-        server_newest: Option<f64>,
-    ) -> Self {
+    fn new(local: &'a [LocalMessage], on_server: &HashSet<&str>) -> Self {
         let (confirmed, mut open): (Vec<_>, Vec<_>) = local
             .iter()
             .partition(|message| on_server.contains(message.id.as_str()));
-        let left = left_behind(&open, &confirmed, server_newest);
-        open.retain(|message| !left.contains(message.id.as_str()));
         open.sort_by_key(|message| message.sequence);
         let index = by_id(open.iter().copied());
-        let chain = open.last().map(|leaf| chain_to(&index, &leaf.id));
+        let mut chains: Vec<Vec<&LocalMessage>> = Vec::new();
+        for leaf in open.iter().filter(|message| !message.replaced) {
+            let chain = chain_to(&index, &leaf.id);
+            chains.retain(|other| other[0].parent_id != chain[0].parent_id);
+            chains.push(chain);
+        }
         Self {
-            finished: local
-                .iter()
-                .filter(|message| !index.contains_key(message.id.as_str()))
-                .map(|message| message.id.clone())
-                .collect(),
-            chain: chain.unwrap_or_default(),
+            confirmed: confirmed.iter().map(|m| m.id.clone()).collect(),
+            chains,
             open,
         }
     }
-}
-
-/// Branches the user left for a local one the server has now, and has gone on
-/// from. Once the replacement is no longer local, nothing would tell them from
-/// the current branch, and an old question would show up in the chat again.
-fn left_behind<'a>(
-    open: &[&'a LocalMessage],
-    confirmed: &[&LocalMessage],
-    server_newest: Option<f64>,
-) -> HashSet<&'a str> {
-    let replaced_below: HashSet<&str> = confirmed
-        .iter()
-        .map(|message| message.parent_id.as_str())
-        .collect();
-    let index = by_id(open.iter().copied());
-    let mut left = HashSet::new();
-    for root in open {
-        if !replaced_below.contains(root.parent_id.as_str()) {
-            continue;
-        }
-        let branch: Vec<&LocalMessage> = open
-            .iter()
-            .copied()
-            .filter(|message| {
-                chain_to(&index, &message.id)
-                    .iter()
-                    .any(|above| above.id == root.id)
-            })
-            .collect();
-        let last_used = newest(messages_of(&branch));
-        if last_used.is_some() && last_used < server_newest {
-            left.extend(branch.iter().map(|message| message.id.as_str()));
-        }
-    }
-    left
 }
 
 /// Where the local chain goes among the server messages below its anchor.
@@ -284,13 +288,15 @@ fn place(after: &[&Value], chain: &[&LocalMessage]) -> Placement<usize> {
     else {
         return Placement::Last;
     };
-    // Two answers to one question never follow each other. The branch that
-    // was used last is the one the user is on.
+    // Two answers to one question never follow each other. And a chain that
+    // went on after the newer message was there does not lead to it. Of two
+    // such branches the one that was used last is the one the user is on.
+    let last_used = newest(messages_of(chain));
     let is_other_answer = first_speaker(messages_of(chain)) == Some("assistant")
         && first_speaker(after[newer..].iter().copied()) == Some("assistant");
-    if !is_other_answer {
+    if !is_other_answer && last_used <= create_time(after[newer]) {
         Placement::Before(newer)
-    } else if newest(after.iter().copied()) > newest(messages_of(chain)) {
+    } else if newest(after.iter().copied()) > last_used {
         Placement::Aside
     } else {
         Placement::Last
@@ -301,38 +307,28 @@ fn place_in_tree(
     mapping: &Map<String, Value>,
     current: &Value,
     chain: &[&LocalMessage],
-) -> Result<Placement<String>, OverlayError> {
-    let Some(first) = chain.first() else {
-        return Ok(Placement::Aside);
-    };
-    let anchor = mapping
-        .get(&first.parent_id)
-        .ok_or(OverlayError::AnchorNotOnPage)?;
-    if !anchor.is_object() {
-        return Err(OverlayError::UnknownShape);
-    }
+) -> Placement<String> {
     let active = current
         .as_str()
         .and_then(|current| path_ids(mapping, current))
         .unwrap_or_default();
     let message = |id: &&str| &mapping[*id]["message"];
-    let Some(anchor) = active.iter().position(|id| *id == first.parent_id) else {
-        // The chain hangs from a branch that is not the server's current one.
-        // The one that was used last is the one to show.
+    let Some(anchor) = active.iter().position(|id| *id == chain[0].parent_id) else {
+        // The chain hangs from a branch that is not the current one. The one
+        // that was used last is the one to show.
         let moved_on = newest(active.iter().map(message)) > newest(messages_of(chain));
-        return Ok(if moved_on {
+        return if moved_on {
             Placement::Aside
         } else {
             Placement::Last
-        });
+        };
     };
     let after = &active[anchor + 1..];
-    let messages = after.iter().map(message).collect::<Vec<_>>();
-    Ok(match place(&messages, chain) {
+    match place(&after.iter().map(message).collect::<Vec<_>>(), chain) {
         Placement::Last => Placement::Last,
         Placement::Before(newer) => Placement::Before(after[newer].to_string()),
         Placement::Aside => Placement::Aside,
-    })
+    }
 }
 
 /// `None` also for a refusal the server stored in place of an answer: the
@@ -543,6 +539,7 @@ mod tests {
             message: message(id, role, time),
             state: LocalMessageState::Complete,
             write_attempts: 0,
+            replaced: false,
         }
     }
 
@@ -1000,7 +997,7 @@ mod tests {
         let mut history = short_tree();
         assert_eq!(
             overlay_mapping(&mut history, &turn),
-            Err(OverlayError::AnchorNotOnPage)
+            Ok(Overlaid::default())
         );
         assert_eq!(history, short_tree());
     }
@@ -1131,7 +1128,7 @@ mod tests {
         let mut history = shape.clone();
         assert_eq!(
             overlay_mapping(&mut history, &turn),
-            Err(OverlayError::UnknownShape)
+            Ok(Overlaid::default())
         );
         assert_eq!(history, shape);
     }
@@ -1166,12 +1163,17 @@ mod tests {
             ],
         ] {
             let leaf = turns.last().unwrap().id.clone();
-            let missing = Err(OverlayError::AnchorNotOnPage);
             let mut history = short_page();
-            assert_eq!(overlay_page(&mut history, &turns), missing);
+            assert_eq!(
+                overlay_page(&mut history, &turns),
+                Err(OverlayError::AnchorNotOnPage)
+            );
             assert_eq!(history, short_page());
             let mut history = short_tree();
-            assert_eq!(overlay_mapping(&mut history, &turns), missing);
+            assert_eq!(
+                overlay_mapping(&mut history, &turns),
+                Ok(Overlaid::default())
+            );
             assert_eq!(history, short_tree());
             let next = send("next", &leaf, vec![message("q9", "user", 9.0)]);
             assert_eq!(write_back(&next, &turns, None), None);
@@ -1412,7 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn regenerating_a_server_answer_stays_a_regenerate() {
+    fn regenerating_a_server_answer_is_sent_as_it_is() {
         let turn = [
             local(1, "q1", "s2", "user", 3.0),
             local(2, "a1", "q1", "assistant", 4.0),
@@ -1427,16 +1429,57 @@ mod tests {
             "s4",
         );
         overlay_mapping(&mut history, &turn).unwrap();
-        let mut body = send("variant", "s3", vec![]);
-        body["regeneration_source"] = json!("try_again");
-        let sent = write_back(&body, &turn, Some(&history)).unwrap();
-        let mut expected = body.clone();
-        expected["messages"] = sent.body["messages"].clone();
-        assert_eq!(sent.body, expected);
-        assert_eq!(sent.carried, ["q1", "a1"]);
+        for question in ["s1", "s3"] {
+            let body = send("variant", question, vec![]);
+            assert_eq!(write_back(&body, &turn, Some(&history)), None);
+        }
+    }
 
-        let above = send("variant", "s1", vec![]);
-        assert_eq!(write_back(&above, &turn, Some(&history)), None);
+    #[test]
+    fn a_question_replaces_every_branch_it_does_not_follow() {
+        let turns = [
+            local(1, "q1", "s2", "user", 3.0),
+            local(2, "a1", "q1", "assistant", 4.0),
+            local(3, "q2", "a1", "user", 5.0),
+            local(4, "a2", "q2", "assistant", 6.0),
+            local(5, "e1", "s2", "user", 7.0),
+            local(6, "b1", "s1", "assistant", 8.0),
+        ];
+        let mut history = short_tree();
+        overlay_mapping(&mut history, &turns).unwrap();
+        let replaced = |parent, question| {
+            let ids = replaced_by(&turns, &history, parent, question);
+            let mut ids: Vec<_> = ids.into_iter().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(replaced("a1", "new"), ["a2", "b1", "e1", "q2"]);
+        assert_eq!(replaced("s2", "e1"), ["a1", "a2", "b1", "q1", "q2"]);
+        // Asked again: its other answers stay, whatever followed them too.
+        assert_eq!(replaced("q1", "q1"), ["b1", "e1"]);
+        assert_eq!(replaced("q2", "q2"), ["b1", "e1"]);
+        assert_eq!(replaced("gone", "new"), Vec::<String>::new());
+        assert_eq!(replaced_by(&turns, &json!({}), "s2", "e1"), HashSet::new());
+    }
+
+    #[test]
+    fn a_replaced_branch_is_only_there_to_go_back_to() {
+        let mut turn = [
+            local(1, "q1", "s2", "user", 3.0),
+            local(2, "a1", "q1", "assistant", 4.0),
+        ];
+        for message in &mut turn {
+            message.replaced = true;
+        }
+        let mut history = short_page();
+        let done = overlay_page(&mut history, &turn).unwrap();
+        assert_eq!(done, Overlaid::default());
+        assert_eq!(history, short_page());
+        let mut history = short_tree();
+        overlay_mapping(&mut history, &turn).unwrap();
+        assert_eq!(tree_ids(&history), ["s1", "s2"]);
+        assert_eq!(children(&history, "s2"), ["q1"]);
+        assert_eq!(children(&history, "q1"), ["a1"]);
     }
 
     /// A chat on a server that stores what it is sent.
@@ -1481,6 +1524,29 @@ mod tests {
             shown
         }
 
+        fn note_replaced(&mut self, body: &Value, history: &Value) {
+            let parent = body["parent_message_id"].as_str().unwrap();
+            let question = body["messages"][0]["id"].as_str().unwrap_or(parent);
+            let replaced = replaced_by(&self.local, history, parent, question);
+            for message in &mut self.local {
+                message.replaced |= replaced.contains(&message.id);
+            }
+        }
+
+        /// The pool answers a send.
+        fn pool(&mut self, body: &Value, answer: &str, time: f64) {
+            let mut history = self.server.clone();
+            let done = overlay_mapping(&mut history, &self.local).unwrap();
+            self.drop_confirmed(&done.confirmed);
+            self.note_replaced(body, &history);
+            let parent = body["parent_message_id"].as_str().unwrap();
+            let question = body["messages"][0]["id"].as_str().unwrap_or(parent);
+            if question != parent {
+                self.keep(question, parent, "user", time);
+            }
+            self.keep(answer, question, "assistant", time + 0.5);
+        }
+
         /// ChatGPT takes a send, as the relay passes it on. It keeps the
         /// messages it is sent in order, except those in `losing`.
         fn official(&mut self, body: &Value, answer: &str, time: f64, losing: &[&str]) {
@@ -1488,6 +1554,7 @@ mod tests {
             let done = overlay_mapping(&mut history, &self.local).unwrap();
             self.drop_confirmed(&done.confirmed);
             let sent = write_back(body, &self.local, Some(&history));
+            self.note_replaced(body, &history);
             let body = sent.as_ref().map_or(body, |sent| &sent.body);
             if let Some(sent) = &sent {
                 for message in &mut self.local {
@@ -1562,34 +1629,87 @@ mod tests {
 
     #[test]
     fn an_edited_local_question_does_not_come_back_once_the_edit_is_on_the_server() {
-        let mut chat = Chat::new(vec![
-            local(1, "q1", "s2", "user", 3.0),
-            local(2, "a1", "q1", "assistant", 4.0),
-            local(3, "e1", "s2", "user", 5.0),
-            local(4, "a2", "e1", "assistant", 6.0),
-        ]);
+        let mut chat = Chat::new(vec![]);
+        let ask = |parent, id, time| send("next", parent, vec![message(id, "user", time)]);
+        chat.pool(&ask("s2", "q1", 3.0), "a1", 3.0);
+        chat.pool(&ask("s2", "e1", 5.0), "a2", 5.0);
         assert_eq!(chat.shown(), ["s1", "s2", "e1", "a2"]);
-        let next = send("next", "a2", vec![message("q3", "user", 7.0)]);
-        chat.official(&next, "a3", 8.0, &[]);
+        chat.official(&ask("a2", "q3", 7.0), "a3", 8.0, &[]);
         for _ in 0..2 {
             assert_eq!(chat.shown(), ["s1", "s2", "e1", "a2", "q3", "a3"]);
         }
+        // The first question is still a branch to go back to.
+        let mut history = chat.server.clone();
+        overlay_mapping(&mut history, &chat.local).unwrap();
+        assert_eq!(children(&history, "s2"), ["e1", "q1"]);
+        assert_eq!(children(&history, "q1"), ["a1"]);
+
+        // Going on from there makes it the current one, here and on the server.
+        chat.pool(&ask("a1", "q4", 9.0), "a4", 9.0);
+        assert_eq!(chat.shown(), ["s1", "s2", "q1", "a1", "q4", "a4"]);
+        chat.official(&ask("a4", "q5", 11.0), "a5", 12.0, &[]);
+        let shown = ["s1", "s2", "q1", "a1", "q4", "a4", "q5", "a5"];
+        assert_eq!(chat.shown(), shown);
         assert!(chat.local.is_empty());
     }
 
     #[test]
+    fn a_local_question_edited_on_chatgpt_does_not_come_back() {
+        let mut chat = Chat::new(vec![]);
+        let ask = |parent, id, time| send("next", parent, vec![message(id, "user", time)]);
+        chat.pool(&ask("s2", "q1", 3.0), "a1", 3.0);
+        chat.pool(&ask("a1", "q2", 5.0), "a2", 5.0);
+        chat.official(&ask("s2", "e1", 7.0), "a3", 8.0, &[]);
+        for _ in 0..2 {
+            assert_eq!(chat.shown(), ["s1", "s2", "e1", "a3"]);
+        }
+        assert_eq!(chat.local.len(), 4);
+    }
+
+    #[test]
     fn going_back_to_an_earlier_local_branch_leaves_the_later_one_behind() {
-        let mut chat = Chat::new(vec![
-            local(1, "q1", "s2", "user", 3.0),
-            local(2, "a1", "q1", "assistant", 4.0),
-            local(3, "e1", "s2", "user", 5.0),
-            local(4, "a2", "e1", "assistant", 6.0),
-        ]);
-        let next = send("next", "a1", vec![message("q3", "user", 7.0)]);
-        chat.official(&next, "a3", 8.0, &[]);
+        let mut chat = Chat::new(vec![]);
+        let ask = |parent, id, time| send("next", parent, vec![message(id, "user", time)]);
+        chat.pool(&ask("s2", "q1", 3.0), "a1", 3.0);
+        chat.pool(&ask("s2", "e1", 5.0), "a2", 5.0);
+        chat.official(&ask("a1", "q3", 7.0), "a3", 8.0, &[]);
         for _ in 0..2 {
             assert_eq!(chat.shown(), ["s1", "s2", "q1", "a1", "q3", "a3"]);
         }
+        assert_eq!(chat.local.len(), 2);
+    }
+
+    #[test]
+    fn turns_chatgpt_never_kept_stay_in_their_places() {
+        // Some models are said to ignore the turns that are sent along.
+        let mut chat = Chat::new(vec![]);
+        let ask = |parent, id, time| send("next", parent, vec![message(id, "user", time)]);
+        chat.pool(&ask("s2", "q1", 3.0), "a1", 3.0);
+        chat.official(&ask("a1", "q2", 5.0), "a2", 6.0, &["q1", "a1"]);
+        chat.pool(&ask("a2", "q3", 7.0), "a3", 7.0);
+        chat.official(&ask("a3", "q4", 9.0), "a4", 10.0, &["q1", "a1", "q3", "a3"]);
+        chat.pool(&ask("a4", "q5", 11.0), "a5", 11.0);
+        let all = [
+            "s1", "s2", "q1", "a1", "q2", "a2", "q3", "a3", "q4", "a4", "q5", "a5",
+        ];
+        assert_eq!(chat.shown(), all);
+        assert_eq!(chat.local.len(), 6);
+        assert!(chat.local.iter().all(|message| !message.replaced));
+
+        // An edit further up ends the chat there. Nothing is lost.
+        chat.pool(&ask("a2", "e3", 13.0), "b3", 13.0);
+        let edited = ["s1", "s2", "q1", "a1", "q2", "a2", "e3", "b3"];
+        assert_eq!(chat.shown(), edited);
+        assert_eq!(chat.local.len(), 8);
+
+        // So does another answer to a question further up.
+        chat.pool(&send("variant", "q1", vec![]), "b1", 15.0);
+        assert_eq!(chat.shown(), ["s1", "s2", "q1", "b1"]);
+        chat.pool(&ask("b1", "q6", 17.0), "a6", 17.0);
+        assert_eq!(chat.shown(), ["s1", "s2", "q1", "b1", "q6", "a6"]);
+        chat.official(&ask("a6", "q7", 19.0), "a7", 20.0, &[]);
+        let shown = ["s1", "s2", "q1", "b1", "q6", "a6", "q7", "a7"];
+        assert_eq!(chat.shown(), shown);
     }
 
     #[test]

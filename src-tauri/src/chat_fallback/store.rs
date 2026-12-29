@@ -431,6 +431,7 @@ mod tests {
             }),
             state: LocalMessageState::Complete,
             write_attempts: 0,
+            replaced: false,
         }
     }
 

@@ -25,6 +25,10 @@ pub struct LocalMessage {
     /// How often this message was sent along to the server without a later
     /// read showing it there.
     pub write_attempts: u32,
+    /// The user has asked something else in this branch's place since, as an
+    /// edit does. It stays a branch to go back to.
+    #[serde(default)]
+    pub replaced: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

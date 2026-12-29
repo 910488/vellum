@@ -128,6 +128,7 @@ mod tests {
             message: json!({"id": "message-1"}),
             state: LocalMessageState::Complete,
             write_attempts: 0,
+            replaced: false,
         };
         host(state.clone()).store().save("owner", &message).unwrap();
         let kept = host(state).store().load("owner", "conversation-1").unwrap();

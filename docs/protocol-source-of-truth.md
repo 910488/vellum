@@ -407,6 +407,20 @@ behavior leaves Vellum's own quota readings, account selection, pool gates,
 and upstream quota errors intact. A sent Official request can still fail when
 the provider has no remaining allowance.
 
+The same relay carries Desktop's ordinary ChatGPT chats, whose quota belongs to
+the signed-in account. With the chat fallback switched on (Models, under the
+quota pool; off by default), a message in an existing plain chat is answered
+by another account of the pool through the Codex Responses endpoint while the
+signed-in account is out: known from `conversation/init`, `/wham/usage`, or
+ChatGPT's own refusal of that message. Such turns exist only in Vellum's store
+(`chat-fallback.sqlite3`, encrypted, kept per signed-in account and workspace).
+The relay lays them over both history reads, and sends them along with the next
+message ChatGPT takes itself. A turn leaves the store only when a later history
+read returns it. New chats, Work chats, projects, custom GPTs, temporary chats,
+voice and image generation always go to ChatGPT unchanged, as does everything
+when no other account has quota left. The code is in
+`crates/vellum-proxy-runtime/src/desktop_chat/`.
+
 Desktop may opt managed ChatGPT credentials into an automatic quota pool. The
 pool is disabled by default; while disabled, the verified manual account
 selection remains authoritative. Pool membership, pause state, member order,
