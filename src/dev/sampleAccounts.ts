@@ -38,6 +38,7 @@ let claudeChosen: string | null = "claude-b";
 /** What was changed on each Claude account; the usage below is fixed. */
 let claudeSet: Record<string, { gate: ClaudeCodeGate; maintainFiveHour: boolean }> = {};
 let fableForOpus = false;
+let chatFallback = { enabled: false };
 
 export function resetAccounts(next: Scene) {
   scene = next;
@@ -67,6 +68,8 @@ api.getCodexOAuthStatus = async () => ({
 });
 api.getCodexQuotaPool = async () => pool;
 api.setCodexQuotaPool = async (next) => settle(pool = { ...next, activeAccountId: next.enabled ? chosen : null });
+api.getChatFallbackSettings = async () => chatFallback;
+api.setChatFallbackSettings = async (next) => settle(chatFallback = next);
 api.setDefaultCodexOAuthAccount = async (accountId) => {
   if (scene === "fails") { await settle(null); throw new Error("the account's sign-in has expired"); }
   chosen = accountId;
