@@ -785,6 +785,12 @@ impl CodexOAuthManager {
         self.routing_auth(context, false).await
     }
 
+    /// Whether a pool member other than `credential_id` could take a chat
+    /// question now, judged from readings already at hand.
+    pub async fn has_other_chat_account(&self, _credential_id: &str) -> bool {
+        false
+    }
+
     pub async fn retry_pool_after_quota(
         &self,
         account_hash: &str,

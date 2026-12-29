@@ -2988,6 +2988,15 @@ impl ProxyRuntime {
         }
     }
 
+    /// Answers a ChatGPT chat question with an account of the pool other than
+    /// the signed-in one ([`crate::desktop_chat`]).
+    pub async fn answer_chat(
+        &self,
+        _request: crate::desktop_chat::types::PoolRequest,
+    ) -> Result<crate::desktop_chat::types::PoolAnswer, crate::desktop_chat::types::PoolError> {
+        Err(crate::desktop_chat::types::PoolError::NoOtherAccount)
+    }
+
     fn begin_lifecycle(&self) -> Result<RequestGuard, RuntimeError> {
         self.lifecycle
             .begin()
