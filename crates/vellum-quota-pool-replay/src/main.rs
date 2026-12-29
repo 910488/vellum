@@ -319,6 +319,7 @@ fn simulate_events(
         };
         let context = OfficialRoutingContext {
             socket_affinity: None,
+            excluded_accounts: Vec::new(),
             session_key: Some(key),
             request_id: format!("replay-{n}"),
             context_window_key: Some(window.to_string()),

@@ -187,6 +187,12 @@ impl OfficialAuthProvider for DesktopOfficialAuth {
             })
             .map_err(|e| e.to_string())
     }
+    async fn exhausted_until(
+        &self,
+        context: &vellum_proxy_runtime::official_auth::OfficialRoutingContext,
+    ) -> Option<u64> {
+        self.state.codex_oauth().pool_exhausted_until(context).await
+    }
     async fn authorize(&self, _route_id: &str) -> Result<OfficialAuthDecision, String> {
         self.state
             .codex_oauth()
@@ -1203,6 +1209,64 @@ mod tests {
                 .unwrap(),
             Some(items)
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_auth_forwards_excluded_accounts_and_the_pool_refill_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let accounts = serde_json::json!({
+            "accounts": {"pool-member": {
+                "account_id": "pool-member",
+                "email": null,
+                "authenticated_at": 1,
+            }},
+            "default_account_id": "pool-member",
+            "quota_pool": {
+                "enabled": true,
+                "strategy": "rank",
+                "members": [{
+                    "accountId": "pool-member",
+                    "inPool": true,
+                    "paused": false,
+                    "weeklyFloor": 0,
+                }],
+            },
+        });
+        std::fs::write(
+            temp.path().join("codex_oauth_accounts.json"),
+            accounts.to_string(),
+        )
+        .unwrap();
+        let auth = DesktopOfficialAuth {
+            state: AppState::with_test_fixtures(temp.path().to_path_buf()),
+        };
+        let hash =
+            vellum_proxy_runtime::request::OfficialSocketAffinity::hash_account("pool-member");
+        let open = vellum_proxy_runtime::official_auth::OfficialRoutingContext::default();
+        let avoiding = vellum_proxy_runtime::official_auth::OfficialRoutingContext {
+            excluded_accounts: vec![hash.clone()],
+            ..Default::default()
+        };
+
+        assert_eq!(auth.exhausted_until(&open).await, None);
+        assert!(matches!(
+            auth.authorize_with_context("official", &avoiding).await,
+            Ok(OfficialAuthDecision::PreserveIncoming)
+        ));
+        let refilled = chrono::Utc::now().timestamp_millis() as u64 + 60_000;
+        assert!(auth
+            .retry_after_quota(
+                "official",
+                &format!("sha256:{hash}"),
+                Some(refilled),
+                &open,
+                false,
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(auth.exhausted_until(&open).await, Some(refilled));
+        assert_eq!(auth.exhausted_until(&avoiding).await, None);
     }
 
     #[test]

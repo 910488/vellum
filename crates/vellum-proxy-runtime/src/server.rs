@@ -420,6 +420,7 @@ pub(crate) fn build_request_metadata(
         received_at_ms: now_ms(),
         connection_id,
         official_socket_affinity: None,
+        excluded_accounts: Vec::new(),
         codex_identity,
         codex_capabilities,
         force_portable_official_handoff: false,
