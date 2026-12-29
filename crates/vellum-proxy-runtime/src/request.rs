@@ -67,6 +67,10 @@ pub struct RequestMetadata {
     /// Proxy-owned socket affinity, never populated from caller JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub official_socket_affinity: Option<OfficialSocketAffinity>,
+    /// Pool accounts this request must not run on, as
+    /// `OfficialSocketAffinity::hash_account` writes them. Empty for Codex.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_accounts: Vec<String>,
     /// Normalized Codex turn and subagent identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_identity: Option<CodexTurnIdentity>,
@@ -196,6 +200,7 @@ mod tests {
                 received_at_ms: 1_700_000_000_000,
                 connection_id: None,
                 official_socket_affinity: None,
+                excluded_accounts: Vec::new(),
                 codex_identity: None,
                 codex_capabilities: None,
                 force_portable_official_handoff: false,
@@ -225,6 +230,7 @@ mod tests {
             received_at_ms: 1_700_000_000_000,
             connection_id: None,
             official_socket_affinity: None,
+            excluded_accounts: Vec::new(),
             codex_identity: Some(identity),
             codex_capabilities: None,
             force_portable_official_handoff: false,
@@ -250,9 +256,23 @@ mod tests {
         let decoded: RequestMetadata = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(decoded.request_id, "req-legacy");
         assert!(decoded.codex_identity.is_none());
+        assert!(decoded.excluded_accounts.is_empty());
         assert!(decoded.codex_capabilities.is_none());
         assert!(decoded.codex_thread_key().is_none());
         assert!(!decoded.has_exact_codex_parent());
+    }
+
+    #[test]
+    fn excluded_accounts_appear_in_metadata_only_when_there_are_any() {
+        let mut metadata = RequestMetadata::default();
+        let plain = serde_json::to_value(&metadata).unwrap();
+        assert!(plain.get("excludedAccounts").is_none());
+
+        metadata.excluded_accounts = vec![OfficialSocketAffinity::hash_account("invented-a")];
+        let encoded = serde_json::to_value(&metadata).unwrap();
+        assert!(!encoded.to_string().contains("invented-a"));
+        let decoded: RequestMetadata = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, metadata);
     }
 
     #[test]
