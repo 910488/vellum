@@ -52,7 +52,7 @@ mod tests {
     use super::*;
     use crate::chat_fallback::ChatFallbackSettings;
     use serde_json::json;
-    use vellum_proxy_runtime::desktop_chat::types::{LocalMessage, LocalMessageState};
+    use vellum_proxy_runtime::desktop_chat::types::{LocalMessage, LocalMessageState, Standing};
 
     fn question() -> PoolRequest {
         PoolRequest {
@@ -128,7 +128,9 @@ mod tests {
             message: json!({"id": "message-1"}),
             state: LocalMessageState::Complete,
             write_attempts: 0,
-            replaced: false,
+            sent: false,
+            standing: Standing::Current,
+            beside: Vec::new(),
         };
         host(state.clone()).store().save("owner", &message).unwrap();
         let kept = host(state).store().load("owner", "conversation-1").unwrap();

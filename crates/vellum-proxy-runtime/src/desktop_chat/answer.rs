@@ -14,7 +14,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use super::stream::{error_stream, AnswerEnd, AnswerHead, AnswerStream};
 use super::turns::{ChatKey, RunningTurn};
-use super::types::{ChatFallbackHost, ChatTurnStore, LocalMessage, LocalMessageState};
+use super::types::{ChatFallbackHost, ChatTurnStore, LocalMessage, LocalMessageState, Standing};
 
 /// Desktop gives up on a stream that is silent for 60 seconds, and a model may
 /// think for longer than that before its first word.
@@ -33,6 +33,8 @@ pub struct Answering {
     pub head: AnswerHead,
     pub events: BoxStream<'static, Result<Vec<u8>, String>>,
     pub turn: RunningTurn,
+    /// See [`LocalMessage::beside`].
+    pub beside: Vec<String>,
     /// Shown when the answer fails before its first word.
     pub failure_text: String,
 }
@@ -71,12 +73,14 @@ impl Answering {
             head,
             mut events,
             mut turn,
+            beside,
             failure_text,
         } = self;
         let keeper = Keeper {
             host,
             key,
             head: head.clone(),
+            beside,
         };
         let pass_on = |bytes: Vec<u8>| {
             if !bytes.is_empty() {
@@ -150,6 +154,7 @@ struct Keeper {
     host: Arc<dyn ChatFallbackHost>,
     key: ChatKey,
     head: AnswerHead,
+    beside: Vec<String>,
 }
 
 impl Keeper {
@@ -167,7 +172,9 @@ impl Keeper {
             message,
             state,
             write_attempts: 0,
-            replaced: false,
+            sent: false,
+            standing: Standing::Current,
+            beside: self.beside.clone(),
         };
         let owner = self.key.owner.clone();
         let saved = with_store(&self.host, move |store| store.save(&owner, &message)).await;

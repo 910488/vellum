@@ -12,12 +12,15 @@
 //! Only ordinary chats that already exist on the server take part: Work chats,
 //! projects, custom GPTs, temporary chats and brand-new chats pass through.
 //!
-//! [`relay`] makes the decisions, with [`answer`], [`turns`] and [`quota`] to
-//! run an answer and remember where things stand. The rest are conversions
-//! without state.
+//! [`relay`] makes the decisions, with [`caller`] to tell who asks, [`held`] to
+//! judge ChatGPT's answers, and [`answer`], [`turns`] and [`quota`] to run an
+//! answer and remember where things stand. The rest are conversions without
+//! state.
 
 pub mod answer;
+pub mod caller;
 pub mod files;
+pub mod held;
 pub mod limits;
 pub mod model;
 pub mod overlay;
@@ -28,3 +31,8 @@ pub mod send;
 pub mod stream;
 pub mod turns;
 pub mod types;
+pub mod wording;
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}

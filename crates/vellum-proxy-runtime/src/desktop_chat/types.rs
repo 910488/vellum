@@ -22,13 +22,34 @@ pub struct LocalMessage {
     /// Desktop sent it, attachments included, so it can be written back.
     pub message: Value,
     pub state: LocalMessageState,
-    /// How often this message was sent along to the server without a later
-    /// read showing it there.
-    pub write_attempts: u32,
-    /// The user has asked something else in this branch's place since, as an
-    /// edit does. It stays a branch to go back to.
+    /// How often the server took a send with this message in it without a
+    /// later read showing it there.
     #[serde(default)]
-    pub replaced: bool,
+    pub write_attempts: u32,
+    /// It went out to the server at least once, so the server may have it even
+    /// if it refused that send.
+    #[serde(default)]
+    pub sent: bool,
+    #[serde(default)]
+    pub standing: Standing,
+    /// The messages the chat had beside the way to this one when it was made.
+    /// They tell what came later. The times in the messages do not: they are
+    /// from two clocks, the server's and this computer's.
+    #[serde(default)]
+    pub beside: Vec<String>,
+}
+
+/// Whether a message still belongs to the chat. If not, it stays a branch to
+/// go back to.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    #[default]
+    Current,
+    /// The user asked this question in its place, as an edit does. It gives
+    /// way once that question is in the chat, which a failed send may prevent.
+    ReplacedBy(String),
+    Replaced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

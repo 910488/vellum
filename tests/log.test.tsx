@@ -72,22 +72,27 @@ describe("Log runtime notices", () => {
     expect(raw.open).toBe(false);
   });
 
-  it("tags only the rows that answered a chat for another account", async () => {
+  it("tags the rows that were asked to answer a chat for another account", async () => {
     const row = {
       routeId: "official", provider: "Official", inputTokens: 100, outputTokens: 10, status: 200,
       error: null, durationMs: 100, firstByteMs: null, createdAt: 1_700_000_000,
     };
     mockReadyLog({ providers: [], entries: [
+      { ...row, id: 4, model: "failed-chat", reviewReason: "chat_fallback", status: 502 },
       { ...row, id: 3, model: "answered-chat", reviewReason: "chat_fallback" },
       { ...row, id: 2, model: "compacted", reviewReason: "compaction" },
       { ...row, id: 1, model: "ordinary", reviewReason: null },
     ] });
     render(<Log refreshVersion={0} onRefreshComplete={() => {}} />);
-    const extra = async (model: string) =>
-      (await screen.findByText(model)).closest(".req")!.querySelector(".req__extra")?.textContent;
-    expect(await extra("answered-chat")).toBe(i18n.t("log.requests.chatFallback"));
-    expect(await extra("compacted")).toBeUndefined();
-    expect(await extra("ordinary")).toBeUndefined();
+    const tag = async (model: string) => {
+      const extra = (await screen.findByText(model)).closest(".req")!.querySelector(".req__extra");
+      return extra && [extra.textContent, extra.querySelector(".req__meta")?.getAttribute("title")];
+    };
+    const label = i18n.t("log.requests.chatFallback");
+    expect(await tag("answered-chat")).toEqual([label, i18n.t("log.requests.chatFallbackTitle")]);
+    expect(await tag("failed-chat")).toEqual([label, i18n.t("log.requests.chatFallbackAskedTitle")]);
+    expect(await tag("compacted")).toBeNull();
+    expect(await tag("ordinary")).toBeNull();
   });
 
   /* 總數九成以上是快取。不拆開的話，做事最多的那天看起來反而少。 */

@@ -9,30 +9,29 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use futures_util::stream::{self, BoxStream};
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use super::answer::{with_store, Answering};
+use super::caller::{AcceptedLogins, Caller};
 use super::files::{CachedFiles, ChatGptFiles, FileCache};
-use super::limits::{
-    clear_quota_blocks, is_too_many_at_once, read_quota_block, read_refusal_body,
-    read_stream_start, read_usage, QuotaReading, StreamBlockFilter, StreamStart,
-};
+use super::held::{hold, Held};
+use super::limits::{clear_quota_blocks, read_quota_block, read_usage};
+use super::now_ms;
 use super::overlay::{
-    newest_time, overlay_mapping, overlay_page, path_to, replaced_by, write_back, Overlaid,
-    OverlayError,
+    answer_to, beside, branches_at, newest_time, overlay_mapping, overlay_page, path_to,
+    write_back, Branches, Overlaid, OverlayError,
 };
 use super::prompt::{build_prompt, PromptError};
 use super::quota::QuotaBook;
 use super::send::{ChatSend, SendAction};
 use super::stream::{error_stream, AnswerHead};
-use super::turns::{ChatKey, TurnState, Turns};
+use super::turns::{ChatKey, RunningTurn, TurnState, Turns};
 use super::types::{
-    ChatFallbackHost, LocalMessage, LocalMessageState, PoolAnswer, PoolError, PoolRequest,
-    SignedInAccount,
+    ChatFallbackHost, LocalMessage, LocalMessageState, PoolAnswer, PoolError, PoolRequest, Standing,
 };
+use super::wording::Language;
 use crate::desktop_backend::{bad_gateway, forwardable_headers, passthrough, response_headers};
 
 /// The model ChatGPT puts in place of the chosen one once the better models
@@ -40,12 +39,13 @@ use crate::desktop_backend::{bad_gateway, forwardable_headers, passthrough, resp
 const USED_UP_MODEL: &str = "gpt-instant-fallback";
 /// Desktop gives up on a request without response headers after 60 seconds.
 const HEADERS_WITHIN: Duration = Duration::from_secs(50);
-/// How long ChatGPT's answer is held back to see whether it is a refusal.
-const HOLD_LIMIT: Duration = Duration::from_secs(15);
+/// Leaves time for an answer once the chat turns out to be unreadable.
+const TREE_WITHIN: Duration = Duration::from_secs(20);
 /// Fits every model the pool offers, with room for the answer.
 const MAX_PROMPT_TOKENS: u64 = 200_000;
 
 /// One request of Desktop's, read completely.
+#[derive(Clone)]
 pub struct DesktopRequest {
     pub method: Method,
     pub path: String,
@@ -62,6 +62,7 @@ pub struct ChatRelay {
     quota: Arc<QuotaBook>,
     turns: Turns,
     files: Arc<FileCache>,
+    accepted: AcceptedLogins,
 }
 
 enum ChatRoute<'a> {
@@ -99,65 +100,46 @@ fn chat_route<'a>(method: &Method, path: &'a str) -> Option<ChatRoute<'a>> {
     })
 }
 
-/// Who asks: the account Desktop is signed in to, and the key its chats are
-/// kept under.
-struct Caller {
-    account: SignedInAccount,
-    owner: String,
-}
-
-impl Caller {
-    fn of(headers: &HeaderMap) -> Option<Self> {
-        let token = headers
-            .get(header::AUTHORIZATION)?
-            .to_str()
-            .ok()?
-            .split_once(' ')
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))?
-            .1;
-        let identity = crate::chatgpt_identity_from_jwt(token.trim())?;
-        // One login can open several workspaces, each with its own chats.
-        let workspace = headers
-            .get("chatgpt-account-id")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or(&identity.workspace_id);
-        let mut digest = Sha256::new();
-        digest.update(b"vellum-chat-owner-v1\0");
-        digest.update(identity.credential_id.as_bytes());
-        digest.update(b"\0");
-        digest.update(workspace.as_bytes());
-        Some(Self {
-            owner: hex::encode(digest.finalize()),
-            account: SignedInAccount {
-                credential_id: identity.credential_id,
-                workspace_id: identity.workspace_id,
-            },
-        })
-    }
-
-    fn key(&self, conversation_id: &str) -> ChatKey {
-        ChatKey {
-            owner: self.owner.clone(),
-            conversation_id: conversation_id.to_string(),
-        }
-    }
-}
-
 /// A send on its way through the relay.
-struct Sending<'a> {
-    request: &'a DesktopRequest,
-    caller: &'a Caller,
+struct Sending {
+    request: DesktopRequest,
+    caller: Caller,
     key: ChatKey,
+    body: Value,
     chat: ChatSend,
+    language: Language,
+    /// Whether another account may answer.
+    can_switch: bool,
     /// When Desktop has to have an answer's headers.
     deadline: Instant,
 }
 
-/// ChatGPT's answer to a send, once its beginning is known.
-enum Held {
-    /// Out of quota. The response is what ChatGPT said, still unsent.
-    Refused(QuotaReading, Response),
-    Passed(Response),
+impl Sending {
+    fn branches(&self, local: &[LocalMessage], tree: Option<&Value>) -> Branches {
+        let chat = &self.chat;
+        branches_at(local, tree, &chat.parent_message_id, chat.question_id())
+    }
+
+    /// Marks what the question takes the place of. That only counts once the
+    /// question is in the chat. One that is asked again already is, so its
+    /// marks have to wait for the answer.
+    fn mark(&self, message: &mut LocalMessage, branches: &Branches) {
+        if self.chat.action == SendAction::Next
+            && message.standing != Standing::Replaced
+            && branches.left.contains(&message.id)
+        {
+            message.standing = Standing::ReplacedBy(self.chat.question_id().to_string());
+        }
+    }
+}
+
+/// The send has its answer, so the chat goes on from there.
+fn settle(message: &mut LocalMessage, branches: &Branches) {
+    if branches.left.contains(&message.id) {
+        message.standing = Standing::Replaced;
+    } else if branches.kept.contains(&message.id) {
+        message.standing = Standing::Current;
+    }
 }
 
 impl ChatRelay {
@@ -173,42 +155,49 @@ impl ChatRelay {
             quota: Arc::default(),
             turns: Turns::default(),
             files: Arc::default(),
+            accepted: AcceptedLogins::default(),
         }
     }
 
     /// Reads a `/wham/usage` answer before it is rewritten for Desktop.
     pub fn note_usage(&self, headers: &HeaderMap, usage: &Value) {
         let now = now_ms();
-        if let (Some(caller), Some(reading)) = (Caller::of(headers), read_usage(usage, now)) {
+        let Some(caller) = Caller::of(headers) else {
+            return;
+        };
+        self.accepted.add(&caller);
+        if let Some(reading) = read_usage(usage, now) {
             self.quota.note_usage(&caller.owner, reading, now);
         }
     }
 
     /// `None` leaves the request to be forwarded unchanged.
-    pub async fn answer(&self, request: &DesktopRequest) -> Option<Response> {
+    pub async fn answer(self: &Arc<Self>, request: &DesktopRequest) -> Option<Response> {
         let route = chat_route(&request.method, &request.path)?;
         let caller = Caller::of(&request.headers)?;
         match route {
-            ChatRoute::Send => self.send(request, &caller).await,
+            ChatRoute::Send => self.send(request, caller).await,
             ChatRoute::Limits => self.limits(request, &caller).await,
-            ChatRoute::Page(id) => self.history(request, &caller.key(id), overlay_page).await,
-            ChatRoute::Tree(id) => {
-                self.history(request, &caller.key(id), overlay_mapping)
-                    .await
-            }
+            ChatRoute::Page(id) => self.history(request, &caller, id, overlay_page).await,
+            ChatRoute::Tree(id) => self.history(request, &caller, id, overlay_mapping).await,
             ChatRoute::StreamStatus(id) => {
-                let status = match self.turns.state(&caller.key(id))? {
+                let key = caller.key(id);
+                let status = match self.turns.state(&key)? {
                     TurnState::Running => "IS_STREAMING",
-                    TurnState::Finished => "COMPLETE",
+                    TurnState::JustFinished => "COMPLETE",
                 };
-                Some(json_response(&json!({ "status": status })))
+                let is_accepted = self.is_accepted(request, &caller, &key).await;
+                is_accepted.then(|| json_response(&json!({ "status": status })))
             }
             ChatRoute::Existence {
                 conversation,
                 message,
             } => {
-                let local = self.local(&caller.key(conversation)).await?;
-                local.iter().any(|kept| kept.id == message).then(|| {
+                let key = caller.key(conversation);
+                let local = self.local(&key).await?;
+                let is_here = local.iter().any(|kept| kept.id == message)
+                    && self.is_accepted(request, &caller, &key).await;
+                is_here.then(|| {
                     json_response(&json!({
                         "conversation_id": conversation,
                         "message_id": message,
@@ -219,148 +208,246 @@ impl ChatRelay {
             ChatRoute::Stop => {
                 let body = serde_json::from_slice::<Value>(&request.body).ok()?;
                 let key = caller.key(body["conversation_id"].as_str()?);
-                self.turns
-                    .stop(&key)
-                    .await
-                    .then(|| json_response(&json!({ "status": "success" })))
+                let is_stopped = self.turns.knows(&key)
+                    && self.is_accepted(request, &caller, &key).await
+                    && self.turns.stop(&key).await;
+                is_stopped.then(|| json_response(&json!({ "status": "success" })))
             }
-            ChatRoute::Delete(id) => Some(self.delete(request, &caller.key(id)).await),
+            ChatRoute::Delete(id) => Some(self.delete(request, &caller, id).await),
         }
     }
 
-    async fn send(&self, request: &DesktopRequest, caller: &Caller) -> Option<Response> {
+    /// Whether the login is real. Usually ChatGPT has answered it before.
+    async fn is_accepted(&self, request: &DesktopRequest, caller: &Caller, key: &ChatKey) -> bool {
+        if self.accepted.has(caller) {
+            return true;
+        }
+        let path = format!("{}/stream_status", key.conversation_id);
+        let Some(asking) = self.ask_about(request, &path) else {
+            return false;
+        };
+        let is_accepted = asking.send().await.is_ok_and(|answer| {
+            // ChatGPT looks for the chat only after it has accepted the login.
+            answer.status().is_success() || answer.status() == StatusCode::NOT_FOUND
+        });
+        if is_accepted {
+            self.accepted.add(caller);
+        }
+        is_accepted
+    }
+
+    async fn send(self: &Arc<Self>, request: &DesktopRequest, caller: Caller) -> Option<Response> {
         let body = serde_json::from_slice::<Value>(&request.body).ok()?;
-        let chat = ChatSend::parse(&body)?;
+        let Some(chat) = ChatSend::parse(&body) else {
+            // The next answer to stop or to ask about is ChatGPT's.
+            if let Some(id) = body["conversation_id"].as_str() {
+                self.turns.forget_finished(&caller.key(id));
+            }
+            return None;
+        };
         let key = caller.key(&chat.conversation_id);
-        // Whatever still runs here ends with a new message, and what it had is
-        // stored by then.
-        self.turns.stop(&key).await;
-        let mut local = self.local(&key).await?;
-        let can_switch = self.can_switch(caller).await;
+        if self.turns.knows(&key) || !self.local(&key).await?.is_empty() {
+            if !self.is_accepted(request, &caller, &key).await {
+                return None;
+            }
+            // Whatever still runs here ends with a new message, and what it
+            // had is stored by then.
+            self.turns.stop(&key).await;
+        }
+        let local = self.local(&key).await?;
+        let can_switch = self.host.enabled() && self.host.has_other_account(&caller.account).await;
         if local.is_empty() && !can_switch {
             self.turns.forget(&key);
             return None;
         }
+        // From here on a stop finds the turn, however early it comes.
+        let turn = self.turns.begin(&key).await;
         let sending = Sending {
-            request,
+            language: Language::of(&request.headers),
+            request: request.clone(),
             caller,
-            deadline: Instant::now() + HEADERS_WITHIN,
             key,
+            body,
             chat,
+            can_switch,
+            deadline: Instant::now() + HEADERS_WITHIN,
         };
-        let Sending { key, chat, .. } = &sending;
-        let is_out = chat.model == USED_UP_MODEL || self.quota.is_out(&caller.owner, now_ms());
-        let mut may_ask_pool = can_switch;
-        if may_ask_pool && is_out {
-            if let Some(answer) = self.ask_pool(&sending, &mut local, false).await {
-                return Some(answer);
-            }
-            // Nobody else has quota either. ChatGPT says so in its own words.
-            may_ask_pool = false;
-        }
+        // Desktop drops the request when the user leaves the chat. The answer
+        // goes on all the same, as it does on ChatGPT's side.
+        let relay = self.clone();
+        let answering = tokio::spawn(async move { relay.answer_send(&sending, turn, local).await });
+        Some(answering.await.unwrap_or_else(|error| {
+            log::error!("[ChatFallback] a send failed: {error}");
+            empty_response(StatusCode::INTERNAL_SERVER_ERROR)
+        }))
+    }
 
+    async fn answer_send(
+        &self,
+        sending: &Sending,
+        turn: RunningTurn,
+        mut local: Vec<LocalMessage>,
+    ) -> Response {
+        let chat = &sending.chat;
+        let is_out = chat.model == USED_UP_MODEL
+            || self
+                .quota
+                .is_out(&sending.caller.owner, &chat.model, now_ms());
+        let asks_pool_first = sending.can_switch && is_out;
         // Messages that were sent along before may have arrived by now. Sending
         // them again would double them.
-        let follows_local = local.iter().any(|kept| kept.id == chat.parent_message_id);
-        let tree = if follows_local || local.iter().any(|message| !message.replaced) {
-            self.read_tree(request, key, &mut local).await
+        let has_open = local.iter().any(|message| {
+            message.id == chat.parent_message_id || message.standing != Standing::Replaced
+        });
+        let tree = if asks_pool_first || has_open {
+            match self.read_tree(sending, &mut local).await {
+                Ok(tree) => Some(tree),
+                Err(Unread::Refused(response))
+                    if asks_pool_first || response.status() == StatusCode::UNAUTHORIZED =>
+                {
+                    return *response;
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };
-        let missing = write_back(&body, &local, tree.as_ref());
-        let sent = match &missing {
-            Some(missing) => match serde_json::to_vec(&missing.body) {
-                Ok(bytes) => Bytes::from(bytes),
-                Err(_) => return None,
-            },
-            None => request.body.clone(),
-        };
-        let upstream = match self.forward(request, sent, can_switch).await {
-            Ok(upstream) => upstream,
-            Err(error) => return Some(bad_gateway(&error)),
-        };
-        let filter = can_switch.then(|| (self.quota.clone(), caller.owner.clone()));
-        // With local messages about, a refusal has to be told from an answer
-        // even if nobody else could take over.
-        let response = if may_ask_pool || !local.is_empty() {
-            let usage_is_out = self.quota.usage_is_out(&caller.owner, now_ms());
-            match hold(upstream, usage_is_out, filter).await {
-                Held::Passed(response) => response,
-                Held::Refused(reading, refusal) => {
-                    self.quota.note_chat(&caller.owner, reading, now_ms());
-                    // It may have kept the messages all the same.
-                    if let Some(missing) = missing {
-                        self.count_attempt(key, &mut local, &missing.carried).await;
-                    }
-                    if !may_ask_pool {
-                        return Some(refusal);
-                    }
-                    let answer = self.ask_pool(&sending, &mut local, true).await;
-                    return Some(answer.unwrap_or(refusal));
-                }
-            }
-        } else {
-            pass_on(upstream, Vec::new(), filter)
-        };
-        if response.status().is_success() {
-            self.turns.forget(key);
-            if let Some(missing) = missing {
-                self.count_attempt(key, &mut local, &missing.carried).await;
-            }
-            if let Some(tree) = tree {
-                self.note_replaced(key, chat, &tree, &mut local).await;
-            }
+        let mut turn = turn;
+        let mut may_ask_pool = sending.can_switch;
+        if let (true, Some(tree)) = (asks_pool_first, &tree) {
+            turn = match self.ask_pool(sending, turn, tree, &mut local, false).await {
+                Ok(response) => return response,
+                Err(turn) => turn,
+            };
+            // Nobody else has quota either. ChatGPT says so in its own words.
+            may_ask_pool = false;
         }
-        Some(response)
+        self.ask_chatgpt(sending, turn, tree, local, may_ask_pool)
+            .await
+    }
+
+    /// Passes the send on, with the turns ChatGPT lacks. If it refuses for lack
+    /// of quota, the pool answers.
+    async fn ask_chatgpt(
+        &self,
+        sending: &Sending,
+        turn: RunningTurn,
+        tree: Option<Value>,
+        mut local: Vec<LocalMessage>,
+        may_ask_pool: bool,
+    ) -> Response {
+        let Sending {
+            caller,
+            key,
+            body,
+            chat,
+            ..
+        } = sending;
+        let branches = sending.branches(&local, tree.as_ref());
+        let complete = write_back(body, &local, tree.as_ref(), false);
+        let alone = write_back(body, &local, tree.as_ref(), true);
+        let (complete, carried) = match complete {
+            Some(sent) => (sent.body, sent.carried),
+            None => (body.clone(), Vec::new()),
+        };
+        let alone = alone.map_or_else(|| body.clone(), |sent| sent.body);
+        self.change(key, &mut local, |message| {
+            message.sent |= carried.contains(&message.id);
+            sending.mark(message, &branches);
+        })
+        .await;
+        let Some(mut held) = self.forward_send(sending, &turn, &complete).await else {
+            return stopped();
+        };
+        if matches!(held, Held::Rejected(_)) && complete != alone {
+            // The chat has to go on, even without its earlier turns.
+            held = match self.forward_send(sending, &turn, &alone).await {
+                Some(held) => held,
+                None => return stopped(),
+            };
+        }
+        let (refusal, response) = match held {
+            Held::Passed(response) | Held::Rejected(response) => {
+                if response.status().is_success() {
+                    self.accepted.add(caller);
+                    self.count_attempt(key, &mut local, &carried).await;
+                    self.change(key, &mut local, |message| settle(message, &branches))
+                        .await;
+                }
+                return response;
+            }
+            Held::Refused(refusal, response) => (refusal, response),
+        };
+        let owner = &caller.owner;
+        self.quota
+            .note_refusal(owner, &chat.model, refusal, now_ms());
+        if !may_ask_pool || !turn.take_back() {
+            return response;
+        }
+        // It may have kept the question all the same.
+        let Ok(tree) = self.read_tree(sending, &mut local).await else {
+            return response;
+        };
+        let answered = self.ask_pool(sending, turn, &tree, &mut local, true).await;
+        answered.unwrap_or(response)
+    }
+
+    /// Sends Desktop's request with this body. `None` when the user has stopped
+    /// the turn.
+    async fn forward_send(
+        &self,
+        sending: &Sending,
+        turn: &RunningTurn,
+        body: &Value,
+    ) -> Option<Held> {
+        if !turn.hand_over() {
+            return None;
+        }
+        let owner = &sending.caller.owner;
+        let body = if *body == sending.body {
+            sending.request.body.clone()
+        } else {
+            body.to_string().into()
+        };
+        let upstream = match self.forward(&sending.request, body).await {
+            Ok(upstream) => upstream,
+            Err(error) => return Some(Held::Passed(bad_gateway(&error))),
+        };
+        let usage_is_out = self.quota.usage_is_out(owner, now_ms());
+        let filter = sending
+            .can_switch
+            .then(|| (self.quota.clone(), owner.clone()));
+        Some(hold(upstream, usage_is_out, filter).await)
     }
 
     async fn count_attempt(&self, key: &ChatKey, local: &mut [LocalMessage], carried: &[String]) {
+        if carried.is_empty() {
+            return;
+        }
         log::info!(
             "[ChatFallback] sent {} earlier messages along to ChatGPT",
             carried.len()
         );
         self.change(key, local, |message| {
-            let was_sent = carried.contains(&message.id);
-            message.write_attempts += u32::from(was_sent);
-            was_sent
+            message.write_attempts += u32::from(carried.contains(&message.id));
         })
         .await;
     }
 
-    /// Marks the branches the chat no longer runs through once this send has an
-    /// answer. Without the mark they would come back into it as soon as the
-    /// question is no longer kept here.
-    async fn note_replaced(
-        &self,
-        key: &ChatKey,
-        chat: &ChatSend,
-        tree: &Value,
-        local: &mut [LocalMessage],
-    ) {
-        let parent = &chat.parent_message_id;
-        let question = chat
-            .question()
-            .map_or(Some(parent.as_str()), |message| message["id"].as_str());
-        let Some(question) = question else { return };
-        let replaced = replaced_by(local, tree, parent, question);
-        self.change(key, local, |message| {
-            let is_new = !message.replaced && replaced.contains(&message.id);
-            message.replaced |= is_new;
-            is_new
-        })
-        .await;
-    }
-
-    /// Stores those messages again for which `change` returns true.
+    /// Changes messages and stores those that are different then.
     async fn change(
         &self,
         key: &ChatKey,
         local: &mut [LocalMessage],
-        mut change: impl FnMut(&mut LocalMessage) -> bool,
+        mut change: impl FnMut(&mut LocalMessage),
     ) {
         let changed = local
             .iter_mut()
-            .filter_map(|message| change(message).then(|| message.clone()))
+            .filter_map(|message| {
+                let before = message.clone();
+                change(message);
+                (*message != before).then(|| message.clone())
+            })
             .collect::<Vec<_>>();
         if changed.is_empty() {
             return;
@@ -376,70 +463,100 @@ impl ChatRelay {
         }
     }
 
-    /// Answers the send from another account. `None` when none can, with
-    /// nothing kept of the attempt. `was_sent` says that ChatGPT refused it
-    /// before.
+    /// Answers the send from another account. Gives the turn back when none
+    /// can, with nothing kept of the attempt. `was_sent` says that ChatGPT
+    /// refused it before.
     async fn ask_pool(
         &self,
-        sending: &Sending<'_>,
-        local: &mut Vec<LocalMessage>,
+        sending: &Sending,
+        mut turn: RunningTurn,
+        tree: &Value,
+        local: &mut [LocalMessage],
         was_sent: bool,
-    ) -> Option<Response> {
+    ) -> Result<Response, RunningTurn> {
         let Sending {
-            request, key, chat, ..
+            key,
+            chat,
+            language,
+            ..
         } = sending;
-        let mut turn = self.turns.begin(key).await;
-        let language = Language::of(&request.headers);
-        // Kept before anything else, as ChatGPT does, so the question stays in
-        // the chat and can be retried whatever happens next.
-        let question_id = match chat.action {
-            SendAction::Variant => chat.parent_message_id.clone(),
-            SendAction::Next => {
-                let message = chat.question()?.clone();
+        let question_id = chat.question_id().to_string();
+        let Some(mut path) = path_to(tree, &chat.parent_message_id) else {
+            log::warn!("[ChatFallback] the chat lacks the message this one follows");
+            return Err(turn);
+        };
+        let branches = sending.branches(local, Some(tree));
+        let is_in_chat = path_to(tree, &question_id).is_some();
+        let beside = beside(
+            tree,
+            if is_in_chat {
+                &question_id
+            } else {
+                &chat.parent_message_id
+            },
+        );
+        if let Some(message) = chat.question() {
+            path.push(message.clone());
+            // Kept before anything else, as ChatGPT does, so the question stays
+            // in the chat and can be retried whatever happens next.
+            if !is_in_chat {
                 let question = LocalMessage {
-                    id: message["id"].as_str()?.to_string(),
+                    id: question_id.clone(),
                     parent_id: chat.parent_message_id.clone(),
                     conversation_id: chat.conversation_id.clone(),
                     sequence: 0,
-                    message,
+                    message: message.clone(),
                     state: LocalMessageState::Complete,
-                    write_attempts: u32::from(was_sent),
-                    replaced: false,
+                    write_attempts: 0,
+                    sent: was_sent,
+                    standing: Standing::Current,
+                    beside: beside.clone(),
                 };
-                let id = question.id.clone();
                 let owner = key.owner.clone();
                 let saved = with_store(&self.host, move |store| store.save(&owner, &question));
                 if let Err(error) = saved.await {
                     log::warn!("[ChatFallback] could not store a question: {error}");
-                    self.turns.forget(key);
-                    return None;
+                    return Err(turn);
                 }
-                id
             }
-        };
+        } else if let Some(feedback) = chat.feedback() {
+            path.extend(answer_to(tree, &question_id));
+            // Its marks would leave it out of the prompt.
+            path.push(json!({ "author": feedback["author"], "content": feedback["content"] }));
+        }
+        self.change(key, local, |message| {
+            message.sent |= was_sent && message.id == question_id;
+            sending.mark(message, &branches);
+        })
+        .await;
         let prepared = tokio::select! {
-            _ = turn.stopped() => return Some(event_stream(Body::from("data: [DONE]\n\n"))),
-            prepared = tokio::time::timeout_at(sending.deadline, self.prepare(sending, local))
+            biased;
+            _ = turn.stopped() => return Ok(stopped()),
+            prepared = tokio::time::timeout_at(sending.deadline, self.prepare(sending, path))
                 => prepared.unwrap_or_else(|_| Err(NoAnswer::Failed("it took too long".into()))),
         };
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
+        let events = match prepared {
+            Ok(events) => events,
             Err(NoAnswer::NobodyLeft) => {
-                let known = local.iter().any(|message| message.id == question_id);
-                if chat.action == SendAction::Next && !known {
+                if !is_in_chat {
                     self.drop_messages(key, vec![question_id]).await;
                 }
-                self.turns.forget(key);
-                return None;
+                return Err(turn);
             }
             Err(NoAnswer::Say(text)) => {
-                return Some(event_stream(Body::from(error_stream(&text))));
+                return Ok(event_stream(Body::from(error_stream(&text))));
             }
             Err(NoAnswer::Failed(reason)) => {
                 log::warn!("[ChatFallback] no answer from another account: {reason}");
-                return Some(event_stream(Body::from(error_stream(language.failed()))));
+                return Ok(event_stream(Body::from(error_stream(language.failed()))));
             }
         };
+        self.change(key, local, |message| settle(message, &branches))
+            .await;
+        // The server's clock may run ahead of this one. The newest message has
+        // to be this answer all the same.
+        let now = now_ms() as f64 / 1000.0;
+        let created_at = newest_time(tree).map_or(now, |newest| now.max(newest + 0.001));
         let answering = Answering {
             host: self.host.clone(),
             key: key.clone(),
@@ -449,37 +566,25 @@ impl ChatRelay {
                 answer_id: new_message_id(),
                 model_slug: chat.model.clone(),
                 delta_encoding: chat.delta_encoding,
-                created_at: prepared.created_at,
+                created_at,
             },
-            events: prepared.events,
+            events,
             turn,
+            beside,
             failure_text: language.failed().to_string(),
         };
-        Some(event_stream(Body::from_stream(answering.start())))
+        Ok(event_stream(Body::from_stream(answering.start())))
     }
 
-    async fn prepare(
-        &self,
-        sending: &Sending<'_>,
-        local: &mut Vec<LocalMessage>,
-    ) -> Result<Prepared, NoAnswer> {
+    /// Asks another account to go on from `path`.
+    async fn prepare(&self, sending: &Sending, path: Vec<Value>) -> Result<PoolEvents, NoAnswer> {
         let Sending {
             request,
             caller,
-            key,
             chat,
-            deadline,
+            language,
+            ..
         } = sending;
-        let failed = |reason: &str| NoAnswer::Failed(reason.to_string());
-        let tree = self
-            .read_tree(request, key, local)
-            .await
-            .ok_or_else(|| failed("the chat could not be read"))?;
-        let mut path = path_to(&tree, &chat.parent_message_id)
-            .ok_or_else(|| failed("the chat does not contain the message this one follows"))?;
-        if let (SendAction::Next, Some(question)) = (chat.action, chat.question()) {
-            path.push(question.clone());
-        }
         let files = CachedFiles::new(
             ChatGptFiles::new(
                 self.client.clone(),
@@ -489,7 +594,6 @@ impl ChatRelay {
             self.files.clone(),
             caller.owner.clone(),
         );
-        let language = Language::of(&request.headers);
         let prompt = build_prompt(&path, &files, MAX_PROMPT_TOKENS)
             .await
             .map_err(|error| match error {
@@ -497,7 +601,7 @@ impl ChatRelay {
                 PromptError::UnsupportedFile { name } => {
                     NoAnswer::Say(language.unsupported_file(&name))
                 }
-                PromptError::Empty => failed("the question is empty"),
+                PromptError::Empty => NoAnswer::Failed("the question is empty".into()),
             })?;
         let question = PoolRequest {
             request_id: new_message_id(),
@@ -511,14 +615,8 @@ impl ChatRelay {
         let host = self.host.clone();
         let asking = async move { host.ask_pool(question).await };
         // Leaves a moment to get the headers out.
-        let patience = *deadline - Duration::from_secs(1);
-        let events = answer_or_wait(asking, patience).await?;
-        self.note_replaced(key, chat, &tree, local).await;
-        // The server's clock may run ahead of this one. The newest message has
-        // to be this answer all the same.
-        let now = now_ms() as f64 / 1000.0;
-        let created_at = newest_time(&tree).map_or(now, |newest| now.max(newest + 0.001));
-        Ok(Prepared { events, created_at })
+        let patience = sending.deadline - Duration::from_secs(1);
+        answer_or_wait(asking, patience).await
     }
 
     /// Reports a block to the quota book, and lifts it for an ordinary chat
@@ -534,24 +632,27 @@ impl ChatRelay {
         if !is_plain {
             return None;
         }
-        let upstream = match self.forward(request, request.body.clone(), true).await {
+        let upstream = match self.forward(request, request.body.clone()).await {
             Ok(upstream) => upstream,
             Err(error) => return Some(bad_gateway(&error)),
         };
         if !upstream.status().is_success() {
             return Some(passthrough(upstream));
         }
-        let continues = asked["conversation_id"].is_string() && self.can_switch(caller).await;
-        Some(
-            rewrite_json(upstream, |limits| {
-                let now = now_ms();
-                if let Some(reading) = read_quota_block(limits, now) {
-                    self.quota.note_chat(&caller.owner, reading, now);
-                }
-                Ok(continues && clear_quota_blocks(limits))
-            })
-            .await,
-        )
+        self.accepted.add(caller);
+        let continues = asked["conversation_id"].is_string()
+            && self.host.has_other_account(&caller.account).await;
+        let limits = match Received::all_of(upstream).await {
+            Ok(limits) => limits,
+            Err(error) => return Some(bad_gateway(&error)),
+        };
+        Some(limits.changed(|limits| {
+            let now = now_ms();
+            if let Some(reading) = read_quota_block(limits, now) {
+                self.quota.note_chat(&caller.owner, reading, now);
+            }
+            Ok(continues && clear_quota_blocks(limits))
+        }))
     }
 
     /// Lays the local messages over a history answer. This goes on after the
@@ -559,23 +660,33 @@ impl ChatRelay {
     async fn history(
         &self,
         request: &DesktopRequest,
-        key: &ChatKey,
+        caller: &Caller,
+        conversation_id: &str,
         overlay: fn(&mut Value, &[LocalMessage]) -> Result<Overlaid, OverlayError>,
     ) -> Option<Response> {
-        let local = self.local(key).await?;
+        let key = caller.key(conversation_id);
+        let local = self.local(&key).await?;
         if local.is_empty() {
             return None;
         }
-        let upstream = match self.forward(request, request.body.clone(), true).await {
-            Ok(upstream) => upstream,
+        let received = match self.forward(request, request.body.clone()).await {
+            Ok(upstream) => Received::all_of(upstream).await,
+            Err(error) => Err(error),
+        };
+        let received = match received {
+            Ok(received) => received,
             Err(error) => return Some(bad_gateway(&error)),
         };
-        if !upstream.status().is_success() {
-            return Some(passthrough(upstream));
+        if !received.status.is_success() {
+            if received.says_deleted() {
+                self.forget_chat(&key).await;
+            }
+            return Some(received.into_response());
         }
+        self.accepted.add(caller);
         let mut confirmed = Vec::new();
         let is_page = request.path.starts_with("/backend-api/conversations/");
-        let response = rewrite_json(upstream, |history| match overlay(history, &local) {
+        let response = received.changed(|history| match overlay(history, &local) {
             Ok(overlaid) => {
                 confirmed = overlaid.confirmed;
                 Ok(overlaid.changed)
@@ -586,33 +697,41 @@ impl ChatRelay {
                 log::warn!("[ChatFallback] local messages do not fit the chat: {error:?}");
                 Ok(false)
             }
-        })
-        .await;
-        self.drop_messages(key, confirmed).await;
+        });
+        self.drop_messages(&key, confirmed).await;
         Some(response)
     }
 
-    async fn delete(&self, request: &DesktopRequest, key: &ChatKey) -> Response {
-        let upstream = match self.forward(request, request.body.clone(), false).await {
-            Ok(upstream) => upstream,
+    async fn delete(
+        &self,
+        request: &DesktopRequest,
+        caller: &Caller,
+        conversation_id: &str,
+    ) -> Response {
+        let received = match self.forward(request, request.body.clone()).await {
+            Ok(upstream) => Received::all_of(upstream).await,
+            Err(error) => Err(error),
+        };
+        let received = match received {
+            Ok(received) => received,
             Err(error) => return bad_gateway(&error),
         };
-        if upstream.status().is_success() {
-            self.turns.stop(key).await;
-            self.turns.forget(key);
-            let gone = key.clone();
-            let forgotten = with_store(&self.host, move |store| {
-                store.forget_conversation(&gone.owner, &gone.conversation_id)
-            });
-            if let Err(error) = forgotten.await {
-                log::warn!("[ChatFallback] could not forget a deleted chat: {error}");
-            }
+        if received.status.is_success() || received.says_deleted() {
+            self.forget_chat(&caller.key(conversation_id)).await;
         }
-        passthrough(upstream)
+        received.into_response()
     }
 
-    async fn can_switch(&self, caller: &Caller) -> bool {
-        self.host.enabled() && self.host.has_other_account(&caller.account).await
+    async fn forget_chat(&self, key: &ChatKey) {
+        self.turns.stop(key).await;
+        self.turns.forget(key);
+        let gone = key.clone();
+        let forgotten = with_store(&self.host, move |store| {
+            store.forget_conversation(&gone.owner, &gone.conversation_id)
+        });
+        if let Err(error) = forgotten.await {
+            log::warn!("[ChatFallback] could not forget a deleted chat: {error}");
+        }
     }
 
     /// The conversation's local messages. `None` when they cannot be read;
@@ -644,37 +763,49 @@ impl ChatRelay {
     /// ChatGPT turns out to have leave the store and `local`.
     async fn read_tree(
         &self,
-        request: &DesktopRequest,
-        key: &ChatKey,
+        sending: &Sending,
         local: &mut Vec<LocalMessage>,
-    ) -> Option<Value> {
-        let id = &key.conversation_id;
-        if !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return None;
-        }
-        let read = async {
-            self.client
-                .get(format!("{}/backend-api/conversation/{id}", self.backend))
-                .headers(login_headers(&request.headers))
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await
-        };
-        let mut tree = match read.await {
-            Ok(tree) => tree,
-            Err(error) => {
-                log::warn!(
-                    "[ChatFallback] the chat could not be read: {}",
-                    error.without_url()
-                );
-                return None;
+    ) -> Result<Value, Unread> {
+        let key = &sending.key;
+        let asking = self
+            .ask_about(&sending.request, &key.conversation_id)
+            .ok_or(Unread::Failed)?;
+        let within = sending.deadline.min(Instant::now() + TREE_WITHIN);
+        let reading = async { Received::all_of(asking.send().await?).await };
+        let received = match tokio::time::timeout_at(within, reading).await {
+            Ok(Ok(received)) => received,
+            Ok(Err(error)) => {
+                let error = error.without_url();
+                log::warn!("[ChatFallback] the chat could not be read: {error}");
+                return Err(Unread::Failed);
+            }
+            Err(_) => {
+                log::warn!("[ChatFallback] reading the chat took too long");
+                return Err(Unread::Failed);
             }
         };
+        if !received.status.is_success() {
+            let status = received.status;
+            log::warn!("[ChatFallback] the chat could not be read: {status}");
+            if received.says_deleted() {
+                self.drop_all(key, local).await;
+            }
+            return Err(match status.as_u16() {
+                401 | 403 | 404 => Unread::Refused(received.into_response().into()),
+                _ => Unread::Failed,
+            });
+        }
+        self.accepted.add(&sending.caller);
+        let mut tree =
+            serde_json::from_slice::<Value>(&received.bytes).map_err(|_| Unread::Failed)?;
+        self.change(key, local, |message| {
+            if let Standing::ReplacedBy(question) = &message.standing {
+                if tree["mapping"].get(question).is_some() {
+                    message.standing = Standing::Replaced;
+                }
+            }
+        })
+        .await;
         match overlay_mapping(&mut tree, local) {
             Ok(overlaid) => {
                 local.retain(|message| !overlaid.confirmed.contains(&message.id));
@@ -684,7 +815,13 @@ impl ChatRelay {
                 log::warn!("[ChatFallback] local messages do not fit the chat: {error:?}")
             }
         }
-        Some(tree)
+        Ok(tree)
+    }
+
+    /// The chat is gone from ChatGPT.
+    async fn drop_all(&self, key: &ChatKey, local: &mut Vec<LocalMessage>) {
+        let ids = local.drain(..).map(|message| message.id).collect();
+        self.drop_messages(key, ids).await;
     }
 
     async fn drop_messages(&self, key: &ChatKey, ids: Vec<String>) {
@@ -700,20 +837,17 @@ impl ChatRelay {
         }
     }
 
-    /// `readable` asks for an answer this relay can read and change: complete
-    /// and uncompressed.
+    /// Asks for an answer this relay can read and change: complete and
+    /// uncompressed.
     async fn forward(
         &self,
         request: &DesktopRequest,
         body: Bytes,
-        readable: bool,
     ) -> reqwest::Result<reqwest::Response> {
         let mut headers = forwardable_headers(&request.headers);
-        if readable {
-            headers.remove(header::ACCEPT_ENCODING);
-            headers.remove(header::IF_NONE_MATCH);
-            headers.remove(header::IF_MODIFIED_SINCE);
-        }
+        headers.remove(header::ACCEPT_ENCODING);
+        headers.remove(header::IF_NONE_MATCH);
+        headers.remove(header::IF_MODIFIED_SINCE);
         self.client
             .request(request.method.clone(), &request.url)
             .headers(headers)
@@ -721,12 +855,28 @@ impl ChatRelay {
             .send()
             .await
     }
+
+    /// A request of the relay's own about a conversation, with Desktop's login.
+    /// `None` for an id that would lead elsewhere.
+    fn ask_about(&self, request: &DesktopRequest, path: &str) -> Option<reqwest::RequestBuilder> {
+        let is_plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/');
+        let url = format!("{}/backend-api/conversation/{path}", self.backend);
+        path.bytes().all(is_plain).then(|| {
+            self.client
+                .get(url)
+                .headers(login_headers(&request.headers))
+        })
+    }
 }
 
-struct Prepared {
-    events: BoxStream<'static, Result<Vec<u8>, String>>,
-    created_at: f64,
+/// Why there is no tree.
+enum Unread {
+    /// ChatGPT does not give it to this login, or does not have it.
+    Refused(Box<Response>),
+    Failed,
 }
+
+type PoolEvents = BoxStream<'static, Result<Vec<u8>, String>>;
 
 /// Why the pool gave no answer.
 enum NoAnswer {
@@ -751,7 +901,7 @@ impl From<PoolError> for NoAnswer {
 async fn answer_or_wait(
     asking: impl Future<Output = Result<PoolAnswer, PoolError>> + Send + 'static,
     patience: Instant,
-) -> Result<BoxStream<'static, Result<Vec<u8>, String>>, NoAnswer> {
+) -> Result<PoolEvents, NoAnswer> {
     let mut asking = Box::pin(asking);
     if let Ok(answer) = tokio::time::timeout_at(patience, &mut asking).await {
         let answer = answer?;
@@ -767,149 +917,75 @@ async fn answer_or_wait(
     Ok(stream::once(late).flatten().boxed())
 }
 
-/// Watches the start of ChatGPT's answer until it is clear whether it refuses
-/// for lack of quota. Nothing has reached Desktop until then.
-async fn hold(
-    upstream: reqwest::Response,
-    usage_is_out: bool,
-    filter: Option<BlockFilter>,
-) -> Held {
-    let status = upstream.status();
-    if !status.is_success() {
-        let headers = response_headers(upstream.headers(), true);
-        let body = match upstream.bytes().await {
-            Ok(body) => body,
-            Err(error) => return Held::Passed(bad_gateway(&error)),
-        };
-        // The exact form of a refusal has not been seen for every plan. A 429
-        // while the account's usage is known to be spent is one.
-        let reading = read_refusal_body(status.as_u16(), &body, now_ms()).or((usage_is_out
-            && status == StatusCode::TOO_MANY_REQUESTS
-            && !is_too_many_at_once(&body))
-        .then_some(QuotaReading::Exhausted { resets_at_ms: None }));
-        let mut response = Response::new(Body::from(body));
-        *response.status_mut() = status;
-        *response.headers_mut() = headers;
-        return match reading {
-            Some(reading) => Held::Refused(reading, response),
-            None => {
-                log::info!(
-                    "[ChatFallback] ChatGPT refused a message with status {status}, not for quota"
-                );
-                Held::Passed(response)
-            }
-        };
+/// An answer of ChatGPT's, read completely.
+struct Received {
+    status: StatusCode,
+    headers: HeaderMap,
+    bytes: Bytes,
+}
+
+impl Received {
+    async fn all_of(upstream: reqwest::Response) -> reqwest::Result<Self> {
+        Ok(Self {
+            status: upstream.status(),
+            headers: response_headers(upstream.headers(), true),
+            bytes: upstream.bytes().await?,
+        })
     }
-    let mut upstream = upstream;
-    let mut received = Vec::new();
-    let deadline = tokio::time::Instant::now() + HOLD_LIMIT;
-    loop {
-        match tokio::time::timeout_at(deadline, upstream.chunk()).await {
-            Ok(Ok(Some(chunk))) => received.extend_from_slice(&chunk),
-            Ok(Ok(None)) | Err(_) => return Held::Passed(pass_on(upstream, received, filter)),
-            Ok(Err(error)) => return Held::Passed(bad_gateway(&error)),
-        }
-        match read_stream_start(&received, now_ms()) {
-            StreamStart::Undecided => {}
-            StreamStart::Answering => return Held::Passed(pass_on(upstream, received, filter)),
-            StreamStart::QuotaRefusal(reading) => {
-                return Held::Refused(reading, pass_on(upstream, received, None))
+
+    /// Whether the chat was deleted, here or on another device.
+    fn says_deleted(&self) -> bool {
+        let is_deleted = |body: Value| {
+            let detail = &body["detail"];
+            [
+                &detail["code"],
+                detail,
+                &body["code"],
+                &body["error"]["code"],
+            ]
+            .iter()
+            .any(|code| **code == "conversation_deleted")
+        };
+        self.status == StatusCode::NOT_FOUND
+            && serde_json::from_slice(&self.bytes).is_ok_and(is_deleted)
+    }
+
+    /// The answer after `change` had a look at it. Without a change, or if it
+    /// is no JSON, the original bytes go on. `Err` from `change` becomes a
+    /// failed request.
+    fn changed(mut self, change: impl FnOnce(&mut Value) -> Result<bool, ()>) -> Response {
+        if let Ok(mut value) = serde_json::from_slice::<Value>(&self.bytes) {
+            match change(&mut value) {
+                Ok(true) => {
+                    // They name the unchanged answer.
+                    self.headers.remove(header::ETAG);
+                    self.headers.remove(header::LAST_MODIFIED);
+                    self.bytes = value.to_string().into();
+                }
+                Ok(false) => {}
+                Err(()) => return empty_response(StatusCode::INTERNAL_SERVER_ERROR),
             }
         }
+        self.into_response()
+    }
+
+    fn into_response(self) -> Response {
+        let mut response = Response::new(Body::from(self.bytes));
+        *response.status_mut() = self.status;
+        *response.headers_mut() = self.headers;
+        response
     }
 }
 
-/// Where the blocks found in a stream are noted, and for which owner.
-type BlockFilter = (Arc<QuotaBook>, String);
-
-/// Passes ChatGPT's answer on, starting with what was already `received`.
-/// With a filter, quota blocks are taken out on the way: Desktop keeps one it
-/// saw in a stream until its reset time, whatever it reads later.
-fn pass_on(
-    upstream: reqwest::Response,
-    received: Vec<u8>,
-    filter: Option<BlockFilter>,
-) -> Response {
-    let status = upstream.status();
-    let headers = response_headers(upstream.headers(), true);
-    let start = stream::iter((!received.is_empty()).then(|| Ok(received.into())));
-    let bytes = start.chain(upstream.bytes_stream());
-    let body = match filter {
-        Some(filter) => Body::from_stream(without_blocks(bytes, filter)),
-        None => Body::from_stream(bytes),
-    };
-    let mut response = Response::new(body);
+fn empty_response(status: StatusCode) -> Response {
+    let mut response = Response::new(Body::empty());
     *response.status_mut() = status;
-    *response.headers_mut() = headers;
     response
 }
 
-fn without_blocks(
-    upstream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
-    (quota, owner): BlockFilter,
-) -> impl Stream<Item = reqwest::Result<Bytes>> + Send {
-    async_stream::stream! {
-        let mut filter = StreamBlockFilter::default();
-        futures_util::pin_mut!(upstream);
-        while let Some(chunk) = upstream.next().await {
-            match chunk {
-                Ok(chunk) => {
-                    let now = now_ms();
-                    let (bytes, reading) = filter.push(&chunk, now);
-                    if let Some(reading) = reading {
-                        quota.note_chat(&owner, reading, now);
-                    }
-                    if !bytes.is_empty() {
-                        yield Ok(Bytes::from(bytes));
-                    }
-                }
-                Err(error) => {
-                    yield Err(error);
-                    return;
-                }
-            }
-        }
-        let rest = filter.finish();
-        if !rest.is_empty() {
-            yield Ok(Bytes::from(rest));
-        }
-    }
-}
-
-/// Answers with the upstream's JSON after `change` had a look at it. Without a
-/// change, or if it is no JSON, the original bytes go on. `Err` from `change`
-/// becomes a failed request.
-async fn rewrite_json(
-    upstream: reqwest::Response,
-    change: impl FnOnce(&mut Value) -> Result<bool, ()>,
-) -> Response {
-    let status = upstream.status();
-    let mut headers = response_headers(upstream.headers(), true);
-    let bytes = match upstream.bytes().await {
-        Ok(bytes) => bytes,
-        Err(error) => return bad_gateway(&error),
-    };
-    let body = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(mut value) => match change(&mut value) {
-            Ok(true) => {
-                // They name the unchanged answer.
-                headers.remove(header::ETAG);
-                headers.remove(header::LAST_MODIFIED);
-                serde_json::to_vec(&value).map_or(bytes, Bytes::from)
-            }
-            Ok(false) => bytes,
-            Err(()) => {
-                let mut response = Response::new(Body::empty());
-                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                return response;
-            }
-        },
-        Err(_) => bytes,
-    };
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = status;
-    *response.headers_mut() = headers;
-    response
+/// The end of an answer the user stopped before it began.
+fn stopped() -> Response {
+    event_stream(Body::from("data: [DONE]\n\n"))
 }
 
 fn json_response(value: &Value) -> Response {
@@ -964,10 +1040,6 @@ fn interrupt(message: &mut LocalMessage) {
     }
 }
 
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
-
 /// A random UUID, the form of ChatGPT's own message ids.
 fn new_message_id() -> String {
     let mut bytes = ulid::Ulid::new().to_bytes();
@@ -984,65 +1056,6 @@ fn new_message_id() -> String {
         &hex[16..20],
         &hex[20..]
     )
-}
-
-/// The languages Vellum speaks, for the few texts that show up in the chat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Language {
-    English,
-    Japanese,
-    SimplifiedChinese,
-    TraditionalChinese,
-}
-
-impl Language {
-    fn of(headers: &HeaderMap) -> Self {
-        let tag = headers
-            .get("oai-language")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        match tag.as_str() {
-            tag if tag.starts_with("ja") => Self::Japanese,
-            tag if ["zh-tw", "zh-hk", "zh-mo", "zh-hant"]
-                .iter()
-                .any(|traditional| tag.starts_with(traditional)) =>
-            {
-                Self::TraditionalChinese
-            }
-            tag if tag.starts_with("zh") => Self::SimplifiedChinese,
-            _ => Self::English,
-        }
-    }
-
-    fn failed(self) -> &'static str {
-        match self {
-            Self::English => "Another account could not answer this time. Please try again.",
-            Self::Japanese => {
-                "別のアカウントから回答を取得できませんでした。もう一度お試しください。"
-            }
-            Self::SimplifiedChinese => "这次没能从其他账号取得回答，请再试一次。",
-            Self::TraditionalChinese => "這次沒能從其他帳號取得回答，請再試一次。",
-        }
-    }
-
-    fn no_image(self) -> &'static str {
-        match self {
-            Self::English => "The picture could not be read, so it was not sent to another account. Please try again.",
-            Self::Japanese => "画像を読み込めなかったため、別のアカウントには送信していません。もう一度お試しください。",
-            Self::SimplifiedChinese => "图片读取失败，没有发给其他账号。请再试一次。",
-            Self::TraditionalChinese => "圖片讀取失敗，沒有送給其他帳號。請再試一次。",
-        }
-    }
-
-    fn unsupported_file(self, name: &str) -> String {
-        match self {
-            Self::English => format!("Another account cannot read “{name}”. Send it again once this account has quota, or paste its text."),
-            Self::Japanese => format!("別のアカウントでは「{name}」を読み取れません。このアカウントの利用枠が戻ってから送り直すか、本文を貼り付けてください。"),
-            Self::SimplifiedChinese => format!("其他账号无法读取“{name}”。请等这个账号恢复额度后再发送，或直接粘贴文字内容。"),
-            Self::TraditionalChinese => format!("其他帳號無法讀取「{name}」。請等這個帳號恢復額度後再送出，或直接貼上文字內容。"),
-        }
-    }
 }
 
 #[cfg(test)]

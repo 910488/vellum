@@ -12,12 +12,18 @@ const HOLD_LIMIT: usize = 256 * 1024;
 
 const TOO_MANY_AT_ONCE: &str = "too many concurrent requests";
 
+/// Refusals about how messages are sent, whatever quota is left.
+const NO_QUOTA_MATTERS: [&str; 2] = [TOO_MANY_AT_ONCE, "unusual activity"];
+
 const DETAIL_EVENT: &str = "conversation_detail_metadata";
+
+/// One model is used up. The others may still answer.
+const MODEL_CAP: &str = "model_cap_exceeded";
 
 /// The codes on which Desktop itself ends a turn as "quota rejected".
 const QUOTA_CODES: [&str; 4] = [
     "usage_limit",
-    "model_cap_exceeded",
+    MODEL_CAP,
     "chat_workspace_spend_limit_reached",
     "work_usage_limit_exceeded",
 ];
@@ -38,6 +44,14 @@ const CODE_KEYS: [&str; 3] = ["error_code", "file_parse_error_code", "code"];
 pub enum QuotaReading {
     Available,
     Exhausted { resets_at_ms: Option<i64> },
+}
+
+/// A send that ChatGPT did not answer for lack of quota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Refusal {
+    pub resets_at_ms: Option<i64>,
+    /// Only the model that was asked for is used up.
+    pub is_for_one_model: bool,
 }
 
 /// Reads an unmodified `/wham/usage` body. `None` when it does not say.
@@ -174,23 +188,22 @@ fn drop_items(detail: &mut Map<String, Value>, key: &str, drop: impl Fn(&Value) 
 ///
 /// Only a known code counts. A 429 alone can also mean requests that came too
 /// fast, which is no reason to change the account.
-pub fn read_refusal_body(status: u16, body: &[u8], now_ms: i64) -> Option<QuotaReading> {
+pub fn read_refusal_body(status: u16, body: &[u8], now_ms: i64) -> Option<Refusal> {
     if !(400..500).contains(&status) {
         return None;
     }
     read_refusal(&serde_json::from_slice(body).ok()?, now_ms)
 }
 
-/// Whether a refusal is about how many messages are sent at once, which has
-/// nothing to do with the account's quota.
-pub fn is_too_many_at_once(body: &[u8]) -> bool {
-    String::from_utf8_lossy(body)
-        .to_ascii_lowercase()
-        .contains(TOO_MANY_AT_ONCE)
+/// Whether a refusal says that it has nothing to do with quota.
+pub fn is_no_quota_matter(body: &[u8]) -> bool {
+    let body = String::from_utf8_lossy(body).to_ascii_lowercase();
+    NO_QUOTA_MATTERS.iter().any(|matter| body.contains(matter))
 }
 
-fn read_refusal(error: &Value, now_ms: i64) -> Option<QuotaReading> {
-    if !QUOTA_CODES.contains(&error_code(error)?) || is_concurrency_limit(error) {
+fn read_refusal(error: &Value, now_ms: i64) -> Option<Refusal> {
+    let code = error_code(error)?;
+    if !QUOTA_CODES.contains(&code) || is_concurrency_limit(error) {
         return None;
     }
     let resets_at_ms = error_places(error).find_map(|place| {
@@ -203,7 +216,10 @@ fn read_refusal(error: &Value, now_ms: i64) -> Option<QuotaReading> {
         .flatten()
         .find(|time| *time > now_ms)
     });
-    Some(QuotaReading::Exhausted { resets_at_ms })
+    Some(Refusal {
+        resets_at_ms,
+        is_for_one_model: code == MODEL_CAP,
+    })
 }
 
 fn error_places(error: &Value) -> impl Iterator<Item = &Value> {
@@ -230,7 +246,7 @@ pub enum StreamStart {
     Undecided,
     /// A real answer has begun, or the refusal is not about quota.
     Answering,
-    QuotaRefusal(QuotaReading),
+    QuotaRefusal(Refusal),
 }
 
 /// Judges the events received so far, all of them from the first byte on.
@@ -566,6 +582,20 @@ mod tests {
         }
     }
 
+    fn refused(resets_at_ms: impl Into<Option<i64>>) -> Refusal {
+        Refusal {
+            resets_at_ms: resets_at_ms.into(),
+            is_for_one_model: false,
+        }
+    }
+
+    fn capped(resets_at_ms: impl Into<Option<i64>>) -> Refusal {
+        Refusal {
+            is_for_one_model: true,
+            ..refused(resets_at_ms)
+        }
+    }
+
     fn usage(allowed: bool, reached: bool) -> Value {
         json!({
             "plan_type": "plus",
@@ -847,7 +877,7 @@ mod tests {
         }
     }
 
-    fn refusal(status: u16, body: Value) -> Option<QuotaReading> {
+    fn refusal(status: u16, body: Value) -> Option<Refusal> {
         read_refusal_body(status, body.to_string().as_bytes(), NOW)
     }
 
@@ -859,6 +889,10 @@ mod tests {
             "chat_workspace_spend_limit_reached",
             "work_usage_limit_exceeded",
         ] {
+            let expected = Refusal {
+                resets_at_ms: None,
+                is_for_one_model: code == "model_cap_exceeded",
+            };
             for key in ["error_code", "file_parse_error_code", "code"] {
                 let error = json!({key: code});
                 for body in [
@@ -870,11 +904,7 @@ mod tests {
                     json!({"error": {"error": error}}),
                 ] {
                     for status in [403, 429] {
-                        assert_eq!(
-                            refusal(status, body.clone()),
-                            Some(exhausted(None)),
-                            "{body}"
-                        );
+                        assert_eq!(refusal(status, body.clone()), Some(expected), "{body}");
                     }
                 }
             }
@@ -902,12 +932,12 @@ mod tests {
             detail["code"] = json!("model_cap_exceeded");
             assert_eq!(
                 refusal(429, json!({"detail": detail})),
-                Some(exhausted(expected)),
+                Some(capped(expected)),
                 "{field}"
             );
         }
         let apart = json!({"error_code": "usage_limit", "detail": {"clears_in": 90}});
-        assert_eq!(refusal(429, apart), Some(exhausted(NOW + 90_000)));
+        assert_eq!(refusal(429, apart), Some(refused(NOW + 90_000)));
     }
 
     #[test]
@@ -948,8 +978,9 @@ mod tests {
     #[test]
     fn too_many_requests_at_once_is_never_quota() {
         let message = "Too many concurrent requests. Please wait.";
-        assert!(is_too_many_at_once(message.as_bytes()));
-        assert!(!is_too_many_at_once(b"You have reached your limit."));
+        assert!(is_no_quota_matter(message.as_bytes()));
+        assert!(is_no_quota_matter(b"Unusual activity was detected."));
+        assert!(!is_no_quota_matter(b"You have reached your limit."));
         for body in [
             json!({"detail": message}),
             json!({"detail": {"code": "usage_limit", "message": message}}),
@@ -1167,7 +1198,10 @@ mod tests {
                 None,
             ),
         ] {
-            let expected = StreamStart::QuotaRefusal(exhausted(resets_at_ms));
+            let expected = StreamStart::QuotaRefusal(Refusal {
+                resets_at_ms,
+                is_for_one_model: error.to_string().contains("model_cap_exceeded"),
+            });
             assert_decided_by_last(&[data(error.clone())], expected);
             assert_decided_by_last(
                 &[delta(json!({"p": "", "o": "add", "v": error, "c": 4}))],
@@ -1179,7 +1213,7 @@ mod tests {
     #[test]
     fn an_assistant_message_marked_with_a_quota_error_is_a_refusal() {
         let error = json!({"error_code": "usage_limit", "resets_after": IN_TWO_HOURS});
-        let expected = StreamStart::QuotaRefusal(exhausted(NOW + 2 * HOUR_MS));
+        let expected = StreamStart::QuotaRefusal(refused(NOW + 2 * HOUR_MS));
 
         let mut refused = message("assistant", words("You are out of messages."));
         refused["message"]["metadata"]["error_metadata"] = error.clone();
@@ -1226,7 +1260,7 @@ mod tests {
         let stream = "data: {\"error\": \"Out.\",\ndata: \"error_code\": \"usage_limit\"}\n\n";
         assert_eq!(
             read_stream_start(stream.as_bytes(), NOW),
-            StreamStart::QuotaRefusal(exhausted(None))
+            StreamStart::QuotaRefusal(refused(None))
         );
     }
 
@@ -1287,7 +1321,7 @@ mod tests {
         stream += &data(json!({"error": "Out.", "error_code": "usage_limit"}));
         assert_eq!(
             read_stream_start(stream.as_bytes(), NOW),
-            StreamStart::QuotaRefusal(exhausted(None)),
+            StreamStart::QuotaRefusal(refused(None)),
             "a refusal that is there is still seen"
         );
     }

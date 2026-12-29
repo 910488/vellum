@@ -69,11 +69,26 @@ impl ChatSend {
         if self.action == SendAction::Variant {
             return None;
         }
-        // Hidden instructions can follow the question, and "try again with
-        // feedback" sends the feedback as a hidden user message.
+        // Hidden instructions can follow the question.
         self.messages.iter().rev().find(|message| {
             message["author"]["role"] == "user"
                 && message["metadata"]["is_visually_hidden_from_conversation"] != true
+        })
+    }
+
+    /// The id of the question to answer, new or not.
+    pub fn question_id(&self) -> &str {
+        self.question()
+            .and_then(|question| question["id"].as_str())
+            .unwrap_or(&self.parent_message_id)
+    }
+
+    /// What the user wants to be different about another answer. Desktop sends
+    /// it as a hidden message.
+    pub fn feedback(&self) -> Option<&Value> {
+        self.messages.iter().find(|message| {
+            message["author"]["role"] == "user"
+                && message["metadata"]["is_contextual_retry_user_message"] == true
         })
     }
 }

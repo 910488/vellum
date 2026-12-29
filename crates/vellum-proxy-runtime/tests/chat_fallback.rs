@@ -16,7 +16,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tower::ServiceExt;
 use vellum_proxy_runtime::desktop_backend::{router, DesktopBackendRelay};
 use vellum_proxy_runtime::desktop_chat::types::{
@@ -25,6 +25,8 @@ use vellum_proxy_runtime::desktop_chat::types::{
 };
 
 const CHAT: &str = "chat-1";
+/// The signature of a login that ChatGPT never gave out.
+const MADE_UP: &str = ".made-up";
 
 // ---- ChatGPT ----
 
@@ -48,6 +50,10 @@ struct ChatGpt {
     is_deleted: AtomicBool,
     /// Has the question, but keeps Desktop waiting for the answer.
     is_slow: AtomicBool,
+    /// Keeps whoever reads the whole chat waiting.
+    is_slow_to_read: AtomicBool,
+    /// The connection breaks after the first words of an answer.
+    breaks_off: AtomicBool,
     /// How many of the newest messages a page has; 0 stands for all.
     page_size: AtomicUsize,
     /// How many seconds this server's clock runs ahead of Desktop's.
@@ -287,8 +293,21 @@ async fn note(
         .lock()
         .unwrap()
         .push(format!("{} {}", request.method(), request.uri().path()));
-    if request.headers().get("authorization").is_none() {
+    let login = request.headers().get("authorization");
+    if login.is_none_or(|login| login.to_str().unwrap().ends_with(MADE_UP)) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if server.breaks_off.load(Ordering::SeqCst) && request.uri().path().ends_with("/f/conversation")
+    {
+        let words = Bytes::from("event: delta_encoding\ndata: \"v1\"\n\n");
+        let broken = Err(std::io::Error::other("the connection broke"));
+        let events = futures_util::stream::iter([Ok(words), broken]);
+        // The first words go out before the connection breaks.
+        let events = events.then(|event| async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            event
+        });
+        return Body::from_stream(events).into_response();
     }
     let packs = request.headers().get("accept-encoding").is_some();
     let (head, body) = request.into_parts();
@@ -308,6 +327,9 @@ async fn note(
 }
 
 async fn tree(State(server): State<Arc<ChatGpt>>) -> Response {
+    while server.is_slow_to_read.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     if server.fails_reading.load(Ordering::SeqCst) {
         return StatusCode::BAD_GATEWAY.into_response();
     }
@@ -357,6 +379,9 @@ async fn existence(
 async fn deleted(State(server): State<Arc<ChatGpt>>) -> Response {
     if server.fails_deleting.load(Ordering::SeqCst) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if server.is_deleted.load(Ordering::SeqCst) {
+        return not_there();
     }
     Json(json!({"success": true})).into_response()
 }
@@ -460,6 +485,8 @@ enum Script {
     Says(&'static str),
     /// Says what the test feeds it.
     Fed(mpsc::UnboundedReceiver<Vec<u8>>),
+    /// Accepts the question only when the test says so.
+    Later(oneshot::Receiver<()>, &'static str),
     /// Does not even accept the question.
     Hangs,
     Fails(PoolError),
@@ -581,7 +608,11 @@ impl ChatFallbackHost for Pool {
 
     async fn ask_pool(&self, request: PoolRequest) -> Result<PoolAnswer, PoolError> {
         self.asked.lock().unwrap().push(request);
-        let script = self.answers.lock().unwrap().remove(0);
+        let mut script = self.answers.lock().unwrap().remove(0);
+        if let Script::Later(accept, text) = script {
+            accept.await.unwrap();
+            script = Script::Says(text);
+        }
         let events = match script {
             Script::Says(text) => {
                 let events = [opening_events(), text_events(text), completed_event()];
@@ -592,7 +623,7 @@ impl ChatFallbackHost for Pool {
                     .map(Ok)
                     .boxed()
             }
-            Script::Hangs => return std::future::pending().await,
+            Script::Hangs | Script::Later(..) => return std::future::pending().await,
             Script::BreaksOff => {
                 futures_util::stream::iter([Err("connection reset".to_string())]).boxed()
             }
@@ -671,6 +702,7 @@ struct Desktop {
     /// The `chatgpt-account-id` header, for a login with several workspaces.
     workspace: Option<&'static str>,
     accept_encoding: Option<&'static str>,
+    signature: &'static str,
 }
 
 struct Reply {
@@ -780,6 +812,7 @@ impl Desktop {
             user: "user-a",
             workspace: None,
             accept_encoding: Some("gzip"),
+            signature: ".x",
         }
     }
 
@@ -788,8 +821,9 @@ impl Desktop {
             "chatgpt_account_id": "workspace-a", "chatgpt_user_id": self.user
         }});
         let token = format!(
-            "x.{}.x",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
+            "x.{}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string()),
+            self.signature
         );
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
@@ -1293,7 +1327,6 @@ async fn turns_chatgpt_ignores_stay_in_their_places_and_are_sent_three_times_at_
 }
 
 #[tokio::test]
-#[ignore = "bug: turns ChatGPT rejects with a 4xx are sent along forever"]
 async fn a_chat_goes_on_even_if_chatgpt_rejects_the_turns_sent_along() {
     let (server, pool, desktop) = set_up().await;
     server.rejects_history.store(true, Ordering::SeqCst);
@@ -1306,6 +1339,27 @@ async fn a_chat_goes_on_even_if_chatgpt_rejects_the_turns_sent_along() {
         statuses.push(reply.await.status.as_u16());
     }
     assert!(statuses.contains(&200), "{statuses:?}");
+}
+
+#[tokio::test]
+async fn a_chat_goes_on_even_if_the_rejected_turns_are_further_up() {
+    let (server, pool, desktop) = set_up().await;
+    server.rejects_history.store(true, Ordering::SeqCst);
+    desktop.runs_out(&server).await;
+    desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
+    desktop.has_quota_again(&server).await;
+    server.has("server-a1", message("phone-q", "user", "From the phone"));
+    server.has("phone-q", message("phone-a", "assistant", "Hello, phone."));
+    desktop.ask_chatgpt("phone-a", "q3").await;
+    let expected = after_start(&[
+        "Question q2",
+        "Two.",
+        "From the phone",
+        "Hello, phone.",
+        "Question q3",
+        "ChatGPT says hello.",
+    ]);
+    assert_eq!(desktop.shown().await, expected);
 }
 
 #[tokio::test]
@@ -1423,7 +1477,6 @@ async fn a_question_chatgpt_kept_while_nobody_had_quota_can_be_retried() {
 }
 
 #[tokio::test]
-#[ignore = "bug: a quota refusal counts as one of the three tries to write a message back"]
 async fn messages_chatgpt_refused_for_quota_still_reach_it_later() {
     let (server, pool, desktop) = set_up().await;
     let (status, refusal) = refusals()[0].clone();
@@ -1648,7 +1701,6 @@ async fn regenerating_an_earlier_local_answer_with_quota_back_leaves_the_rest_be
 }
 
 #[tokio::test]
-#[ignore = "bug: what followed an unanswered question goes in front of its late answer"]
 async fn an_unanswered_question_asked_again_leaves_the_later_ones_behind() {
     let (server, pool, desktop) = set_up().await;
     desktop.runs_out(&server).await;
@@ -1700,7 +1752,6 @@ async fn a_chat_with_turns_chatgpt_ignored_can_be_edited_and_regenerated() {
 }
 
 #[tokio::test]
-#[ignore = "bug: a branch once replaced stays out of the chat after the user went back to it"]
 async fn a_branch_the_user_went_back_to_stays_even_if_chatgpt_ignores_it() {
     let (server, pool, desktop) = set_up().await;
     server.forgets_history.store(true, Ordering::SeqCst);
@@ -1753,7 +1804,6 @@ async fn shown_after_an_edit(trouble: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "bug: a question replaced on ChatGPT is only marked once its answer has begun"]
 async fn an_edited_question_stays_gone_whatever_happens_to_the_answer() {
     let mut came_back = Vec::new();
     for trouble in [
@@ -1770,7 +1820,6 @@ async fn an_edited_question_stays_gone_whatever_happens_to_the_answer() {
 }
 
 #[tokio::test]
-#[ignore = "bug: the feedback of a retry is left out of the question to the pool"]
 async fn feedback_on_an_answer_reaches_the_pool() {
     let (server, pool, desktop) = set_up().await;
     desktop.runs_out(&server).await;
@@ -1801,26 +1850,71 @@ async fn sending_too_much_at_once_is_not_taken_for_a_lack_of_quota() {
     desktop.read("GET", "/backend-api/wham/usage", None).await;
     // The chat itself has no limit, so ChatGPT is asked first.
     desktop.limits().await;
-    let busy = json!({"detail": "Too many concurrent requests. Try again in a moment."});
-    server.refuses(429, busy.clone());
-    let question = message("q2", "user", "Hello");
-    let reply = desktop.ask("server-a1", question.clone()).await;
-    assert_eq!(
-        (reply.status, reply.json()),
-        (StatusCode::TOO_MANY_REQUESTS, busy)
-    );
-    assert_eq!((pool.times_asked(), pool.kept()), (0, 0));
+    for reason in [
+        "Too many concurrent requests. Try again in a moment.",
+        "Unusual activity has been detected from your device.",
+    ] {
+        let refusal = json!({ "detail": reason });
+        server.refuses(429, refusal.clone());
+        let question = message("q2", "user", "Hello");
+        let reply = desktop.ask("server-a1", question).await;
+        assert_eq!(
+            (reply.status, reply.json()),
+            (StatusCode::TOO_MANY_REQUESTS, refusal)
+        );
+        assert_eq!((pool.times_asked(), pool.kept()), (0, 0));
+    }
 
     // Any other 429 now means that the account is out.
     server.refuses(429, json!({"detail": "Something new."}));
     desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
-    assert_eq!(server.sends().len(), 2);
+    assert_eq!(server.sends().len(), 3);
     desktop.ask_pool(&pool, "server-a1", "q3", "Three.").await;
     assert_eq!(
         server.sends().len(),
-        2,
+        3,
         "ChatGPT is not tried again at once"
     );
+}
+
+#[tokio::test]
+async fn used_up_codex_usage_alone_leaves_the_chat_with_chatgpt() {
+    let (server, pool, desktop) = set_up().await;
+    server.usage_out.store(true, Ordering::SeqCst);
+    desktop.read("GET", "/backend-api/wham/usage", None).await;
+    desktop.ask_chatgpt("server-a1", "q2").await;
+    assert_eq!(pool.times_asked(), 0);
+}
+
+#[tokio::test]
+async fn a_used_up_model_leaves_the_others_with_chatgpt() {
+    let (server, pool, desktop) = set_up().await;
+    server.refuses(429, json!({"detail": {"code": "model_cap_exceeded"}}));
+    let last = desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
+    server.takes_messages_again();
+    // Still used up as far as anyone knows.
+    let last = desktop.ask_pool(&pool, &last, "q3", "Three.").await;
+    assert_eq!(server.sends().len(), 1);
+    let mut body = ask_body(&last, message("q4", "user", "Question q4"));
+    body["model"] = json!("gpt-6-2-instant");
+    let reply = desktop.send(body).await;
+    assert_eq!(text_of(&reply.answer()), "ChatGPT says hello.");
+    assert_eq!(desktop.shown().await, server.texts());
+}
+
+#[tokio::test]
+async fn an_answer_that_breaks_off_at_once_is_not_a_failed_request() {
+    let (server, _pool, desktop) = set_up().await;
+    server.breaks_off.store(true, Ordering::SeqCst);
+    let body = ask_body("server-a1", message("q2", "user", "Hello"));
+    let response = desktop
+        .call("POST", "/backend-api/f/conversation", Some(body))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut events = response.into_body().into_data_stream();
+    let first = events.next().await.unwrap().unwrap();
+    assert!(first.starts_with(b"event: delta_encoding"));
+    assert!(events.next().await.unwrap().is_err());
 }
 
 #[tokio::test]
@@ -1882,7 +1976,6 @@ async fn while_nobody_has_quota_the_chat_stays_as_it_is() {
 }
 
 #[tokio::test]
-#[ignore = "bug: a quota refusal counts as one of the three tries to write a message back"]
 async fn asking_in_vain_does_not_cost_chatgpt_the_earlier_turns() {
     let (server, pool, desktop) = set_up().await;
     desktop.runs_out(&server).await;
@@ -2085,7 +2178,6 @@ async fn turned_off_the_local_turns_stay_and_still_go_back_to_chatgpt() {
 }
 
 #[tokio::test]
-#[ignore = "bug: the answer arrives compressed, but without the header that says so"]
 async fn turned_off_a_compressed_answer_can_still_be_read() {
     let (server, pool, desktop) = set_up().await;
     let last = switched_off(&desktop, &server, &pool).await;
@@ -2153,7 +2245,122 @@ async fn accounts_never_see_each_others_turns() {
     }
 }
 
+#[tokio::test]
+async fn a_made_up_login_learns_and_changes_nothing() {
+    let (server, pool, desktop) = set_up().await;
+    let made_up = Desktop {
+        signature: MADE_UP,
+        ..desktop.clone()
+    };
+    desktop.runs_out(&server).await;
+    let question = message("q0", "user", "Hello");
+    let reply = made_up.ask("server-a1", question.clone()).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!((pool.times_asked(), pool.kept()), (0, 0));
+
+    let last = desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
+    let (feed, script) = Feed::new();
+    pool.will(script);
+    feed.says("Three");
+    let mut answer = desktop
+        .start(&last, message("q3", "user", "Question q3"))
+        .await;
+    answer.until("Three").await;
+    pool.has_stored("Three").await;
+    let kept = pool.kept();
+    let chat = "/backend-api/conversation/chat-1";
+    for (method, path) in [
+        ("GET", chat.to_string()),
+        ("GET", format!("{chat}/stream_status")),
+        ("GET", format!("{chat}/messages/q2/existence")),
+        ("DELETE", chat.to_string()),
+    ] {
+        let reply = made_up.read(method, &path, None).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    assert_eq!(made_up.stop().await.status, StatusCode::UNAUTHORIZED);
+    let reply = made_up.ask(&last, question).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!((pool.times_asked(), pool.kept()), (2, kept));
+    assert_eq!(desktop.status().await, "IS_STREAMING");
+}
+
 // ---- Answers that do not run straight to their end ----
+
+#[tokio::test]
+async fn an_answer_is_there_later_even_if_desktop_left_before_it_began() {
+    let (server, pool, desktop) = set_up().await;
+    desktop.runs_out(&server).await;
+    let (accept, accepted) = oneshot::channel();
+    pool.will(Script::Later(accepted, "Two."));
+    let asking = tokio::spawn({
+        let desktop = desktop.clone();
+        let question = message("q2", "user", "Question q2");
+        async move { desktop.ask("server-a1", question).await }
+    });
+    while pool.times_asked() == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    asking.abort();
+    assert!(asking.await.is_err());
+    accept.send(()).unwrap();
+    desktop.finished().await;
+    assert_eq!(desktop.shown().await, after_start(&["Question q2", "Two."]));
+}
+
+#[tokio::test]
+async fn a_stop_counts_even_before_anybody_was_asked() {
+    for is_out in [true, false] {
+        let (server, pool, desktop) = set_up().await;
+        desktop.runs_out(&server).await;
+        let last = desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
+        if !is_out {
+            desktop.has_quota_again(&server).await;
+        }
+        server.is_slow_to_read.store(true, Ordering::SeqCst);
+        let is_read = "GET /backend-api/conversation/chat-1".to_string();
+        let times_read = || {
+            let seen = server.seen.lock().unwrap();
+            seen.iter().filter(|request| **request == is_read).count()
+        };
+        let before = times_read();
+        let asking = tokio::spawn({
+            let desktop = desktop.clone();
+            let question = message("q3", "user", "Question q3");
+            async move { desktop.ask(&last, question).await }
+        });
+        while times_read() == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let stopping = tokio::spawn({
+            let desktop = desktop.clone();
+            async move { desktop.stop().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        server.is_slow_to_read.store(false, Ordering::SeqCst);
+        assert_eq!(stopping.await.unwrap().status, StatusCode::OK);
+        assert_eq!(asking.await.unwrap().text(), "data: [DONE]\n\n");
+        assert_eq!((pool.times_asked(), server.sends().len()), (1, 0));
+        let mut expected = after_start(&["Question q2", "Two."]);
+        if is_out {
+            expected.push("Question q3".into());
+        }
+        assert_eq!(desktop.shown().await, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_stop_is_for_chatgpt_after_a_send_only_it_can_take() {
+    let (server, pool, desktop) = set_up().await;
+    desktop.runs_out(&server).await;
+    let last = desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
+    let mut body = ask_body(&last, message("q3", "user", "Hello"));
+    body["action"] = json!("continue");
+    desktop.send(body).await;
+    desktop.stop().await;
+    let seen = server.seen.lock().unwrap();
+    assert_eq!(seen.last().unwrap(), "POST /backend-api/stop_conversation");
+}
 
 #[tokio::test]
 async fn an_answer_goes_on_when_desktop_closes_the_stream() {
@@ -2303,7 +2510,6 @@ async fn a_stop_is_for_chatgpt_once_it_answers_again() {
 }
 
 #[tokio::test]
-#[ignore = "bug: the relay takes the stop for its own last answer until ChatGPT's has begun"]
 async fn a_stop_is_for_chatgpt_as_soon_as_it_has_the_question() {
     let (server, pool, desktop) = set_up().await;
     desktop.runs_out(&server).await;
@@ -2358,14 +2564,22 @@ async fn deleting_a_chat_forgets_its_local_turns_unless_it_fails() {
 }
 
 #[tokio::test]
-#[ignore = "bug: the local turns of a chat deleted on another device are kept"]
 async fn a_chat_deleted_on_another_device_is_forgotten_here_too() {
-    let (server, pool, desktop) = set_up().await;
-    desktop.runs_out(&server).await;
-    desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
-    server.is_deleted.store(true, Ordering::SeqCst);
-    assert_eq!(desktop.page().await.status, StatusCode::NOT_FOUND);
-    assert_eq!(pool.kept(), 0);
+    for request in ["page", "tree", "delete", "send"] {
+        let (server, pool, desktop) = set_up().await;
+        desktop.runs_out(&server).await;
+        let last = desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
+        server.is_deleted.store(true, Ordering::SeqCst);
+        let chat = "/backend-api/conversation/chat-1";
+        let reply = match request {
+            "page" => desktop.page().await,
+            "tree" => desktop.read("GET", chat, None).await,
+            "delete" => desktop.read("DELETE", chat, None).await,
+            _ => desktop.ask(&last, message("q3", "user", "Hello")).await,
+        };
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{request}");
+        assert_eq!(pool.kept(), 0, "{request}");
+    }
 }
 
 /// Width and height of a picture that can be opened.
@@ -2598,7 +2812,12 @@ async fn a_text_file_is_read_and_a_pdf_waits_for_chatgpt() {
 
 #[tokio::test]
 async fn clocks_that_differ_do_not_move_or_hide_turns() {
-    for (ahead, forgets) in [(600.0, false), (-600.0, false), (-600.0, true)] {
+    for (ahead, forgets) in [
+        (600.0, false),
+        (600.0, true),
+        (-600.0, false),
+        (-600.0, true),
+    ] {
         let (server, pool) = (ChatGpt::with_clock(ahead), Pool::ready());
         let desktop = Desktop::signed_in(&server, &pool).await;
         server.forgets_history.store(forgets, Ordering::SeqCst);
@@ -2619,45 +2838,36 @@ async fn clocks_that_differ_do_not_move_or_hide_turns() {
 }
 
 #[tokio::test]
-#[ignore = "bug: with this computer's clock behind, turns ChatGPT ignored drop out of the chat"]
-async fn turns_chatgpt_ignored_stay_even_if_this_computers_clock_is_behind() {
-    let (server, pool) = (ChatGpt::with_clock(600.0), Pool::ready());
-    let desktop = Desktop::signed_in(&server, &pool).await;
-    server.forgets_history.store(true, Ordering::SeqCst);
-    desktop.runs_out(&server).await;
-    let last = desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
-    desktop.has_quota_again(&server).await;
-    desktop.ask_chatgpt(&last, "q3").await;
-    let expected = after_start(&["Question q2", "Two.", "Question q3", "ChatGPT says hello."]);
-    assert_eq!(desktop.shown().await, expected);
-}
+async fn clocks_that_differ_do_not_matter_to_other_answers_and_other_devices() {
+    for ahead in [600.0, -600.0] {
+        let (server, pool) = (ChatGpt::with_clock(ahead), Pool::ready());
+        let desktop = Desktop::signed_in(&server, &pool).await;
+        desktop.runs_out(&server).await;
+        pool.will(Script::Says("Better."));
+        desktop.again("server-q1").await;
+        let better = ["My cat is called Mochi.", "Better."].map(String::from);
+        assert_eq!(desktop.shown().await, better, "{ahead}");
 
-/// The chat after an edit whose answer broke off.
-async fn shown_after_an_unanswered_edit(clock_ahead: f64) -> Vec<String> {
-    let (server, pool) = (ChatGpt::with_clock(clock_ahead), Pool::ready());
-    let desktop = Desktop::signed_in(&server, &pool).await;
-    desktop.runs_out(&server).await;
-    pool.will(Script::BreaksOff);
-    let edited = message("q1b", "user", "Question q1b");
-    desktop.ask("root", edited).await;
-    desktop.shown().await
-}
-
-#[tokio::test]
-async fn an_edited_question_without_an_answer_stands_alone() {
-    for ahead in [0.0, -600.0] {
-        assert_eq!(
-            shown_after_an_unanswered_edit(ahead).await,
-            ["Question q1b"]
-        );
+        let (server, pool) = (ChatGpt::with_clock(ahead), Pool::ready());
+        let desktop = Desktop::signed_in(&server, &pool).await;
+        desktop.runs_out(&server).await;
+        desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
+        server.has("server-a1", message("phone-q", "user", "From the phone"));
+        server.has("phone-q", message("phone-a", "assistant", "Hello, phone."));
+        let expected = after_start(&["Question q2", "Two.", "From the phone", "Hello, phone."]);
+        assert_eq!(desktop.shown().await, expected, "{ahead}");
     }
 }
 
 #[tokio::test]
-#[ignore = "bug: with this computer's clock behind, the old branch follows an unanswered edit"]
-async fn an_edited_question_stands_alone_even_if_this_computers_clock_is_behind() {
-    assert_eq!(
-        shown_after_an_unanswered_edit(600.0).await,
-        ["Question q1b"]
-    );
+async fn an_edited_question_without_an_answer_stands_alone() {
+    for ahead in [0.0, 600.0, -600.0] {
+        let (server, pool) = (ChatGpt::with_clock(ahead), Pool::ready());
+        let desktop = Desktop::signed_in(&server, &pool).await;
+        desktop.runs_out(&server).await;
+        pool.will(Script::BreaksOff);
+        let edited = message("q1b", "user", "Question q1b");
+        desktop.ask("root", edited).await;
+        assert_eq!(desktop.shown().await, ["Question q1b"], "{ahead}");
+    }
 }

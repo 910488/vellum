@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use vellum_proxy_runtime::desktop_chat::types::{ChatTurnStore, LocalMessage};
 
 pub const FILE_NAME: &str = "chat-fallback.sqlite3";
+/// Where a file goes whose key is gone. Only the last one is kept.
+const UNREADABLE_FILE_NAME: &str = "chat-fallback.unreadable.sqlite3";
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Nobody opened or continued the chat for this long: its messages go.
@@ -70,15 +72,33 @@ impl ChatFallbackStore {
         let mut open = self.open.lock();
         let mut database = match open.take() {
             Some(database) => database,
-            None => {
-                let cipher = (self.load_cipher)(&self.root).map_err(|error| error.to_string())?;
-                Database::open(&self.root.join(FILE_NAME), cipher)?
-            }
+            None => self.open()?,
         };
         let result = work(&mut database)?;
         database.clean_up_when_due();
         *open = Some(database);
         Ok(result)
+    }
+
+    /// Messages sealed with a key that is gone can never be read again, but
+    /// without this they would keep every later one from being stored.
+    fn open(&self) -> Stored<Database> {
+        // The key may only be out of reach for now, so this failure must not
+        // touch the file.
+        let cipher = (self.load_cipher)(&self.root).map_err(|error| error.to_string())?;
+        let path = self.root.join(FILE_NAME);
+        let database = Database::open(&path, cipher)?;
+        if database.has_its_first_key()? {
+            return Ok(database);
+        }
+        let cipher = database.close()?;
+        set_aside(&path, &self.root.join(UNREADABLE_FILE_NAME))
+            .map_err(|error| format!("chat fallback storage: {error}"))?;
+        log::warn!(
+            "[ChatFallback] the kept chat messages were sealed with another key; \
+             moved them to {UNREADABLE_FILE_NAME} and started over"
+        );
+        Database::open(&path, cipher)
     }
 
     /// Like [`Self::write`], but `None` when nothing was ever kept.
@@ -138,21 +158,31 @@ impl Database {
             cipher,
             uses: 0,
         };
-        database.check_key()?;
+        database
+            .connection
+            .execute(
+                "INSERT OR IGNORE INTO chat_store (name, value) VALUES ('key', ?1)",
+                [database.key_check()?],
+            )
+            .map_err(storage)?;
         Ok(database)
+    }
+
+    fn close(self) -> Stored<JournalCipher> {
+        self.connection
+            .close()
+            .map_err(|(_, error)| storage(error))?;
+        Ok(self.cipher)
+    }
+
+    fn key_check(&self) -> Stored<String> {
+        self.fingerprint(&["key check"])
     }
 
     /// Rows are found by keyed fingerprints. Under another key nothing would
     /// match, and kept messages would look like none.
-    fn check_key(&self) -> Stored<()> {
-        let current = self.fingerprint(&["key check"])?;
-        self.connection
-            .execute(
-                "INSERT OR IGNORE INTO chat_store (name, value) VALUES ('key', ?1)",
-                [&current],
-            )
-            .map_err(storage)?;
-        let original: String = self
+    fn has_its_first_key(&self) -> Stored<bool> {
+        let first: String = self
             .connection
             .query_row(
                 "SELECT value FROM chat_store WHERE name = 'key'",
@@ -160,10 +190,7 @@ impl Database {
                 |row| row.get(0),
             )
             .map_err(storage)?;
-        if original != current {
-            return Err("the kept chat messages were sealed with another key".into());
-        }
-        Ok(())
+        Ok(first == self.key_check()?)
     }
 
     fn load(&mut self, owner: &str, conversation_id: &str) -> Stored<Vec<LocalMessage>> {
@@ -393,6 +420,23 @@ fn storage(error: rusqlite::Error) -> String {
     format!("chat fallback storage: {error}")
 }
 
+/// Moves a closed database. SQLite removes the two extra files on closing
+/// unless another program still has it open; then they belong with it.
+fn set_aside(path: &Path, aside: &Path) -> std::io::Result<()> {
+    for suffix in ["-wal", "-shm", ""] {
+        let with_suffix = |path: &Path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        match std::fs::rename(with_suffix(path), with_suffix(aside)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -403,7 +447,7 @@ mod tests {
     use crate::error::AppError;
     use serde_json::{json, Value};
     use tempfile::TempDir;
-    use vellum_proxy_runtime::desktop_chat::types::LocalMessageState;
+    use vellum_proxy_runtime::desktop_chat::types::{LocalMessageState, Standing};
 
     const OWNER: &str = "owner-a";
     const CHAT: &str = "conversation-a";
@@ -431,7 +475,9 @@ mod tests {
             }),
             state: LocalMessageState::Complete,
             write_attempts: 0,
-            replaced: false,
+            sent: false,
+            standing: Standing::Current,
+            beside: Vec::new(),
         }
     }
 
@@ -657,16 +703,39 @@ mod tests {
     }
 
     #[test]
-    fn another_key_is_an_error_and_not_an_empty_chat() {
+    fn a_lost_key_does_not_keep_later_messages_from_being_stored() {
         let dir = tempfile::tempdir().unwrap();
         save(&store(&dir), CHAT, &["message-1"]);
         let rekeyed = ChatFallbackStore::with_cipher(dir.path().into(), |_| key(0x43));
-        let error = rekeyed.load(OWNER, CHAT).unwrap_err();
-        assert!(error.contains("another key"), "{error}");
-        assert!(rekeyed
-            .save(OWNER, &message(CHAT, "message-2", "text"))
-            .is_err());
-        assert_eq!(ids(&store(&dir), CHAT), ["message-1"]);
+        assert!(ids(&rekeyed, CHAT).is_empty());
+        save(&rekeyed, CHAT, &["message-2"]);
+        assert_eq!(ids(&rekeyed, CHAT), ["message-2"]);
+        drop(rekeyed);
+        let reopened = ChatFallbackStore::with_cipher(dir.path().into(), |_| key(0x43));
+        assert_eq!(ids(&reopened, CHAT), ["message-2"]);
+    }
+
+    #[test]
+    fn messages_whose_key_was_lost_are_set_aside_and_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        save(&store(&dir), CHAT, &["message-1"]);
+        let rekeyed = ChatFallbackStore::with_cipher(dir.path().into(), |_| key(0x43));
+        save(&rekeyed, CHAT, &["message-2"]);
+        drop(rekeyed);
+
+        // Somebody who gets the old key back can put the file back too.
+        let restored = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            dir.path().join(UNREADABLE_FILE_NAME),
+            restored.path().join(FILE_NAME),
+        )
+        .unwrap();
+        assert_eq!(ids(&store(&restored), CHAT), ["message-1"]);
+
+        // A second loss replaces the file of the first.
+        let again = ChatFallbackStore::with_cipher(dir.path().into(), |_| key(0x44));
+        save(&again, CHAT, &["message-3"]);
+        assert_eq!(ids(&again, CHAT), ["message-3"]);
     }
 
     #[test]
@@ -682,6 +751,7 @@ mod tests {
             key(0x42)
         });
         assert_eq!(store.load(OWNER, CHAT).unwrap_err(), "the key is locked");
+        assert!(!dir.path().join(UNREADABLE_FILE_NAME).exists());
         std::fs::remove_file(lock).unwrap();
         assert_eq!(ids(&store, CHAT), ["message-1"]);
     }

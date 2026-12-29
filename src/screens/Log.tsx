@@ -637,7 +637,7 @@ export function Log({
                     ? (subagentByParent.byHash.get(entry.requestIdHash) ?? [])
                     : []);
                 const childCount = children.length;
-                const answeredChat = entry.reviewReason === "chat_fallback";
+                const isChatFallback = entry.reviewReason === "chat_fallback";
                 return (
                   <div className="req" role="row" key={entry.id} id={`req-${entry.id}`}>
                     <span className="req__time" role="cell">{clock(entry.createdAt)}</span>
@@ -658,7 +658,7 @@ export function Log({
                     >
                       {entry.status}
                     </span>
-                    {entry.error || entry.streamQuality || answeredChat ||
+                    {entry.error || entry.streamQuality || isChatFallback ||
                     entry.connectionId ||
                     entry.controlAccountHash ||
                     entry.executionAccountHash ||
@@ -667,8 +667,11 @@ export function Log({
                          偶爾才需要的短資訊，擠在同一個 flex 群組裡跟主要欄位共用
                          這一行，擠不下才換行；不再每一項各自另起一整行。 */
                       <div className="req__extra" role="cell">
-                        {answeredChat ? (
-                          <span className="req__meta" title={t("log.requests.chatFallbackTitle")}>
+                        {isChatFallback ? (
+                          <span
+                            className="req__meta"
+                            title={t(bad ? "log.requests.chatFallbackAskedTitle" : "log.requests.chatFallbackTitle")}
+                          >
                             {t("log.requests.chatFallback")}
                           </span>
                         ) : null}
