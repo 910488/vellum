@@ -12,15 +12,19 @@
 //! Only ordinary chats that already exist on the server take part: Work chats,
 //! projects, custom GPTs, temporary chats and brand-new chats pass through.
 //!
-//! The modules below are pure conversions; [`relay`] is the only one that
-//! holds state and talks to the network.
+//! [`relay`] makes the decisions, with [`answer`], [`turns`] and [`quota`] to
+//! run an answer and remember where things stand. The rest are conversions
+//! without state.
 
+pub mod answer;
 pub mod files;
 pub mod limits;
 pub mod model;
 pub mod overlay;
 pub mod prompt;
+pub mod quota;
 pub mod relay;
 pub mod send;
 pub mod stream;
+pub mod turns;
 pub mod types;

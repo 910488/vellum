@@ -47,6 +47,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::TcpListener;
 
+use crate::desktop_chat::relay::{ChatRelay, DesktopRequest};
+use crate::desktop_chat::types::ChatFallbackHost;
+
 /// The only loopback ports Desktop will send its login to over `https:`, in
 /// preference order. macOS refuses port 443 to an unprivileged process.
 pub const DESKTOP_RELAY_PORTS: [u16; 2] = [443, 8000];
@@ -247,6 +250,8 @@ pub struct DesktopBackendRelay {
     /// Logs the first account check given a stand-in plan only; Desktop
     /// checks again on every focus.
     stood_in_plan: Arc<std::sync::atomic::AtomicBool>,
+    /// Continues chats on another account while the signed-in one is out.
+    chat: Option<Arc<ChatRelay>>,
 }
 
 impl DesktopBackendRelay {
@@ -266,7 +271,17 @@ impl DesktopBackendRelay {
                 .unwrap_or_default(),
             declined_push: Arc::default(),
             stood_in_plan: Arc::default(),
+            chat: None,
         }
+    }
+
+    pub fn with_chat_fallback(mut self, host: Arc<dyn ChatFallbackHost>) -> Self {
+        self.chat = Some(Arc::new(ChatRelay::new(
+            host,
+            self.client.clone(),
+            self.backend.clone(),
+        )));
+        self
     }
 }
 
@@ -354,18 +369,30 @@ async fn relay_backend(
                 .into_response()
         }
     };
-    let usage = usage_shape(&path);
-    let account_check = is_account_check(&path);
-    let mut headers = forwardable_headers(&parts.headers);
+    let request = DesktopRequest {
+        method: parts.method,
+        path,
+        url,
+        headers: parts.headers,
+        body,
+    };
+    if let Some(chat) = &relay.chat {
+        if let Some(response) = chat.answer(&request).await {
+            return response;
+        }
+    }
+    let usage = usage_shape(&request.path);
+    let account_check = is_account_check(&request.path);
+    let mut headers = forwardable_headers(&request.headers);
     if usage.is_some() || account_check {
         // The body is rewritten, so it has to arrive uncompressed.
         headers.remove(axum::http::header::ACCEPT_ENCODING);
     }
     let upstream = relay
         .client
-        .request(parts.method, url)
+        .request(request.method, request.url)
         .headers(headers)
-        .body(body)
+        .body(request.body)
         .send()
         .await;
     let upstream = match upstream {
@@ -373,7 +400,14 @@ async fn relay_backend(
         Err(error) => return bad_gateway(&error),
     };
     match usage {
-        Some(shape) if upstream.status().is_success() => unlimited_usage(upstream, shape).await,
+        Some(shape) if upstream.status().is_success() => {
+            unlimited_usage(upstream, shape, |usage| {
+                if let Some(chat) = &relay.chat {
+                    chat.note_usage(&request.headers, usage);
+                }
+            })
+            .await
+        }
         None if account_check && upstream.status().is_success() => {
             if !relay
                 .stood_in_plan
@@ -513,7 +547,7 @@ async fn pump_websocket(
     }
 }
 
-fn bad_gateway(error: &reqwest::Error) -> Response {
+pub(crate) fn bad_gateway(error: &reqwest::Error) -> Response {
     log::warn!("[DesktopBackend] upstream request failed: {error}");
     (
         StatusCode::BAD_GATEWAY,
@@ -537,7 +571,7 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
-fn forwardable_headers(inbound: &HeaderMap) -> reqwest::header::HeaderMap {
+pub(crate) fn forwardable_headers(inbound: &HeaderMap) -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     for (name, value) in inbound {
         if is_hop_by_hop(name)
@@ -552,7 +586,10 @@ fn forwardable_headers(inbound: &HeaderMap) -> reqwest::header::HeaderMap {
     headers
 }
 
-fn response_headers(upstream: &reqwest::header::HeaderMap, drop_body_framing: bool) -> HeaderMap {
+pub(crate) fn response_headers(
+    upstream: &reqwest::header::HeaderMap,
+    drop_body_framing: bool,
+) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (name, value) in upstream {
         if is_hop_by_hop(name)
@@ -567,7 +604,7 @@ fn response_headers(upstream: &reqwest::header::HeaderMap, drop_body_framing: bo
     headers
 }
 
-fn passthrough(upstream: reqwest::Response) -> Response {
+pub(crate) fn passthrough(upstream: reqwest::Response) -> Response {
     let status = upstream.status();
     let headers = response_headers(upstream.headers(), false);
     let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
@@ -576,12 +613,17 @@ fn passthrough(upstream: reqwest::Response) -> Response {
     response
 }
 
-async fn unlimited_usage(upstream: reqwest::Response, shape: UsageShape) -> Response {
+/// `note` sees a polled usage answer as ChatGPT sent it.
+async fn unlimited_usage(
+    upstream: reqwest::Response,
+    shape: UsageShape,
+    note: impl FnOnce(&Value),
+) -> Response {
     let status = upstream.status();
     let headers = response_headers(upstream.headers(), true);
     let body = match shape {
         UsageShape::Json => match upstream.bytes().await {
-            Ok(bytes) => Body::from(rewrite_usage_json(&bytes)),
+            Ok(bytes) => Body::from(rewrite_usage_json(&bytes, note)),
             Err(error) => return bad_gateway(&error),
         },
         UsageShape::EventStream => Body::from_stream(rewrite_event_stream(upstream.bytes_stream())),
@@ -652,9 +694,10 @@ fn stand_in_plan(plan: &str) -> Option<&'static str> {
     })
 }
 
-fn rewrite_usage_json(bytes: &[u8]) -> Bytes {
+fn rewrite_usage_json(bytes: &[u8], note: impl FnOnce(&Value)) -> Bytes {
     match serde_json::from_slice::<Value>(bytes) {
         Ok(mut value) => {
+            note(&value);
             mark_unlimited(&mut value);
             Bytes::from(serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec()))
         }
