@@ -498,6 +498,11 @@ mod tests {
             .unwrap();
         }
         fs::write(data.join("history.sqlite3"), b"conversation secret").unwrap();
+        fs::write(
+            data.join(crate::chat_fallback::FILE_NAME),
+            b"conversation secret",
+        )
+        .unwrap();
         fs::write(data.join("settings.json"), b"api key secret").unwrap();
 
         let archive = export(
@@ -536,6 +541,9 @@ mod tests {
             .any(|name| name == "data/diagnostic-events.jsonl"));
         assert!(names.iter().any(|name| name == "manifest.json"));
         assert!(!names.iter().any(|name| name.contains("history.sqlite3")));
+        assert!(!names
+            .iter()
+            .any(|name| name.contains(crate::chat_fallback::FILE_NAME)));
         assert!(!names.iter().any(|name| name.contains("settings.json")));
 
         let log_name = names
@@ -577,5 +585,7 @@ mod tests {
         assert!(is_log_file(Path::new("vellum.log.1")));
         assert!(!is_log_file(Path::new("settings.json")));
         assert!(!is_log_file(Path::new("usage.sqlite3")));
+        assert!(!is_log_file(Path::new("chat-fallback.sqlite3")));
+        assert!(!is_log_file(Path::new("chat-fallback.sqlite3-wal")));
     }
 }

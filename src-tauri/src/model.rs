@@ -855,6 +855,10 @@ pub struct RequestLogEntry {
     pub control_account_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_account_hash: Option<String>,
+    /// Why Vellum itself sent this request, such as `chat_fallback`; `None`
+    /// for one it passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
