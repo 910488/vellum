@@ -30,7 +30,8 @@ pub struct UsageRecord {
     pub duration_ms: u64,
     pub first_byte_ms: Option<u64>,
     /// Why Vellum itself issued this exchange: `"compaction"` for a context
-    /// compaction call, otherwise `None`.
+    /// compaction call, `"chat_fallback"` for a ChatGPT chat question answered
+    /// by the pool, otherwise `None`.
     pub review_reason: Option<String>,
     /// Correlates with the request that produced this record (E-2 already
     /// surfaces it; this persists it).
@@ -40,7 +41,8 @@ pub struct UsageRecord {
     /// bridge assigns one (D3).
     #[serde(default)]
     pub connection_id: Option<String>,
-    /// Redacted conversation identity (`sha256:` prefix), never the raw id.
+    /// Redacted conversation identity (`sha256:` prefix, or `chat:` for a
+    /// ChatGPT chat), never the raw id.
     #[serde(default)]
     pub conversation_identity: Option<String>,
     /// First parseable upstream event (SSE or application WS frame).

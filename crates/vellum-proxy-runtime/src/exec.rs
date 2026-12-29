@@ -100,6 +100,8 @@ use crate::transport::{
 };
 use crate::usage::{usage_details_from_response, MemoryUsageStore, UsageRecord, UsageStore};
 
+mod chat;
+
 /// Third-party non-streaming calls are single buffered exchanges; bound the
 /// wait so a wedged provider cannot pin a worker forever. Official native
 /// HTTP has no overall duration cap.
@@ -2986,15 +2988,6 @@ impl ProxyRuntime {
             // never returned.
             other => other,
         }
-    }
-
-    /// Answers a ChatGPT chat question with an account of the pool other than
-    /// the signed-in one ([`crate::desktop_chat`]).
-    pub async fn answer_chat(
-        &self,
-        _request: crate::desktop_chat::types::PoolRequest,
-    ) -> Result<crate::desktop_chat::types::PoolAnswer, crate::desktop_chat::types::PoolError> {
-        Err(crate::desktop_chat::types::PoolError::NoOtherAccount)
     }
 
     fn begin_lifecycle(&self) -> Result<RequestGuard, RuntimeError> {
