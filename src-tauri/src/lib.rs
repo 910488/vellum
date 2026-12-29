@@ -6,6 +6,7 @@ pub mod adapter;
 pub mod boot;
 pub mod budget;
 pub mod catalog;
+pub mod chat_fallback;
 pub mod claude_code;
 pub mod codex;
 mod codex_desktop_state;
@@ -323,6 +324,8 @@ pub fn run() {
             commands::get_codex_oauth_status,
             commands::get_codex_quota_pool,
             commands::set_codex_quota_pool,
+            commands::get_chat_fallback_settings,
+            commands::set_chat_fallback_settings,
             commands::start_codex_oauth_login,
             commands::poll_codex_oauth_login,
             commands::set_default_codex_oauth_account,

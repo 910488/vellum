@@ -64,6 +64,10 @@ pub enum OfficialAuthDecision {
 #[derive(Debug, Clone, Default)]
 pub struct OfficialRoutingContext {
     pub socket_affinity: Option<crate::request::OfficialSocketAffinity>,
+    /// See [`crate::request::RequestMetadata::excluded_accounts`]. Holds for
+    /// every selection made with this context, the one after a quota failure
+    /// and the manual fallback included.
+    pub excluded_accounts: Vec<String>,
     pub session_key: Option<String>,
     pub context_window_key: Option<String>,
     pub request_id: String,
@@ -134,6 +138,7 @@ impl OfficialRoutingContext {
             ));
         Self {
             socket_affinity: request.metadata.official_socket_affinity.clone(),
+            excluded_accounts: request.metadata.excluded_accounts.clone(),
             session_key,
             context_window_key,
             request_id: request.metadata.request_id.clone(),
@@ -146,6 +151,15 @@ impl OfficialRoutingContext {
             ),
             context_window: route.context_window,
         }
+    }
+
+    /// Whether this request must not run on `account_id`, the key the pool
+    /// holds the account under.
+    pub fn excludes(&self, account_id: &str) -> bool {
+        !self.excluded_accounts.is_empty()
+            && self.excluded_accounts.contains(
+                &crate::request::OfficialSocketAffinity::hash_account(account_id),
+            )
     }
 }
 
@@ -174,6 +188,14 @@ pub trait OfficialAuthProvider: Send + Sync {
         _context: &OfficialRoutingContext,
     ) -> Result<OfficialAuthDecision, String> {
         self.authorize(route_id).await
+    }
+
+    /// Asked after `authorize_with_context` found no account: when every
+    /// account the context leaves open is out of quota, the time the first of
+    /// them is refilled, in Unix milliseconds. `None` when something else kept
+    /// them from being used.
+    async fn exhausted_until(&self, _context: &OfficialRoutingContext) -> Option<u64> {
+        None
     }
 
     /// Called after the provider rejects a `Managed` token (401/expired).
@@ -710,6 +732,26 @@ mod tests {
             .refresh_after_rejection("route-1", &rejected)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_request_excludes_only_the_accounts_it_names() {
+        let context = OfficialRoutingContext {
+            excluded_accounts: vec![crate::request::OfficialSocketAffinity::hash_account(
+                "avoided",
+            )],
+            ..Default::default()
+        };
+        assert!(context.excludes("avoided"));
+        assert!(!context.excludes("another"));
+        assert!(!OfficialRoutingContext::default().excludes("avoided"));
+        assert_eq!(
+            NativeCodexOfficialAuthProvider
+                .exhausted_until(&context)
+                .await,
+            None,
+            "a provider without a pool has nothing to report"
+        );
     }
 
     #[tokio::test]

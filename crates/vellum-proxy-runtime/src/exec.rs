@@ -100,6 +100,8 @@ use crate::transport::{
 };
 use crate::usage::{usage_details_from_response, MemoryUsageStore, UsageRecord, UsageStore};
 
+mod chat;
+
 /// Third-party non-streaming calls are single buffered exchanges; bound the
 /// wait so a wedged provider cannot pin a worker forever. Official native
 /// HTTP has no overall duration cap.

@@ -17,6 +17,7 @@ const apiMocks = vi.hoisted(() => ({
   getCodexOAuthStatus: vi.fn(),
   getCodexQuotaPool: vi.fn(),
   setCodexQuotaPool: vi.fn(),
+  getChatFallbackSettings: vi.fn(),
   getCodexOAuthAccountQuota: vi.fn(),
   getCodexOAuthResetCredits: vi.fn(),
   getGrokAccountStatus: vi.fn(),
@@ -164,6 +165,7 @@ describe("Models screen Effort probe status", () => {
       members: [],
       activeAccountId: null,
     });
+    apiMocks.getChatFallbackSettings.mockResolvedValue({ enabled: false });
     apiMocks.getGrokAccountStatus.mockResolvedValue({
       authenticated: false,
       defaultAccountId: null,

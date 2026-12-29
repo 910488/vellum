@@ -1300,7 +1300,7 @@ impl UsageStore {
                         first_reasoning_delta_ms, COALESCE(output_delta_count, 0),
                         COALESCE(reasoning_delta_count, 0),
                         request_id, control_account_hash, execution_account_hash,
-                        error_category, retry_after
+                        error_category, retry_after, review_reason
                  FROM request_usage
                  WHERE (?1 = 0 OR status >= 400)
                    AND (?2 = '' OR route_id = ?2)
@@ -1336,6 +1336,7 @@ impl UsageStore {
                     execution_account_hash: row.get(20)?,
                     error_category: row.get(21)?,
                     retry_after: row.get(22)?,
+                    review_reason: row.get(23)?,
                 })
             })
             .map_err(|error| AppError::Message(format!("讀取請求紀錄失敗：{error}")))?
@@ -3139,6 +3140,29 @@ mod tests {
             log.entries[0].error.as_deref(),
             Some("private raw diagnostic")
         );
+    }
+
+    #[test]
+    fn request_log_says_which_rows_answered_a_chat_for_another_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::open(temp.path().join("usage.sqlite3")).unwrap();
+        for review_reason in [Some("chat_fallback"), None] {
+            store
+                .record(&UsageRecord {
+                    route_id: "official".into(),
+                    provider: "Official".into(),
+                    model: "fixture".into(),
+                    status: 200,
+                    review_reason: review_reason.map(str::to_owned),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let log = store.request_log(10).unwrap();
+        let rows = serde_json::to_value(&log.entries).unwrap();
+        // Newest first; a row without a reason leaves the field out.
+        assert_eq!(rows[0].get("reviewReason"), None);
+        assert_eq!(rows[1]["reviewReason"], "chat_fallback");
     }
 
     fn spawn_requested_fixture(

@@ -785,6 +785,82 @@ impl CodexOAuthManager {
         self.routing_auth(context, false).await
     }
 
+    /// Whether a pool member other than `credential_id` could take a chat
+    /// question now, judged from readings already at hand.
+    pub async fn has_other_chat_account(&self, credential_id: &str) -> bool {
+        let settings = self.quota_pool.read().await.clone();
+        if !settings.enabled {
+            return false;
+        }
+        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        for member in settings
+            .members
+            .iter()
+            .filter(|member| member.in_pool && !member.paused)
+            .filter(|member| member.account_id != credential_id)
+            .filter(|member| self.exhausted_mark(&member.account_id, now).is_none())
+        {
+            if self
+                .looks_ready_for_chat(&member.account_id, credential_id, now)
+                .await
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn looks_ready_for_chat(&self, account_id: &str, signed_in: &str, now: u64) -> bool {
+        let Ok(workspace) = self.workspace_id_for(account_id).await else {
+            return false;
+        };
+        let cached = self.access_tokens.read().await.get(account_id).cloned();
+        let has_login = cached.as_ref().is_some_and(|token| !token.expiring_soon())
+            || matches!(
+                crate::credentials::load(&self.root, &credential_key(account_id)),
+                Ok(Some(_))
+            );
+        if !has_login {
+            return false;
+        }
+        let Some(token) = cached.map(|cached| cached.access_token) else {
+            return true;
+        };
+        // An account saved by an early version is kept under its workspace id,
+        // so only its token tells that it is the signed-in one.
+        if vellum_proxy_runtime::chatgpt_identity_from_jwt(&token)
+            .is_some_and(|identity| identity.credential_id == signed_in)
+        {
+            return false;
+        }
+        crate::codex_quota::cached_snapshot(&token, &workspace)
+            .await
+            .is_none_or(|windows| !window_is_reached(&windows, now))
+    }
+
+    /// When every pool member `context` leaves open is marked out of quota,
+    /// the time the first of them is refilled.
+    pub async fn pool_exhausted_until(
+        &self,
+        context: &vellum_proxy_runtime::official_auth::OfficialRoutingContext,
+    ) -> Option<u64> {
+        let settings = self.quota_pool.read().await.clone();
+        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        open_pool_members(&settings, context)
+            .map(|member| self.exhausted_mark(&member.account_id, now))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .min()
+    }
+
+    fn exhausted_mark(&self, account_id: &str, now: u64) -> Option<u64> {
+        self.exhausted_pool_accounts
+            .lock()
+            .get(&pool_account_hash(account_id))
+            .copied()
+            .filter(|until| *until > now)
+    }
+
     pub async fn retry_pool_after_quota(
         &self,
         account_hash: &str,
@@ -960,7 +1036,9 @@ impl CodexOAuthManager {
             }
         }
         if !settings.enabled || !settings.members.iter().any(|member| member.in_pool) {
-            if require_fit {
+            // Without a pool there is only the account chosen by hand. A
+            // request that names accounts to avoid has no use for that one.
+            if require_fit || !context.excluded_accounts.is_empty() {
                 return Ok(None);
             }
             log::info!(
@@ -1078,6 +1156,20 @@ impl CodexOAuthManager {
                 continue;
             }
             rank += 1;
+            if context.excludes(&member.account_id) {
+                log_pool_candidate(
+                    &mut diagnostic_candidates,
+                    selection_id,
+                    "skip",
+                    &member.account_id,
+                    rank,
+                    "excluded_by_request",
+                );
+                if settings.strategy == QuotaPoolStrategy::Balanced && !member.paused {
+                    let _ = balanced_reads.next();
+                }
+                continue;
+            }
             if self
                 .exhausted_pool_accounts
                 .lock()
@@ -1454,6 +1546,9 @@ impl CodexOAuthManager {
         // pool, but do not override an explicit pause on a pooled member.
         let manual = self.resolve_default().await;
         let manual_paused = manual.as_ref().is_some_and(|account_id| {
+            if context.excludes(account_id) {
+                return true;
+            }
             if self
                 .exhausted_pool_accounts
                 .lock()
@@ -1541,6 +1636,11 @@ impl CodexOAuthManager {
         log::info!(
             "[QuotaPool] selection={selection_id} event=exhausted reason=no_valid_credential"
         );
+        if !context.excluded_accounts.is_empty()
+            && open_pool_members(&settings, context).next().is_none()
+        {
+            return Ok(None);
+        }
         let detail = if failures.is_empty() {
             "all members are paused or have no valid credential".to_string()
         } else {
@@ -2097,6 +2197,25 @@ fn pool_decision_message(
 /// usage endpoint reports completed consumption, so treating the last sliver
 /// as spendable can select an account whose in-flight request crosses 100%.
 const FIVE_HOUR_ROUTING_RESERVE_PERCENT: f64 = 5.0;
+
+/// The members a request may run on at all, whatever their quota.
+fn open_pool_members<'a>(
+    settings: &'a QuotaPoolSettings,
+    context: &'a vellum_proxy_runtime::official_auth::OfficialRoutingContext,
+) -> impl Iterator<Item = &'a QuotaPoolMember> {
+    settings
+        .members
+        .iter()
+        .filter(|member| member.in_pool && !member.paused && !context.excludes(&member.account_id))
+}
+
+/// A reading outlives its window in the cache, so a full window counts only
+/// until it resets.
+fn window_is_reached(windows: &[crate::model::QuotaSnapshot], now: u64) -> bool {
+    windows.iter().any(|window| {
+        window.used_percent >= 100.0 && quota_reset_ms(window).is_none_or(|reset| reset > now)
+    })
+}
 
 fn quota_reset_ms(window: &crate::model::QuotaSnapshot) -> Option<u64> {
     chrono::DateTime::parse_from_rfc3339(window.reset_at.as_deref()?)
@@ -3115,6 +3234,409 @@ mod tests {
                 "a redeemed reset makes the account eligible at once"
             );
         }
+    }
+
+    /// Accounts of one workspace, in pool order, each with a live login and a
+    /// cached reading of its weekly window, so that no test asks the network.
+    /// Readings are cached per token for the whole process: use new ids.
+    async fn pool_of(
+        root: &Path,
+        strategy: QuotaPoolStrategy,
+        weekly_used: &[(&str, f64)],
+    ) -> CodexOAuthManager {
+        let manager = CodexOAuthManager::new(root.to_path_buf());
+        let mut members = Vec::new();
+        for (id, used) in weekly_used {
+            add_login(&manager, id).await;
+            crate::codex_quota::seed_test_quota(
+                &login_token(id),
+                "pool-of-workspace",
+                vec![quota_window(
+                    crate::model::QuotaPeriodUnit::Week,
+                    None,
+                    *used,
+                    None,
+                )],
+            )
+            .await;
+            members.push(QuotaPoolMember {
+                account_id: (*id).into(),
+                in_pool: true,
+                paused: false,
+                weekly_floor: 0,
+                maintain_five_hour_window: false,
+            });
+        }
+        *manager.default_account_id.write().await = weekly_used.first().map(|(id, _)| (*id).into());
+        *manager.quota_pool.write().await = QuotaPoolSettings {
+            enabled: true,
+            strategy,
+            members,
+        };
+        manager
+    }
+
+    async fn add_login(manager: &CodexOAuthManager, id: &str) {
+        manager.accounts.write().await.insert(
+            id.into(),
+            AccountMetadata {
+                account_id: id.into(),
+                chatgpt_account_id: Some("pool-of-workspace".into()),
+                workspace_name: None,
+                plan_type: Some("plus".into()),
+                email: None,
+                authenticated_at: 1,
+            },
+        );
+        manager.access_tokens.write().await.insert(
+            id.into(),
+            CachedToken {
+                access_token: login_token(id),
+                expires_at_ms: i64::MAX,
+            },
+        );
+    }
+
+    fn login_token(id: &str) -> String {
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::json!({"sub": id, "chatgpt_account_id": "pool-of-workspace"}).to_string(),
+        );
+        format!("header.{payload}.signature")
+    }
+
+    fn avoiding(ids: &[&str]) -> vellum_proxy_runtime::official_auth::OfficialRoutingContext {
+        vellum_proxy_runtime::official_auth::OfficialRoutingContext {
+            session_key: Some(format!("avoid-{}", ids.join("-"))),
+            request_id: format!("avoid-request-{}", ids.join("-")),
+            estimated_input_tokens: 1000,
+            excluded_accounts: ids
+                .iter()
+                .map(|id| vellum_proxy_runtime::request::OfficialSocketAffinity::hash_account(id))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    async fn selected(manager: &CodexOAuthManager, avoid: &[&str]) -> Option<String> {
+        manager
+            .valid_routing_auth_with_context(&avoiding(avoid))
+            .await
+            .unwrap()
+            .map(|auth| auth.credential_id)
+    }
+
+    fn in_an_hour() -> u64 {
+        chrono::Utc::now().timestamp_millis().max(0) as u64 + 3_600_000
+    }
+
+    #[tokio::test]
+    async fn an_excluded_account_is_passed_over_by_both_strategies() {
+        for (strategy, [a, b, c]) in [
+            (
+                QuotaPoolStrategy::Rank,
+                ["ex-rank-a", "ex-rank-b", "ex-rank-c"],
+            ),
+            (
+                QuotaPoolStrategy::Balanced,
+                ["ex-bal-a", "ex-bal-b", "ex-bal-c"],
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            // The middle account has nothing left. If its reading were taken
+            // for that of a neighbour, one of the picks below would change.
+            let manager = pool_of(temp.path(), strategy, &[(a, 5.0), (b, 100.0), (c, 40.0)]).await;
+            assert_eq!(selected(&manager, &[]).await.as_deref(), Some(a));
+            assert_eq!(selected(&manager, &[a]).await.as_deref(), Some(c));
+            assert_eq!(selected(&manager, &[c]).await.as_deref(), Some(a));
+            assert_eq!(
+                selected(&manager, &[a, c]).await.as_deref(),
+                Some(b),
+                "a full reading is advisory, so the last open account is tried"
+            );
+            assert_eq!(selected(&manager, &[a, b, c]).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quota_retry_does_not_return_to_an_excluded_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let [a, b, c] = ["ex-retry-a", "ex-retry-b", "ex-retry-c"];
+        let manager = pool_of(
+            temp.path(),
+            QuotaPoolStrategy::Rank,
+            &[(a, 5.0), (b, 5.0), (c, 5.0)],
+        )
+        .await;
+        let next = |context: vellum_proxy_runtime::official_auth::OfficialRoutingContext| {
+            let manager = &manager;
+            async move {
+                manager
+                    .retry_pool_after_quota(
+                        &pool_account_hash(b),
+                        Some(in_an_hour()),
+                        &context,
+                        true,
+                    )
+                    .await
+                    .unwrap()
+                    .map(|auth| auth.credential_id)
+            }
+        };
+        assert_eq!(next(avoiding(&[])).await.as_deref(), Some(a));
+        assert_eq!(next(avoiding(&[a])).await.as_deref(), Some(c));
+        assert_eq!(next(avoiding(&[a, c])).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_account_chosen_by_hand_is_not_a_fallback_when_it_is_excluded() {
+        for (strategy, [a, b, outside]) in [
+            (
+                QuotaPoolStrategy::Rank,
+                ["man-rank-a", "man-rank-b", "man-rank-out"],
+            ),
+            (
+                QuotaPoolStrategy::Balanced,
+                ["man-bal-a", "man-bal-b", "man-bal-out"],
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let manager = pool_of(temp.path(), strategy, &[(a, 100.0), (b, 100.0)]).await;
+            *manager.default_account_id.write().await = Some(b.into());
+            assert_eq!(selected(&manager, &[]).await.as_deref(), Some(b));
+            assert_eq!(selected(&manager, &[b]).await.as_deref(), Some(a));
+            assert_eq!(selected(&manager, &[a, b]).await, None);
+
+            add_login(&manager, outside).await;
+            *manager.default_account_id.write().await = Some(outside.into());
+            assert_eq!(selected(&manager, &[]).await.as_deref(), Some(outside));
+            assert_eq!(selected(&manager, &[outside]).await.as_deref(), Some(a));
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_pool_a_request_that_avoids_accounts_gets_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = pool_of(
+            temp.path(),
+            QuotaPoolStrategy::Rank,
+            &[("off-a", 5.0), ("off-b", 5.0)],
+        )
+        .await;
+        manager.quota_pool.write().await.enabled = false;
+        assert_eq!(selected(&manager, &[]).await.as_deref(), Some("off-a"));
+        assert_eq!(selected(&manager, &["off-b"]).await, None);
+
+        *manager.quota_pool.write().await = QuotaPoolSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(selected(&manager, &[]).await.as_deref(), Some("off-a"));
+        assert_eq!(selected(&manager, &["off-b"]).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_pool_out_of_quota_tells_when_its_first_account_is_refilled() {
+        let temp = tempfile::tempdir().unwrap();
+        let [a, b, c] = ["out-a", "out-b", "out-c"];
+        let manager = pool_of(
+            temp.path(),
+            QuotaPoolStrategy::Rank,
+            &[(a, 5.0), (b, 5.0), (c, 5.0)],
+        )
+        .await;
+        let hour = in_an_hour();
+        let mark = |id: &str, until: u64| {
+            manager
+                .exhausted_pool_accounts
+                .lock()
+                .insert(pool_account_hash(id), until);
+        };
+        mark(a, hour);
+        mark(b, hour + 2_000);
+        assert_eq!(
+            manager.pool_exhausted_until(&avoiding(&[])).await,
+            None,
+            "one account is still open"
+        );
+        mark(c, hour + 1_000);
+        assert_eq!(
+            manager.pool_exhausted_until(&avoiding(&[])).await,
+            Some(hour)
+        );
+        assert_eq!(
+            manager.pool_exhausted_until(&avoiding(&[a])).await,
+            Some(hour + 1_000),
+            "an account the request avoids does not count"
+        );
+        assert!(manager
+            .valid_routing_auth_with_context(&avoiding(&[a]))
+            .await
+            .is_err());
+        manager.quota_pool.write().await.members[2].paused = true;
+        assert_eq!(
+            manager.pool_exhausted_until(&avoiding(&[a])).await,
+            Some(hour + 2_000),
+            "nor does a paused one"
+        );
+        mark(b, 1);
+        assert_eq!(manager.pool_exhausted_until(&avoiding(&[a])).await, None);
+        assert_eq!(
+            manager.pool_exhausted_until(&avoiding(&[a, b, c])).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn another_chat_account_must_be_an_open_pool_member() {
+        let temp = tempfile::tempdir().unwrap();
+        let [a, b] = ["chat-open-a", "chat-open-b"];
+        let manager = pool_of(
+            temp.path(),
+            QuotaPoolStrategy::Balanced,
+            &[(a, 100.0), (b, 5.0)],
+        )
+        .await;
+        assert!(manager.has_other_chat_account(a).await);
+        assert!(
+            !manager.has_other_chat_account(b).await,
+            "the only other account has used its week up"
+        );
+        assert!(manager.has_other_chat_account("not-in-the-pool").await);
+
+        manager
+            .exhausted_pool_accounts
+            .lock()
+            .insert(pool_account_hash(b), in_an_hour());
+        assert!(!manager.has_other_chat_account(a).await);
+        manager
+            .exhausted_pool_accounts
+            .lock()
+            .insert(pool_account_hash(b), 1);
+        assert!(
+            manager.has_other_chat_account(a).await,
+            "a mark ends with its window"
+        );
+
+        manager.quota_pool.write().await.members[1].paused = true;
+        assert!(!manager.has_other_chat_account(a).await);
+        manager.quota_pool.write().await.members[1].paused = false;
+        manager.quota_pool.write().await.members[1].in_pool = false;
+        assert!(!manager.has_other_chat_account(a).await);
+        manager.quota_pool.write().await.members[1].in_pool = true;
+        assert!(manager.has_other_chat_account(a).await);
+        manager.quota_pool.write().await.enabled = false;
+        assert!(!manager.has_other_chat_account(a).await);
+    }
+
+    #[tokio::test]
+    async fn another_chat_account_must_have_a_login() {
+        let temp = tempfile::tempdir().unwrap();
+        let [a, b] = ["chat-login-a", "chat-login-b"];
+        let manager = pool_of(temp.path(), QuotaPoolStrategy::Rank, &[(a, 5.0), (b, 5.0)]).await;
+        manager
+            .access_tokens
+            .write()
+            .await
+            .get_mut(b)
+            .unwrap()
+            .expires_at_ms = 0;
+        assert!(!manager.has_other_chat_account(a).await);
+        crate::credentials::save(temp.path(), &credential_key(b), "saved-login").unwrap();
+        assert!(
+            manager.has_other_chat_account(a).await,
+            "an old token can be renewed from a saved login"
+        );
+        manager.access_tokens.write().await.remove(b);
+        assert!(
+            manager.has_other_chat_account(a).await,
+            "right after a start no token is in memory yet"
+        );
+        manager.accounts.write().await.remove(b);
+        assert!(
+            !manager.has_other_chat_account(a).await,
+            "a pool entry can outlive its account"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_full_window_that_has_not_reset_rules_a_chat_account_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let [a, b] = ["chat-window-a", "chat-window-b"];
+        let manager = pool_of(
+            temp.path(),
+            QuotaPoolStrategy::Balanced,
+            &[(a, 5.0), (b, 5.0)],
+        )
+        .await;
+        let clock =
+            |offset: i64| (chrono::Utc::now() + chrono::Duration::minutes(offset)).to_rfc3339();
+        let hour = |used, reset: Option<&str>| {
+            quota_window(crate::model::QuotaPeriodUnit::Hour, Some(5), used, reset)
+        };
+        let week = |used, reset: Option<&str>| {
+            quota_window(crate::model::QuotaPeriodUnit::Week, None, used, reset)
+        };
+        for (windows, usable) in [
+            (vec![hour(99.0, None), week(99.0, None)], true),
+            (vec![hour(100.0, Some(&clock(30))), week(10.0, None)], false),
+            (vec![hour(10.0, None), week(100.0, Some(&clock(30)))], false),
+            (vec![hour(100.0, Some(&clock(-1))), week(10.0, None)], true),
+            (vec![hour(100.0, None), week(10.0, None)], false),
+            (Vec::new(), true),
+        ] {
+            let case = format!("{windows:?}");
+            crate::codex_quota::seed_test_quota(&login_token(b), "pool-of-workspace", windows)
+                .await;
+            assert_eq!(manager.has_other_chat_account(a).await, usable, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unread_quota_counts_as_usable_and_is_not_looked_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let [a, b] = ["chat-unread-a", "chat-unread-b"];
+        let manager = pool_of(temp.path(), QuotaPoolStrategy::Rank, &[(a, 5.0)]).await;
+        add_login(&manager, b).await;
+        manager
+            .quota_pool
+            .write()
+            .await
+            .members
+            .push(QuotaPoolMember {
+                account_id: b.into(),
+                in_pool: true,
+                paused: false,
+                weekly_floor: 0,
+                maintain_five_hour_window: false,
+            });
+        crate::codex_quota::seed_test_upstream(
+            &login_token(b),
+            "pool-of-workspace",
+            Ok(vec![quota_window(
+                crate::model::QuotaPeriodUnit::Week,
+                None,
+                100.0,
+                None,
+            )]),
+        );
+        assert!(manager.has_other_chat_account(a).await);
+        assert_eq!(
+            crate::codex_quota::test_upstream_reads(&login_token(b), "pool-of-workspace"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn the_signed_in_account_is_recognised_in_a_row_kept_under_its_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let row = "chat-legacy-row";
+        let manager = pool_of(temp.path(), QuotaPoolStrategy::Rank, &[(row, 5.0)]).await;
+        let signed_in = vellum_proxy_runtime::chatgpt_identity_from_jwt(&login_token(row))
+            .unwrap()
+            .credential_id;
+        assert_ne!(signed_in, row);
+        assert!(!manager.has_other_chat_account(&signed_in).await);
+        assert!(manager.has_other_chat_account("someone-else").await);
     }
 
     /// nick's pool, 12-02: account 1 has run out of its five-hour window and

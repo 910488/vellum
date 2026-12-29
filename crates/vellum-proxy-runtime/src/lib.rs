@@ -32,6 +32,7 @@ pub mod continuation;
 pub mod credentials;
 pub mod desktop_backend;
 pub mod desktop_backend_tls;
+pub mod desktop_chat;
 pub mod diagnostics;
 pub mod environment;
 pub mod error;
