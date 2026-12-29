@@ -11,6 +11,7 @@ import type {
   CodexOAuthStatus,
   QuotaPoolSettings,
   QuotaPoolStatus,
+  ChatFallbackSettings,
   CodexResetCredits,
   CodexResetResult,
   ContextBudget,
@@ -307,6 +308,16 @@ export const api = {
   setCodexQuotaPool(settings: QuotaPoolSettings): Promise<QuotaPoolStatus> {
     if (!hasTauri()) return delay({ ...settings, activeAccountId: null });
     return call<QuotaPoolStatus>("set_codex_quota_pool", { settings });
+  },
+
+  getChatFallbackSettings(): Promise<ChatFallbackSettings> {
+    if (!hasTauri()) return delay({ enabled: false });
+    return call<ChatFallbackSettings>("get_chat_fallback_settings");
+  },
+
+  setChatFallbackSettings(settings: ChatFallbackSettings): Promise<ChatFallbackSettings> {
+    if (!hasTauri()) return delay(settings);
+    return call<ChatFallbackSettings>("set_chat_fallback_settings", { settings });
   },
 
   refreshOpenCodeModelCatalogs(): Promise<Route[]> {

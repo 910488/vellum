@@ -63,6 +63,7 @@ function requestLog(scene: Scene): RequestLog {
       requestIdHash: `sha256:${((index + 1) * 2654435761).toString(16).padStart(16, "0")}`,
       controlAccountHash: index % 6 === 0 ? `sha256:${"1f".repeat(32)}` : null,
       executionAccountHash: index % 6 === 0 ? `sha256:${"9c".repeat(32)}` : null,
+      reviewReason: index % 12 === 0 ? "chat_fallback" : null,
     };
   });
   return {

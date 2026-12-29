@@ -182,6 +182,10 @@ export interface QuotaPoolStatus extends QuotaPoolSettings {
   activeAccountId: string | null;
 }
 
+export interface ChatFallbackSettings {
+  enabled: boolean;
+}
+
 export interface CodexOAuthDeviceLogin {
   deviceCode: string;
   userCode: string;
@@ -585,6 +589,8 @@ export interface RequestLogEntry {
   requestIdHash?: string | null;
   controlAccountHash?: string | null;
   executionAccountHash?: string | null;
+  /** Why Vellum itself sent this request, such as "chat_fallback". */
+  reviewReason?: string | null;
 }
 
 export interface CompactionLogEntry {
