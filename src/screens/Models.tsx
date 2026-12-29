@@ -55,6 +55,7 @@ import type {
   GrokAccountStatus,
   GrokLoginStatus,
   CatalogStatus,
+  ChatFallbackSettings,
   InsecureHttpPolicy,
   ModelCapability,
   ModelRoute,
@@ -428,6 +429,8 @@ export function Models({
   const [accountQuotaErrors, setAccountQuotaErrors] = useState<Record<string, string>>({});
   const [quotaPool, setQuotaPool] = useState<QuotaPoolStatus | null>(null);
   const [quotaPoolBusy, setQuotaPoolBusy] = useState(false);
+  const [chatFallback, setChatFallback] = useState<ChatFallbackSettings | null>(null);
+  const [chatFallbackBusy, setChatFallbackBusy] = useState(false);
   const wasActive = useRef(active);
   const [poolRulesOpen, setPoolRulesOpen] = useState(false);
   const poolWrites = useRef({ last: Promise.resolve(), pending: 0 });
@@ -476,15 +479,17 @@ export function Models({
           api.getCodexOAuthStatus(),
           api.getGrokAccountStatus(),
           api.getCodexQuotaPool(),
+          api.getChatFallbackSettings(),
         ]);
         if (!alive) return [] as string[];
-        const [nextRoutes, models, status, oauthStatus, grokStatus, poolStatus] = results;
+        const [nextRoutes, models, status, oauthStatus, grokStatus, poolStatus, fallback] = results;
         if (nextRoutes.status === "fulfilled") setRoutes(nextRoutes.value);
         if (models.status === "fulfilled") setModelRoutes(models.value);
         if (status.status === "fulfilled") setCatalogStatus(status.value);
         if (oauthStatus.status === "fulfilled") setOauth(oauthStatus.value);
         if (grokStatus.status === "fulfilled") setGrokAccounts(grokStatus.value);
         if (poolStatus.status === "fulfilled") setQuotaPool(poolStatus.value);
+        if (fallback.status === "fulfilled") setChatFallback(fallback.value);
         // Grok is optional. A missing CLI does not turn the entire page into
         // an application failure.
         return results
@@ -711,6 +716,21 @@ export function Models({
     });
     poolWrites.current.last = write;
     return write;
+  }
+
+  async function changeChatFallback(settings: ChatFallbackSettings) {
+    const previous = chatFallback;
+    setChatFallback(settings);
+    setChatFallbackBusy(true);
+    setError(null);
+    try {
+      setChatFallback(await api.setChatFallbackSettings(settings));
+    } catch (cause) {
+      setError(t("models.ui.chatFallback.saveFailed", { detail: String(cause) }));
+      setChatFallback(await api.getChatFallbackSettings().catch(() => previous));
+    } finally {
+      setChatFallbackBusy(false);
+    }
   }
 
   function updatePoolMember(
@@ -1495,6 +1515,7 @@ export function Models({
   }
 
   const step = result ? 3 : probing ? 2 : 1;
+  const chatFallbackRuns = normalizedQuotaPool.enabled && (chatFallback?.enabled ?? false);
 
   return (
     <>
@@ -1604,6 +1625,19 @@ export function Models({
             )}
           </div>
         ) : null}
+
+        <div className={`quota-pool__bar${chatFallbackRuns ? " quota-pool__bar--on" : ""}`}>
+          <span className="quota-pool__bar-name">{t("models.ui.chatFallback.title")}</span>
+          <span className="quota-pool__bar-copy">
+            {t(normalizedQuotaPool.enabled ? "models.ui.chatFallback.hint" : "models.ui.chatFallback.needsPool")}
+          </span>
+          <Toggle
+            checked={chatFallback?.enabled ?? false}
+            disabled={!normalizedQuotaPool.enabled || !chatFallback || chatFallbackBusy}
+            label={t("models.ui.chatFallback.title")}
+            onChange={(enabled) => void changeChatFallback({ enabled })}
+          />
+        </div>
 
         {deviceLogin ? (
           <div className="detect" style={{ marginTop: 16 }}>

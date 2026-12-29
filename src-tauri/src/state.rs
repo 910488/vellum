@@ -45,6 +45,7 @@ pub struct AppState {
     quota: Arc<QuotaService>,
     usage: Arc<UsageStore>,
     history: Arc<HistoryStore>,
+    chat_fallback: Arc<crate::chat_fallback::ChatFallbackStore>,
     proxy: Arc<Mutex<ProxyControl>>,
     generation: Arc<vellum_proxy_runtime::GenerationController>,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
@@ -135,6 +136,8 @@ struct Inner {
     /// `POST /v1/alpha/search`. Default for a fresh install: OFF.
     #[serde(default)]
     web_search: crate::web_search::WebSearchSettings,
+    #[serde(default)]
+    chat_fallback: crate::chat_fallback::ChatFallbackSettings,
 }
 
 pub struct ActiveRequestGuard {
@@ -219,6 +222,7 @@ impl AppState {
             routes: seed_routes(),
             overrides: HashMap::new(),
             web_search: crate::web_search::WebSearchSettings::default(),
+            chat_fallback: Default::default(),
         });
         let (free_tier_migrated, removed_free_routes) =
             migrate_opencode_free_tier_models(&mut inner.routes);
@@ -271,6 +275,7 @@ impl AppState {
                 root.clone(),
                 usage.clone(),
             ),
+            chat_fallback: Arc::new(crate::chat_fallback::ChatFallbackStore::new(root.clone())),
             quota: Arc::new(QuotaService::with_grok(root)),
             usage,
             history: Arc::new(history),
@@ -900,6 +905,26 @@ impl AppState {
         persist_inner(&self.data_root, &guard);
     }
 
+    pub fn chat_fallback_settings(&self) -> crate::chat_fallback::ChatFallbackSettings {
+        self.inner.lock().expect("state poisoned").chat_fallback
+    }
+
+    /// Keeps the previous choice when the new one cannot be stored, so that
+    /// what runs is what the next start will read.
+    pub fn set_chat_fallback_settings(
+        &self,
+        settings: crate::chat_fallback::ChatFallbackSettings,
+    ) -> AppResult<()> {
+        let mut guard = self.inner.lock().expect("state poisoned");
+        let previous = std::mem::replace(&mut guard.chat_fallback, settings);
+        if let Err(error) = try_persist_inner(&self.data_root, &guard) {
+            guard.chat_fallback = previous;
+            return Err(AppError::Message(error));
+        }
+        log::info!("[ChatFallback] enabled={}", settings.enabled);
+        Ok(())
+    }
+
     /// Resolve who owns compaction for a route/model pair.
     pub fn resolve_compaction_policy(
         &self,
@@ -1033,6 +1058,10 @@ impl AppState {
 
     pub fn history_store(&self) -> Arc<HistoryStore> {
         Arc::clone(&self.history)
+    }
+
+    pub fn chat_fallback_store(&self) -> Arc<crate::chat_fallback::ChatFallbackStore> {
+        Arc::clone(&self.chat_fallback)
     }
 
     pub fn model_routes(&self) -> Vec<ModelRoute> {
@@ -1540,6 +1569,15 @@ impl AppState {
         runtime: std::sync::Arc<vellum_proxy_runtime::ProxyRuntime>,
     ) {
         self.proxy.lock().expect("proxy state poisoned").runtime = Some(runtime);
+    }
+
+    /// The runtime of the running proxy, left in place.
+    pub fn proxy_runtime(&self) -> Option<std::sync::Arc<vellum_proxy_runtime::ProxyRuntime>> {
+        self.proxy
+            .lock()
+            .expect("proxy state poisoned")
+            .runtime
+            .clone()
     }
 
     pub fn take_proxy_runtime(&self) -> Option<std::sync::Arc<vellum_proxy_runtime::ProxyRuntime>> {
@@ -2412,6 +2450,7 @@ mod tests {
             routes: seed_routes(),
             overrides: HashMap::new(),
             web_search: crate::web_search::WebSearchSettings::default(),
+            chat_fallback: Default::default(),
         };
         inner
             .routes
@@ -2434,6 +2473,36 @@ mod tests {
             .find(|route| route.provider_kind == ProviderKind::GrokCli)
             .unwrap();
         assert_eq!(grok.wire, WireFormat::Responses);
+    }
+
+    #[test]
+    fn the_chat_fallback_starts_off_and_its_choice_survives_a_restart() {
+        use crate::chat_fallback::ChatFallbackSettings;
+        let dir = tempfile::tempdir().unwrap();
+        // Settings written before the switch existed.
+        std::fs::write(settings_path(dir.path()), b"{}").unwrap();
+        let state = AppState::with_data_dir(dir.path().to_path_buf());
+        assert!(!state.chat_fallback_settings().enabled);
+        state
+            .set_chat_fallback_settings(ChatFallbackSettings { enabled: true })
+            .unwrap();
+        let reopened = AppState::with_data_dir(dir.path().to_path_buf());
+        assert!(reopened.chat_fallback_settings().enabled);
+    }
+
+    #[test]
+    fn a_chat_fallback_choice_that_cannot_be_stored_does_not_take_effect() {
+        use crate::chat_fallback::ChatFallbackSettings;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir(dir.path().to_path_buf());
+        let blocker = dir.path().join("settings.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let on = ChatFallbackSettings { enabled: true };
+        assert!(state.set_chat_fallback_settings(on).is_err());
+        assert!(!state.chat_fallback_settings().enabled);
+        std::fs::remove_dir(blocker).unwrap();
+        state.set_chat_fallback_settings(on).unwrap();
+        assert!(state.chat_fallback_settings().enabled);
     }
 
     #[test]
