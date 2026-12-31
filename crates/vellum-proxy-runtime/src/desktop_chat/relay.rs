@@ -17,7 +17,9 @@ use super::answer::{with_store, Answering};
 use super::caller::{AcceptedLogins, Caller};
 use super::files::{CachedFiles, ChatGptFiles, FileCache};
 use super::held::{hold, Held};
-use super::limits::{clear_quota_blocks, read_quota_block, read_usage};
+use super::limits::{
+    clear_quota_blocks, describe_blocks, read_quota_block, read_usage, USED_UP_MODEL,
+};
 use super::now_ms;
 use super::overlay::{
     answer_to, beside, branches_at, newest_time, overlay_mapping, overlay_page, path_to,
@@ -25,7 +27,7 @@ use super::overlay::{
 };
 use super::prompt::{build_prompt, PromptError};
 use super::quota::QuotaBook;
-use super::send::{ChatSend, SendAction};
+use super::send::{ChatKind, ChatSend, SendAction};
 use super::stream::{error_stream, AnswerHead};
 use super::turns::{ChatKey, RunningTurn, TurnState, Turns};
 use super::types::{
@@ -34,9 +36,6 @@ use super::types::{
 use super::wording::Language;
 use crate::desktop_backend::{bad_gateway, forwardable_headers, passthrough, response_headers};
 
-/// The model ChatGPT puts in place of the chosen one once the better models
-/// are used up. Asking for it means the account is out.
-const USED_UP_MODEL: &str = "gpt-instant-fallback";
 /// Desktop gives up on a request without response headers after 60 seconds.
 const HEADERS_WITHIN: Duration = Duration::from_secs(50);
 /// Leaves time for an answer once the chat turns out to be unreadable.
@@ -289,10 +288,9 @@ impl ChatRelay {
         mut local: Vec<LocalMessage>,
     ) -> Response {
         let chat = &sending.chat;
+        let owner = &sending.caller.owner;
         let is_out = chat.model == USED_UP_MODEL
-            || self
-                .quota
-                .is_out(&sending.caller.owner, &chat.model, now_ms());
+            || self.quota.is_out(owner, chat.kind, &chat.model, now_ms());
         let asks_pool_first = sending.can_switch && is_out;
         // Messages that were sent along before may have arrived by now. Sending
         // them again would double them.
@@ -380,7 +378,7 @@ impl ChatRelay {
         };
         let owner = &caller.owner;
         self.quota
-            .note_refusal(owner, &chat.model, refusal, now_ms());
+            .note_refusal(owner, chat.kind, &chat.model, refusal, now_ms());
         if !may_ask_pool || !turn.take_back() {
             return response;
         }
@@ -416,7 +414,7 @@ impl ChatRelay {
         let usage_is_out = self.quota.usage_is_out(owner, now_ms());
         let filter = sending
             .can_switch
-            .then(|| (self.quota.clone(), owner.clone()));
+            .then(|| (self.quota.clone(), owner.clone(), sending.chat.kind));
         Some(hold(upstream, usage_is_out, filter).await)
     }
 
@@ -619,19 +617,14 @@ impl ChatRelay {
         answer_or_wait(asking, patience).await
     }
 
-    /// Reports a block to the quota book, and lifts it for an ordinary chat
-    /// that another account can continue.
+    /// Reports a block to the quota book, and lifts it for a chat that another
+    /// account can continue.
     async fn limits(&self, request: &DesktopRequest, caller: &Caller) -> Option<Response> {
         if !self.host.enabled() {
             return None;
         }
         let asked = serde_json::from_slice::<Value>(&request.body).ok()?;
-        let is_plain = asked["conversation_origin"].is_null()
-            && asked["gizmo_id"].is_null()
-            && asked["history_and_training_disabled"] != true;
-        if !is_plain {
-            return None;
-        }
+        let kind = ChatKind::of(&asked)?;
         let upstream = match self.forward(request, request.body.clone()).await {
             Ok(upstream) => upstream,
             Err(error) => return Some(bad_gateway(&error)),
@@ -648,10 +641,16 @@ impl ChatRelay {
         };
         Some(limits.changed(|limits| {
             let now = now_ms();
-            if let Some(reading) = read_quota_block(limits, now) {
-                self.quota.note_chat(&caller.owner, reading, now);
+            if let Some(reading) = read_quota_block(limits, kind, now) {
+                if self.quota.note_chat(&caller.owner, kind, reading, now) {
+                    // Which blocks ChatGPT sets has not been seen for every plan.
+                    log::info!(
+                        "[ChatFallback] out of quota for {kind:?} chats, another account can go on: {continues}, blocks: {}",
+                        describe_blocks(limits)
+                    );
+                }
             }
-            Ok(continues && clear_quota_blocks(limits))
+            Ok(continues && clear_quota_blocks(limits, kind))
         }))
     }
 

@@ -25,6 +25,9 @@ use vellum_proxy_runtime::desktop_chat::types::{
 };
 
 const CHAT: &str = "chat-1";
+const WORK_MODEL: &str = "gpt-6.2-sol-wm";
+/// What a Work chat is left with once the account is out.
+const USED_UP_MODEL: &str = "gpt-instant-fallback";
 /// The signature of a login that ChatGPT never gave out.
 const MADE_UP: &str = ".made-up";
 
@@ -33,6 +36,8 @@ const MADE_UP: &str = ".made-up";
 #[derive(Default)]
 struct ChatGpt {
     chat: Mutex<ServerChat>,
+    /// The chat is a Work chat, whose limits look different.
+    is_work: AtomicBool,
     /// Messages are used up, as `init`, usage and each answer's end say.
     out: AtomicBool,
     /// Only `/wham/usage` says that something is used up.
@@ -198,7 +203,14 @@ impl ChatGpt {
             return json!([]);
         }
         let reset = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        json!([{"name": "send", "resets_after": reset, "resets_after_text": "later", "block_reason": "message_limit"}])
+        let block = |name: &str, reason: &str| json!({"name": name, "resets_after": reset, "resets_after_text": "later", "block_reason": reason});
+        if self.is_work.load(Ordering::SeqCst) {
+            return json!([
+                block("premium", "codex_rate_limit"),
+                block("tpp_send", "codex_rate_limit")
+            ]);
+        }
+        json!([block("send", "message_limit")])
     }
 
     fn refuses(&self, status: u16, body: Value) {
@@ -387,9 +399,21 @@ async fn deleted(State(server): State<Arc<ChatGpt>>) -> Response {
 }
 
 async fn init(State(server): State<Arc<ChatGpt>>) -> Json<Value> {
-    Json(json!({
+    let mut limits = json!({
         "type": "conversation_detail_metadata", "blocked_features": server.blocked_features()
-    }))
+    });
+    if server.is_work.load(Ordering::SeqCst) {
+        let is_out = server.out.load(Ordering::SeqCst);
+        let default = if is_out { USED_UP_MODEL } else { WORK_MODEL };
+        limits["default_model_slug"] = json!(default);
+        limits["intended_default_model_slug"] = json!(WORK_MODEL);
+        limits["banner_info"] = if is_out {
+            json!({"name": "tpp_send", "call_to_action": ["add_credits"]})
+        } else {
+            Value::Null
+        };
+    }
+    Json(limits)
 }
 
 async fn usage(State(server): State<Arc<ChatGpt>>) -> Json<Value> {
@@ -703,6 +727,8 @@ struct Desktop {
     workspace: Option<&'static str>,
     accept_encoding: Option<&'static str>,
     signature: &'static str,
+    /// The open chat is a Work chat.
+    is_work: bool,
 }
 
 struct Reply {
@@ -813,6 +839,7 @@ impl Desktop {
             workspace: None,
             accept_encoding: Some("gzip"),
             signature: ".x",
+            is_work: server.is_work.load(Ordering::SeqCst),
         }
     }
 
@@ -858,7 +885,12 @@ impl Desktop {
         Reply { status, raw, body }
     }
 
-    async fn send(&self, body: Value) -> Reply {
+    async fn send(&self, mut body: Value) -> Reply {
+        if self.is_work {
+            body["conversation_origin"] = json!("tpp");
+            body["is_merged_picker"] = json!(true);
+            body["model"] = json!(WORK_MODEL);
+        }
         self.read("POST", "/backend-api/f/conversation", Some(body))
             .await
     }
@@ -961,7 +993,9 @@ impl Desktop {
     }
 
     async fn limits(&self) -> Value {
-        let body = json!({"conversation_id": CHAT, "conversation_origin": null, "gizmo_id": null});
+        let origin = self.is_work.then_some("tpp");
+        let body =
+            json!({"conversation_id": CHAT, "conversation_origin": origin, "gizmo_id": null});
         self.read("POST", "/backend-api/conversation/init", Some(body))
             .await
             .json()
@@ -1091,6 +1125,111 @@ async fn a_chat_goes_on_while_the_account_is_out_and_is_handed_back_afterwards()
     assert_eq!(server.texts(), expected);
     assert_eq!(desktop.shown().await, expected);
     assert!(pool.store.messages.lock().unwrap().is_empty());
+}
+
+async fn set_up_work() -> (Arc<ChatGpt>, Arc<Pool>, Desktop) {
+    let (server, pool) = (ChatGpt::with_history(), Pool::ready());
+    server.is_work.store(true, Ordering::SeqCst);
+    let desktop = Desktop::signed_in(&server, &pool).await;
+    (server, pool, desktop)
+}
+
+/// Desktop starts every cloud chat as a Work chat.
+#[tokio::test]
+async fn a_work_chat_goes_on_while_the_account_is_out_and_is_handed_back_afterwards() {
+    let (server, pool, desktop) = set_up_work().await;
+    // An answer that took tools to find.
+    let mut thought = message("work-1", "assistant", "Let me look that up.");
+    thought["channel"] = json!("commentary");
+    let mut call = message("work-2", "assistant", "search(weather)");
+    call["recipient"] = json!("web.run");
+    let mut answer = message("work-4", "assistant", "It rains.");
+    answer["channel"] = json!("final");
+    let mut parent = "server-a1".to_string();
+    for step in [
+        message("work-0", "user", "Weather?"),
+        thought,
+        call,
+        message("work-3", "tool", "rain, 17 degrees"),
+        answer,
+    ] {
+        parent = id_of(&server.has(&parent, step)).to_string();
+    }
+
+    server.out.store(true, Ordering::SeqCst);
+    let limits = desktop.limits().await;
+    assert_eq!(limits["blocked_features"], json!([]));
+    assert_eq!(limits["banner_info"], Value::Null);
+    assert_eq!(limits["default_model_slug"], WORK_MODEL);
+
+    pool.will(Script::Says("Yes, take one."));
+    let question = message("q2", "user", "Do I need an umbrella?");
+    let answer = desktop.ask("work-4", question).await.answer();
+    assert_eq!(text_of(&answer), "Yes, take one.");
+    assert_eq!(answer["metadata"]["model_slug"], WORK_MODEL);
+    assert_eq!(pool.asked.lock().unwrap()[0].chat_model, WORK_MODEL);
+    assert_eq!(
+        pool.asked_texts(0),
+        [
+            "My cat is called Mochi.",
+            "Nice name.",
+            "Weather?",
+            "It rains.",
+            "Do I need an umbrella?"
+        ],
+        "the steps in between are not part of the talk"
+    );
+    let shown = desktop.shown().await;
+    assert_eq!(shown.len(), 9);
+    assert!(shown.ends_with(&["Do I need an umbrella?".into(), "Yes, take one.".into()]));
+    assert!(server.sends().is_empty());
+
+    desktop.has_quota_again(&server).await;
+    desktop.ask_chatgpt(id_of(&answer), "q3").await;
+    let sent = server.sends().pop().unwrap();
+    assert_eq!(sent["conversation_origin"], "tpp");
+    assert_eq!(sent["model"], WORK_MODEL);
+    let expected = [
+        &shown[..],
+        &["Question q3".into(), "ChatGPT says hello.".into()],
+    ]
+    .concat();
+    assert_eq!(server.texts(), expected);
+    assert_eq!(desktop.shown().await, expected);
+    assert_eq!(pool.kept(), 0);
+}
+
+#[tokio::test]
+async fn a_refused_work_message_is_answered_by_the_pool_in_the_same_request() {
+    let (server, pool, desktop) = set_up_work().await;
+    let limit = json!({"code": "work_usage_limit_exceeded", "message": "limit"});
+    server.refuses(429, json!({"detail": limit}));
+    let last = desktop.ask_pool(&pool, "server-a1", "q2", "Two.").await;
+    // Now it is known, so ChatGPT is not asked again.
+    desktop.ask_pool(&pool, &last, "q3", "Three.").await;
+    assert_eq!(server.sends().len(), 1);
+}
+
+#[tokio::test]
+async fn the_answer_that_uses_up_the_work_quota_hands_over_to_the_pool() {
+    let (server, pool, desktop) = set_up_work().await;
+    server.out.store(true, Ordering::SeqCst);
+    let reply = desktop
+        .ask("server-a1", message("q2", "user", "Hello"))
+        .await;
+    assert!(
+        !reply.text().contains("codex_rate_limit"),
+        "{}",
+        reply.text()
+    );
+    let last = desktop
+        .ask_pool(&pool, id_of(&reply.answer()), "q3", "Three.")
+        .await;
+    // Plain chats have a quota of their own.
+    let mut plain = desktop.clone();
+    plain.is_work = false;
+    plain.ask_chatgpt(&last, "q4").await;
+    assert_eq!((pool.times_asked(), server.sends().len()), (1, 2));
 }
 
 #[tokio::test]
@@ -2017,12 +2156,18 @@ fn other_sends() -> Vec<Value> {
         .as_object_mut()
         .unwrap()
         .remove("parent_message_id");
+    let mut on_this_computer = with(
+        "conversation_execution_target",
+        json!({"kind": "local_executor", "installation_id": "i", "cwd": "C:/work"}),
+    );
+    on_this_computer["conversation_origin"] = json!("tpp");
     vec![
         new_chat,
         steering,
         special_edit,
         with("action", json!("something_new")),
-        with("conversation_origin", json!("tpp")),
+        with("conversation_origin", json!("flora")),
+        on_this_computer,
         with("gizmo_id", json!("g-p-1")),
         with(
             "conversation_mode",
@@ -2075,8 +2220,10 @@ async fn anything_but_an_ordinary_chat_passes_unchanged_while_the_account_is_out
             .await;
     }
     // A new chat cannot go on elsewhere, so its limit stays in sight.
-    let init = desktop.read("POST", "/backend-api/conversation/init", Some(json!({})));
-    assert_eq!(init.await.json()["blocked_features"][0]["name"], "send");
+    for asked in [json!({}), json!({"conversation_origin": "tpp"})] {
+        let init = desktop.read("POST", "/backend-api/conversation/init", Some(asked));
+        assert_eq!(init.await.json()["blocked_features"][0]["name"], "send");
+    }
     assert_eq!((pool.times_asked(), pool.kept()), (0, 0));
 }
 

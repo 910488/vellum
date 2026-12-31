@@ -10,10 +10,36 @@ pub enum SendAction {
     Variant,
 }
 
-/// A send the fallback can answer. Anything else (Work chats, projects, custom
-/// GPTs, temporary chats, new chats, steering) does not parse into one.
+/// The kinds of chat another account can continue. They run out separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChatKind {
+    Plain,
+    /// `tpp`. Desktop starts every cloud chat as one since it merged ChatGPT
+    /// and Work.
+    Work,
+}
+
+impl ChatKind {
+    /// Reads the body of a send or of `conversation/init`. `None` for projects,
+    /// custom GPTs, temporary chats and kinds that are not known.
+    pub fn of(body: &Value) -> Option<Self> {
+        if !body["gizmo_id"].is_null() || body["history_and_training_disabled"] == true {
+            return None;
+        }
+        match &body["conversation_origin"] {
+            Value::Null => Some(Self::Plain),
+            origin if origin == "tpp" => Some(Self::Work),
+            _ => None,
+        }
+    }
+}
+
+/// A send the fallback can answer. Anything else (projects, custom GPTs,
+/// temporary chats, new chats, work on this computer, steering) does not parse
+/// into one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatSend {
+    pub kind: ChatKind,
     pub action: SendAction,
     pub conversation_id: String,
     /// For [`SendAction::Variant`], the question to answer again.
@@ -29,7 +55,8 @@ pub struct ChatSend {
 
 impl ChatSend {
     pub fn parse(body: &Value) -> Option<Self> {
-        if !is_ordinary_chat(body) {
+        let kind = ChatKind::of(body)?;
+        if !is_only_talk(body) {
             return None;
         }
         let action = match body["action"].as_str()? {
@@ -43,6 +70,7 @@ impl ChatSend {
             _ => return None,
         };
         let send = Self {
+            kind,
             action,
             conversation_id: text(body, "conversation_id")?,
             // Desktop's special edits name no parent. They rest on the
@@ -93,12 +121,13 @@ impl ChatSend {
     }
 }
 
-fn is_ordinary_chat(body: &Value) -> bool {
+/// Whether the answer needs nothing but the chat: no other assistant, no
+/// programs on this computer, and no change of the chat into a Work chat.
+fn is_only_talk(body: &Value) -> bool {
     let mode = &body["conversation_mode"];
-    body["conversation_origin"].is_null()
-        && body["gizmo_id"].is_null()
-        && (mode.is_null() || mode["kind"] == "primary_assistant" && mode["gizmo_id"].is_null())
-        && body["history_and_training_disabled"] != true
+    (mode.is_null() || mode["kind"] == "primary_assistant" && mode["gizmo_id"].is_null())
+        && body["conversation_execution_target"].is_null()
+        && body["tpp_work_handoff_conversion"].is_null()
 }
 
 fn text(object: &Value, key: &str) -> Option<String> {
@@ -158,6 +187,7 @@ mod tests {
         assert_eq!(
             ChatSend::parse(&plain_send()),
             Some(ChatSend {
+                kind: ChatKind::Plain,
                 action: SendAction::Next,
                 conversation_id: "conversation-1".into(),
                 parent_message_id: "answer-0".into(),
@@ -197,8 +227,37 @@ mod tests {
             ),
             with("history_and_training_disabled", json!(false)),
             with("history_and_training_disabled", Value::Null),
+            with("conversation_execution_target", Value::Null),
+            with("tpp_work_handoff_conversion", Value::Null),
         ] {
-            assert!(ChatSend::parse(&body).is_some(), "{body}");
+            let send = ChatSend::parse(&body).unwrap();
+            assert_eq!(send.kind, ChatKind::Plain, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_work_chat_is_eligible_unless_it_works_on_this_computer() {
+        let mut body = with("conversation_origin", json!("tpp"));
+        body["model"] = json!("gpt-6.2-sol-wm");
+        body["is_merged_picker"] = json!(true);
+        body["local_function_names"] = json!(["open_file"]);
+        assert_eq!(ChatSend::parse(&body).unwrap().kind, ChatKind::Work);
+
+        for (key, value) in [
+            (
+                "conversation_execution_target",
+                json!({"kind": "local_executor", "installation_id": "i", "cwd": "C:/work"}),
+            ),
+            (
+                "tpp_work_handoff_conversion",
+                json!({"source_conversation_id": "conversation-0"}),
+            ),
+            ("gizmo_id", json!("g-p-1")),
+            ("history_and_training_disabled", json!(true)),
+        ] {
+            let mut body = body.clone();
+            body[key] = value;
+            assert_eq!(ChatSend::parse(&body), None, "{body}");
         }
     }
 
@@ -208,8 +267,8 @@ mod tests {
             without("conversation_id"),
             with("conversation_id", Value::Null),
             with("conversation_id", json!("")),
-            with("conversation_origin", json!("tpp")),
             with("conversation_origin", json!("flora")),
+            with("conversation_origin", json!("")),
             with("gizmo_id", json!("g-p-1")),
             with(
                 "conversation_mode",

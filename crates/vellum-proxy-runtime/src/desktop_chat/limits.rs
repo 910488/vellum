@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use chrono::DateTime;
 use serde_json::{json, Map, Value};
 
+use super::send::ChatKind;
+
 /// How much of an answer may be held back while it is still unclear whether it
 /// is a refusal.
 const HOLD_LIMIT: usize = 256 * 1024;
@@ -15,10 +17,23 @@ const TOO_MANY_AT_ONCE: &str = "too many concurrent requests";
 /// Refusals about how messages are sent, whatever quota is left.
 const NO_QUOTA_MATTERS: [&str; 2] = [TOO_MANY_AT_ONCE, "unusual activity"];
 
+/// The model ChatGPT puts in place of the chosen one once the better models
+/// are used up. Desktop then lets nobody choose another.
+pub const USED_UP_MODEL: &str = "gpt-instant-fallback";
+
 const DETAIL_EVENT: &str = "conversation_detail_metadata";
 
 /// One model is used up. The others may still answer.
 const MODEL_CAP: &str = "model_cap_exceeded";
+
+/// Why messages are blocked, when the reason is quota.
+const SEND_REASONS: [&str; 4] = [
+    "message_limit",
+    "device_rate_limit",
+    "mini_model_dependency",
+    "premium_exhaustion",
+];
+const WORK_REASONS: [&str; 2] = ["codex_rate_limit", "usage_limit"];
 
 /// The codes on which Desktop itself ends a turn as "quota rejected".
 const QUOTA_CODES: [&str; 4] = [
@@ -98,11 +113,11 @@ fn seconds_from(now_ms: i64, seconds: &Value) -> Option<i64> {
 
 /// Reads the message block of a `/conversation/init` answer or a
 /// `conversation_detail_metadata` event, before [`clear_quota_blocks`].
-pub fn read_quota_block(detail: &Value, now_ms: i64) -> Option<QuotaReading> {
+pub fn read_quota_block(detail: &Value, kind: ChatKind, now_ms: i64) -> Option<QuotaReading> {
     let ends = detail["blocked_features"]
         .as_array()?
         .iter()
-        .filter(|block| is_quota_block(block))
+        .filter(|block| is_quota_block(block, kind))
         .map(|block| point_in_time(&block["resets_after"]))
         // Like Desktop, a block without a time is taken as still standing.
         .filter(|end| end.is_none_or(|end| end > now_ms))
@@ -114,25 +129,41 @@ pub fn read_quota_block(detail: &Value, now_ms: i64) -> Option<QuotaReading> {
     Some(QuotaReading::Exhausted { resets_at_ms })
 }
 
+/// The names and reasons of all blocks, for the log.
+pub fn describe_blocks(detail: &Value) -> String {
+    let blocks = detail["blocked_features"].as_array();
+    blocks
+        .into_iter()
+        .flatten()
+        .map(|block| {
+            let word = |key: &str| block[key].as_str().unwrap_or("-").to_string();
+            format!("{}/{}", word("name"), word("block_reason"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Whether an entry of `blocked_features` stops messages for lack of quota.
-/// `send` can also stand for a policy or context-length block.
-fn is_quota_block(block: &Value) -> bool {
+/// `send` can also stand for a policy or context-length block, and `tpp_send`,
+/// which only counts in Work chats, for a plan without Work.
+fn is_quota_block(block: &Value, kind: ChatKind) -> bool {
+    let reason = &block["block_reason"];
+    let is_known = |reasons: &[&str]| {
+        reason.is_null() || reason.as_str().is_some_and(|it| reasons.contains(&it))
+    };
     match block["name"].as_str() {
         Some("premium") => true,
-        Some("send") => match &block["block_reason"] {
-            Value::Null => true,
-            reason => matches!(
-                reason.as_str(),
-                Some(
-                    "message_limit"
-                        | "device_rate_limit"
-                        | "mini_model_dependency"
-                        | "premium_exhaustion"
-                )
-            ),
-        },
+        Some("send") => is_known(&SEND_REASONS),
+        Some("tpp_send") => {
+            kind == ChatKind::Work && (is_known(&SEND_REASONS) || is_known(&WORK_REASONS))
+        }
         _ => false,
     }
+}
+
+/// Whether an entry named `name` stops the messages of this kind of chat.
+fn is_about_sending(name: &Value, kind: ChatKind) -> bool {
+    name == "send" || name == "tpp_send" && kind == ChatKind::Work
 }
 
 /// Removes the blocks that only mean "this account is out of messages".
@@ -141,12 +172,12 @@ fn is_quota_block(block: &Value) -> bool {
 /// Attachment limits go too, so a question can still carry an image. So do
 /// `model_limits`, with which Desktop would quietly swap the chosen model for
 /// a smaller one in every chat.
-pub fn clear_quota_blocks(detail: &mut Value) -> bool {
+pub fn clear_quota_blocks(detail: &mut Value, kind: ChatKind) -> bool {
     let Some(detail) = detail.as_object_mut() else {
         return false;
     };
     let mut changed = drop_items(detail, "blocked_features", |block| {
-        is_quota_block(block) || block["name"] == "file_upload"
+        is_quota_block(block, kind) || block["name"] == "file_upload"
     });
     changed |= drop_items(detail, "limits_progress", |limit| {
         limit["feature_name"] == "file_upload"
@@ -154,22 +185,42 @@ pub fn clear_quota_blocks(detail: &mut Value) -> bool {
     });
     changed |= drop_items(detail, "model_limits", |_| true);
 
-    // A `send` block that stays keeps the banner that explains it.
+    // A block that stays keeps the banner that explains it.
     let still_blocked = detail
         .get("blocked_features")
         .and_then(Value::as_array)
-        .is_some_and(|blocks| blocks.iter().any(|block| block["name"] == "send"));
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| is_about_sending(&block["name"], kind))
+        });
     if let Some(banner) = detail.get_mut("banner_info") {
-        if banner["name"] == "premium" || banner["name"] == "send" && !still_blocked {
+        let name = &banner["name"];
+        if name == "premium" || is_about_sending(name, kind) && !still_blocked {
             *banner = Value::Null;
             changed = true;
         }
     }
-    if detail
-        .get("default_model_slug")
-        .is_some_and(|slug| slug == "gpt-instant-fallback")
-    {
-        detail.remove("default_model_slug");
+    changed | restore_model(detail)
+}
+
+/// Puts the model back that the chat would use with quota left.
+fn restore_model(detail: &mut Map<String, Value>) -> bool {
+    let is_used_up = |model: Option<&Value>| model.is_some_and(|slug| slug == USED_UP_MODEL);
+    let mut changed = false;
+    if is_used_up(detail.get("default_model_slug")) {
+        let intended = detail
+            .get("intended_default_model_slug")
+            .filter(|slug| slug.is_string() && !is_used_up(Some(slug)))
+            .cloned();
+        match intended {
+            Some(slug) => detail.insert("default_model_slug".into(), slug),
+            None => detail.remove("default_model_slug"),
+        };
+        changed = true;
+    }
+    if is_used_up(detail.get("model_selection").map(|chosen| &chosen["model"])) {
+        detail.remove("model_selection");
         changed = true;
     }
     changed
@@ -494,13 +545,20 @@ fn is_delta(event: &[u8]) -> bool {
 
 /// Clears quota blocks in the `conversation_detail_metadata` events of a
 /// stream that is otherwise passed on byte for byte.
-#[derive(Default)]
 pub struct StreamBlockFilter {
+    kind: ChatKind,
     /// The start of an event whose end has not arrived.
     pending: Vec<u8>,
 }
 
 impl StreamBlockFilter {
+    pub fn new(kind: ChatKind) -> Self {
+        Self {
+            kind,
+            pending: Vec::new(),
+        }
+    }
+
     /// Returns what can be passed on now, and what the last of those events
     /// said about the account's quota before it was cleared.
     pub fn push(&mut self, chunk: &[u8], now_ms: i64) -> (Vec<u8>, Option<QuotaReading>) {
@@ -512,8 +570,8 @@ impl StreamBlockFilter {
             let event = &self.pending[done..done + length];
             match read_detail_event(event) {
                 Some(detail) => {
-                    reading = read_quota_block(&detail, now_ms).or(reading);
-                    ready.extend(clear_event(event, detail));
+                    reading = read_quota_block(&detail, self.kind, now_ms).or(reading);
+                    ready.extend(clear_event(event, detail, self.kind));
                 }
                 None => ready.extend_from_slice(event),
             }
@@ -527,7 +585,7 @@ impl StreamBlockFilter {
     pub fn finish(&mut self) -> Vec<u8> {
         let rest = std::mem::take(&mut self.pending);
         match read_detail_event(&rest) {
-            Some(detail) => clear_event(&rest, detail),
+            Some(detail) => clear_event(&rest, detail, self.kind),
             None => rest,
         }
     }
@@ -546,8 +604,8 @@ fn read_detail_event(event: &[u8]) -> Option<Value> {
 }
 
 /// The event with its quota blocks cleared; the same bytes if it has none.
-fn clear_event(event: &[u8], mut detail: Value) -> Vec<u8> {
-    if !clear_quota_blocks(&mut detail) {
+fn clear_event(event: &[u8], mut detail: Value, kind: ChatKind) -> Vec<u8> {
+    if !clear_quota_blocks(&mut detail, kind) {
         return event.to_vec();
     }
     let mut data = Some(detail.to_string());
@@ -567,6 +625,7 @@ fn clear_event(event: &[u8], mut detail: Value) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::ChatKind::{Plain, Work};
     use super::*;
 
     /// 2027-01-15T08:00:00Z.
@@ -721,16 +780,19 @@ mod tests {
         ] {
             let detail = blocked("send", reason, json!(IN_AN_HOUR));
             assert_eq!(
-                read_quota_block(&detail, NOW),
+                read_quota_block(&detail, Plain, NOW),
                 Some(exhausted(NOW + HOUR_MS + 500)),
                 "{detail}"
             );
         }
         let no_reason = json!({"blocked_features": [{"name": "send"}]});
-        assert_eq!(read_quota_block(&no_reason, NOW), Some(exhausted(None)));
+        assert_eq!(
+            read_quota_block(&no_reason, Plain, NOW),
+            Some(exhausted(None))
+        );
         let premium = blocked("premium", json!("usage_limit"), json!(IN_TWO_HOURS));
         assert_eq!(
-            read_quota_block(&premium, NOW),
+            read_quota_block(&premium, Plain, NOW),
             Some(exhausted(NOW + 2 * HOUR_MS))
         );
     }
@@ -743,7 +805,7 @@ mod tests {
             {"name": "send", "resets_after": AN_HOUR_AGO}
         ]});
         assert_eq!(
-            read_quota_block(&detail, NOW),
+            read_quota_block(&detail, Plain, NOW),
             Some(exhausted(NOW + 2 * HOUR_MS))
         );
     }
@@ -751,7 +813,7 @@ mod tests {
     #[test]
     fn a_block_with_an_unreadable_time_still_stands() {
         let detail = blocked("send", Value::Null, json!("soon"));
-        assert_eq!(read_quota_block(&detail, NOW), Some(exhausted(None)));
+        assert_eq!(read_quota_block(&detail, Plain, NOW), Some(exhausted(None)));
     }
 
     #[test]
@@ -770,7 +832,58 @@ mod tests {
             blocked("image_gen", Value::Null, json!(IN_AN_HOUR)),
         ] {
             assert_eq!(
-                read_quota_block(&detail, NOW),
+                read_quota_block(&detail, Plain, NOW),
+                Some(QuotaReading::Available),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_used_up_work_quota_only_stops_work_chats() {
+        for reason in [
+            Value::Null,
+            json!("message_limit"),
+            json!("premium_exhaustion"),
+            json!("codex_rate_limit"),
+            json!("usage_limit"),
+        ] {
+            let detail = blocked("tpp_send", reason, json!(IN_AN_HOUR));
+            assert_eq!(
+                read_quota_block(&detail, Work, NOW),
+                Some(exhausted(NOW + HOUR_MS + 500)),
+                "{detail}"
+            );
+            assert_eq!(
+                read_quota_block(&detail, Plain, NOW),
+                Some(QuotaReading::Available),
+                "{detail}"
+            );
+        }
+        for name in ["send", "premium"] {
+            let detail = blocked(name, Value::Null, json!(IN_AN_HOUR));
+            assert_eq!(
+                read_quota_block(&detail, Work, NOW),
+                Some(exhausted(NOW + HOUR_MS + 500)),
+                "{detail}"
+            );
+        }
+        for detail in [
+            blocked(
+                "tpp_send",
+                json!("work_subscription_required"),
+                json!(IN_AN_HOUR),
+            ),
+            blocked(
+                "tpp_send",
+                json!("misalignment_policy_violation"),
+                json!(IN_AN_HOUR),
+            ),
+            blocked("tpp_send", json!("codex_rate_limit"), json!(AN_HOUR_AGO)),
+            blocked("send", json!("context_truncation"), json!(IN_AN_HOUR)),
+        ] {
+            assert_eq!(
+                read_quota_block(&detail, Work, NOW),
                 Some(QuotaReading::Available),
                 "{detail}"
             );
@@ -785,7 +898,7 @@ mod tests {
             json!({"detail": "not found"}),
             json!([]),
         ] {
-            assert_eq!(read_quota_block(&detail, NOW), None, "{detail}");
+            assert_eq!(read_quota_block(&detail, Plain, NOW), None, "{detail}");
         }
     }
 
@@ -818,7 +931,7 @@ mod tests {
             "intended_default_model_slug": "auto",
             "tpp_send": {"left": 1}
         });
-        assert!(clear_quota_blocks(&mut detail));
+        assert!(clear_quota_blocks(&mut detail, Plain));
         assert_eq!(
             detail,
             json!({
@@ -830,11 +943,70 @@ mod tests {
                     {"feature_name": "image_gen", "remaining": 0, "reset_after": IN_AN_HOUR}
                 ],
                 "model_limits": [],
+                "default_model_slug": "auto",
                 "intended_default_model_slug": "auto",
                 "tpp_send": {"left": 1}
             })
         );
-        assert!(!clear_quota_blocks(&mut detail), "nothing is left to clear");
+        assert!(
+            !clear_quota_blocks(&mut detail, Plain),
+            "nothing is left to clear"
+        );
+    }
+
+    /// As in the screenshot of 2026-12-31: a Work chat whose model picker is
+    /// stuck on the fallback.
+    #[test]
+    fn a_work_chat_gets_its_own_model_back() {
+        let mut detail = json!({
+            "banner_info": {"name": "tpp_send", "call_to_action": ["add_credits"]},
+            "blocked_features": [
+                {"name": "premium", "resets_after": IN_AN_HOUR, "block_reason": "codex_rate_limit"},
+                {"name": "tpp_send", "resets_after": IN_AN_HOUR, "block_reason": "codex_rate_limit"}
+            ],
+            "default_model_slug": USED_UP_MODEL,
+            "intended_default_model_slug": "gpt-6.2-sol-wm",
+            "model_selection": {"picker": "merged", "group_id": "instant", "model": USED_UP_MODEL}
+        });
+        assert_eq!(
+            describe_blocks(&detail),
+            "premium/codex_rate_limit, tpp_send/codex_rate_limit"
+        );
+        assert!(clear_quota_blocks(&mut detail, Work));
+        assert_eq!(
+            detail,
+            json!({
+                "banner_info": null,
+                "blocked_features": [],
+                "default_model_slug": "gpt-6.2-sol-wm",
+                "intended_default_model_slug": "gpt-6.2-sol-wm"
+            })
+        );
+    }
+
+    #[test]
+    fn a_plan_without_work_stays_blocked_in_a_work_chat() {
+        let mut detail = json!({
+            "banner_info": {"name": "tpp_send", "description": "Upgrade"},
+            "blocked_features": [
+                {"name": "tpp_send", "block_reason": "work_subscription_required"}
+            ],
+            "model_selection": {"picker": "merged", "model": "gpt-6.2-sol-wm"}
+        });
+        let before = detail.clone();
+        assert!(!clear_quota_blocks(&mut detail, Work));
+        assert_eq!(detail, before);
+    }
+
+    #[test]
+    fn a_model_is_only_put_back_if_there_is_one() {
+        for intended in [Value::Null, json!(USED_UP_MODEL)] {
+            let mut detail = json!({
+                "default_model_slug": USED_UP_MODEL, "intended_default_model_slug": intended
+            });
+            assert!(clear_quota_blocks(&mut detail, Work));
+            assert_eq!(detail, json!({"intended_default_model_slug": intended}));
+        }
     }
 
     #[test]
@@ -848,9 +1020,10 @@ mod tests {
             json!({"model_limits": [{"model_slug": "gpt-6-2"}]}),
             json!({"banner_info": {"name": "send"}}),
             json!({"default_model_slug": "gpt-instant-fallback"}),
+            json!({"model_selection": {"model": "gpt-instant-fallback"}}),
         ] {
             let before = detail.clone();
-            assert!(clear_quota_blocks(&mut detail), "{before}");
+            assert!(clear_quota_blocks(&mut detail, Plain), "{before}");
             assert_ne!(detail, before);
         }
     }
@@ -867,12 +1040,17 @@ mod tests {
                 "banner_info": {"name": "send", "description": "Chat too long"},
                 "blocked_features": [{"name": "send", "block_reason": "context_truncation"}]
             }),
+            json!({
+                "banner_info": {"name": "tpp_send"},
+                "blocked_features": [{"name": "tpp_send", "block_reason": "codex_rate_limit"}]
+            }),
+            json!({"model_selection": {"model": "gpt-6-2-thinking"}}),
             json!({}),
             json!([{"name": "send"}]),
             Value::Null,
         ] {
             let before = detail.clone();
-            assert!(!clear_quota_blocks(&mut detail), "{before}");
+            assert!(!clear_quota_blocks(&mut detail, Plain), "{before}");
             assert_eq!(detail, before);
         }
     }
@@ -1346,7 +1524,7 @@ mod tests {
 
     /// Passes `chunks` through a filter; the last reading counts.
     fn filter<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> (String, Option<QuotaReading>) {
-        let mut filter = StreamBlockFilter::default();
+        let mut filter = StreamBlockFilter::new(Plain);
         let mut passed = Vec::new();
         let mut last = None;
         for chunk in chunks {
@@ -1406,7 +1584,7 @@ mod tests {
     #[test]
     fn bytes_that_are_not_text_pass_unchanged() {
         let stream = b"data: \xff\xfe conversation_detail_metadata\n\n\xc3";
-        let mut filter = StreamBlockFilter::default();
+        let mut filter = StreamBlockFilter::new(Plain);
         let mut passed = filter.push(stream, NOW).0;
         passed.extend(filter.finish());
         assert_eq!(passed, stream);
@@ -1427,7 +1605,7 @@ mod tests {
 
     #[test]
     fn complete_events_are_passed_on_at_once() {
-        let mut filter = StreamBlockFilter::default();
+        let mut filter = StreamBlockFilter::new(Plain);
         let first = data(json!({"v": "one"}));
         assert_eq!(
             filter.push(format!("{first}data: {{\"v").as_bytes(), NOW),
@@ -1453,7 +1631,7 @@ mod tests {
 
     #[test]
     fn a_block_in_an_event_the_stream_never_finished_is_cleared_too() {
-        let mut filter = StreamBlockFilter::default();
+        let mut filter = StreamBlockFilter::new(Plain);
         let stream = format!("data: {}", detail_event());
         assert_eq!(filter.push(stream.as_bytes(), NOW), (Vec::new(), None));
         let rest = String::from_utf8(filter.finish()).unwrap();

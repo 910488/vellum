@@ -407,21 +407,27 @@ behavior leaves Vellum's own quota readings, account selection, pool gates,
 and upstream quota errors intact. A sent Official request can still fail when
 the provider has no remaining allowance.
 
-The same relay carries Desktop's ordinary ChatGPT chats, whose quota belongs to
-the signed-in account. With the chat fallback switched on (Models, under the
-quota pool; off by default), a message in an existing plain chat is answered
-by another account of the pool through the Codex Responses endpoint while the
-signed-in account is out: known from `conversation/init` or ChatGPT's own
-refusal of that message. `/wham/usage` counts Codex use, so a full meter there
-never moves a chat; it only helps to read a refusal that names no quota. Such
-turns exist only in Vellum's store (`chat-fallback.sqlite3`, encrypted, kept per
-signed-in account and workspace). The relay lays them over both history reads,
-and sends them along with the next message ChatGPT takes itself. A turn leaves
-the store when a later history read returns it, when the chat is deleted, or
-when nobody has opened the chat for 180 days (30 once the file passes 256 MB).
-New chats, Work chats, projects, custom GPTs, temporary chats, voice and image
-generation always go to ChatGPT unchanged, as does everything when no other
-account has quota left. The code is in
+The same relay carries Desktop's ChatGPT chats, whose quota belongs to the
+signed-in account. With the chat fallback switched on (Models, under the quota
+pool; off by default), a message in an existing chat is answered by another
+account of the pool through the Codex Responses endpoint while the signed-in
+account is out: known from `conversation/init` or ChatGPT's own refusal of that
+message. That covers plain chats and Work chats (`conversation_origin: "tpp"`),
+which is what Desktop starts since it merged the two; each kind runs out by
+itself. ChatGPT often keeps answering a used-up account, but with
+`gpt-instant-fallback` in place of the chosen model, and Desktop locks the
+model picker; the relay takes that out of the `conversation/init` answer. The
+other account answers with text only, without any of ChatGPT's tools.
+`/wham/usage` counts Codex use, so a full meter there never moves a chat; it
+only helps to read a refusal that names no quota. Such turns exist only in
+Vellum's store (`chat-fallback.sqlite3`, encrypted, kept per signed-in account
+and workspace). The relay lays them over both history reads, and sends them
+along with the next message ChatGPT takes itself. A turn leaves the store when
+a later history read returns it, when the chat is deleted, or when nobody has
+opened the chat for 180 days (30 once the file passes 256 MB). New chats, Work
+chats that work on this computer, projects, custom GPTs, temporary chats, voice
+and image generation always go to ChatGPT unchanged, as does everything when no
+other account has quota left. The code is in
 `crates/vellum-proxy-runtime/src/desktop_chat/`.
 
 Desktop may opt managed ChatGPT credentials into an automatic quota pool. The

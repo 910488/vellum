@@ -9,8 +9,9 @@
 //! reads, and written into the real conversation with the next send the
 //! signed-in account can take.
 //!
-//! Only ordinary chats that already exist on the server take part: Work chats,
-//! projects, custom GPTs, temporary chats and brand-new chats pass through.
+//! Only chats that already exist on the server take part, plain ones and the
+//! Work chats Desktop starts since it merged the two. Projects, custom GPTs,
+//! temporary chats, brand-new chats and work on this computer pass through.
 //!
 //! [`relay`] makes the decisions, with [`caller`] to tell who asks, [`held`] to
 //! judge ChatGPT's answers, and [`answer`], [`turns`] and [`quota`] to run an

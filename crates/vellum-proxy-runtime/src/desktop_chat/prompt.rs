@@ -19,9 +19,9 @@ const CHAT_INSTRUCTIONS: &str = "\
 You are ChatGPT, talking with a user in an ordinary chat. Answer the way you would there: \
 natural, helpful and as long as the question calls for, in the language the user writes in. \
 You may use Markdown, including tables, code blocks and math. \
-You have no tools in this turn: you cannot search the web, open links, run code or create \
-images or files. If a good answer needs current information, say so and tell the user what you \
-know without it. \
+You have no tools in this turn: you cannot search the web, open links, run code, use the \
+user's connected apps or create images or files. If a good answer needs one of these, say so and \
+tell the user what you know without it. \
 A line in square brackets that names a picture or file marks one you were not given; do not \
 guess what it contained.";
 

@@ -13,6 +13,9 @@ pub struct ChosenModel {
     pub effort: Option<String>,
 }
 
+/// Ends the slugs of the models in Work chats, such as `gpt-6.2-sol-wm`.
+const WORK_SUFFIX: &str = "-wm";
+
 /// Which of several models of one version stands in, best first.
 const FAMILIES: [&str; 4] = ["sol", "terra", "astra", "luna"];
 
@@ -27,6 +30,7 @@ pub fn choose_model(
     thinking_effort: Option<&str>,
     available: &[PoolModel],
 ) -> Option<ChosenModel> {
+    let chat_model = chat_model.strip_suffix(WORK_SUFFIX).unwrap_or(chat_model);
     let asked = ModelName::parse(chat_model);
     let model = asked
         .as_ref()
@@ -75,7 +79,8 @@ impl<'a> ModelName<'a> {
     }
 }
 
-/// The asked version, or the newest one of the same generation before it.
+/// The asked version, or the newest one of the same generation before it. An
+/// asked family stands in for itself where it can.
 fn closest_version<'m>(asked: &ModelName<'_>, available: &'m [PoolModel]) -> Option<&'m PoolModel> {
     let candidates = available
         .iter()
@@ -86,7 +91,10 @@ fn closest_version<'m>(asked: &ModelName<'_>, available: &'m [PoolModel]) -> Opt
     candidates
         .into_iter()
         .filter(|(name, _)| name.minor == minor)
-        .min_by_key(|(name, _)| family_rank(name.suffix))
+        .min_by_key(|(name, _)| {
+            let is_asked = FAMILIES.contains(&asked.suffix) && name.suffix == asked.suffix;
+            (!is_asked, family_rank(name.suffix))
+        })
         .map(|(_, model)| model)
 }
 
@@ -190,9 +198,36 @@ mod tests {
     }
 
     #[test]
+    fn a_work_model_runs_on_its_own_family() {
+        for (work, codex) in [
+            ("gpt-6.2-sol-wm", "gpt-6.2-sol"),
+            ("gpt-6.2-astra-wm", "gpt-6.2-astra"),
+            ("gpt-6.1-terra-wm", "gpt-6.1-terra"),
+            ("gpt-6-astra-wm", "gpt-6-astra"),
+            ("gpt-6-luna-wm", "gpt-6-luna"),
+            ("gpt-5.6-luna-wm", "gpt-5.6-luna"),
+            ("gpt-6-2-wm", "gpt-6.2-sol"),
+            // The family is missing in this version.
+            ("gpt-6.2-luna-wm", "gpt-6.2-sol"),
+            ("gpt-6.1-nova-wm", "gpt-6.1-sol"),
+        ] {
+            assert_eq!(
+                chosen(work, None),
+                (codex.into(), "medium".into()),
+                "{work}"
+            );
+        }
+        assert_eq!(chosen("gpt-6-astra-wm", Some("ultra")).1, "max");
+        assert_eq!(chosen("gpt-6-2-pro-wm", None).1, "max");
+        assert_eq!(chosen("gpt-6-2-instant-wm", None).1, "low");
+    }
+
+    #[test]
     fn slugs_without_a_version_choose_the_default_model() {
         for chat in [
             "auto",
+            "auto-wm",
+            "-wm",
             "gpt-instant-fallback",
             "gpt-4o",
             "gpt-",
