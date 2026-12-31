@@ -592,7 +592,8 @@ impl ChatRelay {
             self.files.clone(),
             caller.owner.clone(),
         );
-        let prompt = build_prompt(&path, &files, MAX_PROMPT_TOKENS)
+        let time_zone = chat.time_zone.as_deref();
+        let prompt = build_prompt(&path, &files, time_zone, MAX_PROMPT_TOKENS)
             .await
             .map_err(|error| match error {
                 PromptError::ImageUnavailable => NoAnswer::Say(language.no_image().to_string()),

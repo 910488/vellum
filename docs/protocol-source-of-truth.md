@@ -417,7 +417,11 @@ which is what Desktop starts since it merged the two; each kind runs out by
 itself. ChatGPT often keeps answering a used-up account, but with
 `gpt-instant-fallback` in place of the chosen model, and Desktop locks the
 model picker; the relay takes that out of the `conversation/init` answer. The
-other account answers with text only, without any of ChatGPT's tools.
+other account has one tool, the hosted `web_search` of the Responses API, which
+puts its sources into the text as Markdown links. The backend takes it as long as
+the request does not opt into Responses Lite (seen 2026-12-31 with `gpt-6.2-sol`);
+after a 400 the question goes out once more without it. ChatGPT's connected apps,
+code, image and file tools are missing.
 `/wham/usage` counts Codex use, so a full meter there never moves a chat; it
 only helps to read a refusal that names no quota. Such turns exist only in
 Vellum's store (`chat-fallback.sqlite3`, encrypted, kept per signed-in account

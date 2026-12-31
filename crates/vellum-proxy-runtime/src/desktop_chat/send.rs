@@ -49,6 +49,8 @@ pub struct ChatSend {
     pub messages: Vec<Value>,
     pub model: String,
     pub thinking_effort: Option<String>,
+    /// The user's, such as `Asia/Taipei`.
+    pub time_zone: Option<String>,
     /// The client reads delta encoding v1 (`supported_encodings`).
     pub delta_encoding: bool,
 }
@@ -79,6 +81,7 @@ impl ChatSend {
             messages,
             model: text(body, "model").unwrap_or_else(|| "auto".into()),
             thinking_effort: text(body, "thinking_effort"),
+            time_zone: text(body, "timezone"),
             delta_encoding: body["supported_encodings"]
                 .as_array()
                 .is_some_and(|encodings| encodings.iter().any(|encoding| encoding == "v1")),
@@ -166,6 +169,7 @@ mod tests {
             "model": "gpt-6-2-thinking",
             "thinking_effort": "extended",
             "supported_encodings": ["v1"],
+            "timezone": "Asia/Taipei",
             "client_prepare_state": "success"
         })
     }
@@ -194,6 +198,7 @@ mod tests {
                 messages: vec![user_message("question-1", "What is a tide?")],
                 model: "gpt-6-2-thinking".into(),
                 thinking_effort: Some("extended".into()),
+                time_zone: Some("Asia/Taipei".into()),
                 delta_encoding: true,
             })
         );
@@ -202,12 +207,18 @@ mod tests {
     #[test]
     fn fields_desktop_leaves_out_have_plain_defaults() {
         let mut body = plain_send();
-        for key in ["model", "thinking_effort", "supported_encodings"] {
+        for key in [
+            "model",
+            "thinking_effort",
+            "supported_encodings",
+            "timezone",
+        ] {
             body.as_object_mut().unwrap().remove(key);
         }
         let send = ChatSend::parse(&body).unwrap();
         assert_eq!(send.model, "auto");
         assert_eq!(send.thinking_effort, None);
+        assert_eq!(send.time_zone, None);
         assert!(!send.delta_encoding);
 
         let other_encoding = with("supported_encodings", json!(["v2"]));

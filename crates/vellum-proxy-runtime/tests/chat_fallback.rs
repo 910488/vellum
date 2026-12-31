@@ -1127,6 +1127,76 @@ async fn a_chat_goes_on_while_the_account_is_out_and_is_handed_back_afterwards()
     assert!(pool.store.messages.lock().unwrap().is_empty());
 }
 
+/// The events are the ones the Codex backend sent for a question that needed a
+/// search.
+#[tokio::test]
+async fn an_answer_from_the_web_keeps_its_links_in_the_chat_and_at_chatgpt() {
+    let (server, pool, desktop) = set_up().await;
+    desktop.runs_out(&server).await;
+    let answer =
+        "Three days off. ([example.com](https://example.com/days?utm_source=openai#page=1))";
+    let words = "I will look it up.";
+    let message_item = |id: &str, phase: &str, content: Value| {
+        json!({"id": id, "type": "message", "role": "assistant", "phase": phase,
+            "content": content})
+    };
+    let text = |text: &str| json!([{"type": "output_text", "text": text, "annotations": []}]);
+    let delta = |index: u64, id: &str, text: &str| {
+        json!({"type": "response.output_text.delta", "item_id": id, "output_index": index,
+            "content_index": 0, "delta": text})
+    };
+    let search = |status: &str| json!({"id": "ws_1", "type": "web_search_call", "status": status});
+    let events = [
+        json!({"type": "response.created", "response": {"id": "resp_1"}}),
+        json!({"type": "response.output_item.added", "output_index": 0,
+            "item": message_item("msg_0", "commentary", json!([]))}),
+        delta(0, "msg_0", words),
+        json!({"type": "response.output_item.done", "output_index": 0,
+            "item": message_item("msg_0", "commentary", text(words))}),
+        json!({"type": "response.output_item.added", "output_index": 1,
+            "item": search("in_progress")}),
+        json!({"type": "response.web_search_call.in_progress", "item_id": "ws_1",
+            "output_index": 1}),
+        json!({"type": "response.web_search_call.searching", "item_id": "ws_1",
+            "output_index": 1}),
+        json!({"type": "response.web_search_call.completed", "item_id": "ws_1",
+            "output_index": 1}),
+        json!({"type": "response.output_item.done", "output_index": 1,
+            "item": search("completed")}),
+        json!({"type": "response.output_item.added", "output_index": 2,
+            "item": message_item("msg_2", "final_answer", json!([]))}),
+        delta(2, "msg_2", &answer[..16]),
+        delta(2, "msg_2", &answer[16..]),
+        json!({"type": "response.output_text.annotation.added", "item_id": "msg_2",
+            "output_index": 2, "content_index": 0, "annotation_index": 0,
+            "annotation": {"type": "url_citation", "start_index": 16, "end_index": 80,
+                "title": "Days off", "url": "https://example.com/days"}}),
+        json!({"type": "response.metadata", "response_id": "resp_1", "metadata": {}}),
+        json!({"type": "response.output_item.done", "output_index": 2,
+            "item": message_item("msg_2", "final_answer", text(answer))}),
+    ];
+    let (feed, script) = mpsc::unbounded_channel();
+    for value in events {
+        feed.send(event(value)).unwrap();
+    }
+    feed.send(completed_event()).unwrap();
+    pool.will(Script::Fed(script));
+
+    let question = message("q2", "user", "How long is the holiday?");
+    let reply = desktop.ask("server-a1", question).await;
+    assert!(!reply.text().contains(words));
+    let reply = reply.answer();
+    assert_eq!(text_of(&reply), answer);
+    assert_eq!(reply["status"], "finished_successfully");
+    assert_eq!(desktop.shown().await.last().unwrap(), answer);
+    let told = pool.asked.lock().unwrap()[0].input[0].to_string();
+    assert!(told.contains("Asia/Taipei"), "{told}");
+
+    desktop.has_quota_again(&server).await;
+    desktop.ask_chatgpt(id_of(&reply), "q3").await;
+    assert!(server.texts().contains(&answer.to_string()));
+}
+
 async fn set_up_work() -> (Arc<ChatGpt>, Arc<Pool>, Desktop) {
     let (server, pool) = (ChatGpt::with_history(), Pool::ready());
     server.is_work.store(true, Ordering::SeqCst);

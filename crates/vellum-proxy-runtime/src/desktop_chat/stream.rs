@@ -720,7 +720,7 @@ mod tests {
     }
 
     /// A turn in the order the Codex backend sends it: reasoning, commentary,
-    /// the answer.
+    /// a web search, the answer with its source.
     fn turn(newline: &str) -> Vec<u8> {
         let mut events = vec![
             json!({"type": "response.output_item.added", "output_index": 0,
@@ -730,11 +730,24 @@ mod tests {
             message_added(1, Some("commentary")),
             text_delta(1, "Let me look."),
             message_done(1, Some("commentary"), &["Let me look."]),
-            message_added(2, Some("final_answer")),
+            json!({"type": "response.output_item.added", "output_index": 2,
+                "item": {"id": "ws_2", "type": "web_search_call", "status": "in_progress"}}),
+            json!({"type": "response.web_search_call.searching", "item_id": "ws_2",
+                "output_index": 2}),
+            json!({"type": "response.output_item.done", "output_index": 2,
+                "item": {"id": "ws_2", "type": "web_search_call", "status": "completed",
+                    "action": {"type": "search", "query": "tides", "queries": ["tides"]}}}),
+            message_added(3, Some("final_answer")),
         ];
-        events.extend(ANSWER.iter().map(|text| text_delta(2, text)));
-        events.push(text_done(2, &ANSWER.concat()));
-        events.push(message_done(2, Some("final_answer"), &[&ANSWER.concat()]));
+        events.extend(ANSWER.iter().map(|text| text_delta(3, text)));
+        events.push(
+            json!({"type": "response.output_text.annotation.added", "item_id": "msg_3",
+                "output_index": 3, "content_index": 0, "annotation_index": 0,
+                "annotation": {"type": "url_citation", "start_index": 0, "end_index": 4,
+                    "title": "Tides", "url": "https://example.com/tides"}}),
+        );
+        events.push(text_done(3, &ANSWER.concat()));
+        events.push(message_done(3, Some("final_answer"), &[&ANSWER.concat()]));
         events.push(completed());
         let mut bytes = format!(": connected{newline}{newline}").into_bytes();
         bytes.extend(sse(&events, newline));
