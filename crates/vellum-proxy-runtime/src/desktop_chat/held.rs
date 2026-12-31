@@ -16,6 +16,7 @@ use super::limits::{
 };
 use super::now_ms;
 use super::quota::QuotaBook;
+use super::send::ChatKind;
 use crate::desktop_backend::{bad_gateway, response_headers};
 
 /// How long an answer is held back at most.
@@ -29,8 +30,9 @@ pub enum Held {
     Passed(Response),
 }
 
-/// Where the blocks found in a stream are noted, and for which owner.
-pub type BlockFilter = (Arc<QuotaBook>, String);
+/// Where the blocks found in a stream are noted, for which owner and for which
+/// kind of chat.
+pub type BlockFilter = (Arc<QuotaBook>, String, ChatKind);
 
 /// Watches the start of a readable answer. With a filter, quota blocks are
 /// taken out of the rest on the way: Desktop keeps one it saw in a stream until
@@ -120,10 +122,10 @@ fn respond((status, headers): (StatusCode, HeaderMap), body: Body) -> Response {
 
 fn without_blocks(
     upstream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
-    (quota, owner): BlockFilter,
+    (quota, owner, kind): BlockFilter,
 ) -> impl Stream<Item = reqwest::Result<Bytes>> + Send {
     async_stream::stream! {
-        let mut filter = StreamBlockFilter::default();
+        let mut filter = StreamBlockFilter::new(kind);
         futures_util::pin_mut!(upstream);
         while let Some(chunk) = upstream.next().await {
             match chunk {
@@ -131,7 +133,7 @@ fn without_blocks(
                     let now = now_ms();
                     let (bytes, reading) = filter.push(&chunk, now);
                     if let Some(reading) = reading {
-                        quota.note_chat(&owner, reading, now);
+                        quota.note_chat(&owner, kind, reading, now);
                     }
                     if !bytes.is_empty() {
                         yield Ok(Bytes::from(bytes));

@@ -19,9 +19,10 @@ const CHAT_INSTRUCTIONS: &str = "\
 You are ChatGPT, talking with a user in an ordinary chat. Answer the way you would there: \
 natural, helpful and as long as the question calls for, in the language the user writes in. \
 You may use Markdown, including tables, code blocks and math. \
-You have no tools in this turn: you cannot search the web, open links, run code or create \
-images or files. If a good answer needs current information, say so and tell the user what you \
-know without it. \
+Search the web with the web_search tool for anything recent, anything that may have changed and \
+anything you are not sure of. You cannot run code, use the user's connected apps or create images \
+or files here. If a good answer needs one of these, or a search and you do not have that tool, say \
+so and tell the user what you know without it. \
 A line in square brackets that names a picture or file marks one you were not given; do not \
 guess what it contained.";
 
@@ -62,11 +63,13 @@ pub enum PromptError {
     Empty,
 }
 
-/// `path` is the chat from its first message to the new question.
-/// `max_tokens` bounds the result; the oldest messages go first.
+/// `path` is the chat from its first message to the new question, and
+/// `time_zone` the user's, such as `Asia/Taipei`. `max_tokens` bounds the
+/// result; the oldest messages go first.
 pub async fn build_prompt(
     path: &[Value],
     files: &dyn FileSource,
+    time_zone: Option<&str>,
     max_tokens: u64,
 ) -> Result<Prompt, PromptError> {
     let question = path
@@ -86,17 +89,28 @@ pub async fn build_prompt(
 
     Ok(Prompt {
         estimated_tokens: estimated_tokens(&chat),
-        input: std::iter::once(developer_message())
+        input: std::iter::once(developer_message(time_zone))
             .chain(chat.iter().map(Message::to_input))
             .collect(),
     })
 }
 
-fn developer_message() -> Value {
+fn developer_message(time_zone: Option<&str>) -> Value {
+    // Without the date a search for something recent looks in the wrong year.
+    // Desktop runs on this computer, so the local date is the user's.
+    let mut today = chrono::Local::now()
+        .format("Today is %A, %Y-%m-%d.")
+        .to_string();
+    if let Some(time_zone) = time_zone {
+        today.push_str(&format!(" The user's time zone is {time_zone}."));
+    }
     json!({
         "type": "message",
         "role": "developer",
-        "content": [{"type": "input_text", "text": CHAT_INSTRUCTIONS}],
+        "content": [
+            {"type": "input_text", "text": CHAT_INSTRUCTIONS},
+            {"type": "input_text", "text": today},
+        ],
     })
 }
 
@@ -672,7 +686,7 @@ fn to_jpeg(picture: DynamicImage, max_long_edge: u32, quality: u8) -> Option<Vec
 }
 
 fn input_size(chat: &[Message]) -> usize {
-    developer_message().to_string().len() + chat.iter().map(Message::json_size).sum::<usize>()
+    developer_message(None).to_string().len() + chat.iter().map(Message::json_size).sum::<usize>()
 }
 
 /// Brings the request under `limit`: smaller pictures, the question's last;
@@ -827,7 +841,7 @@ mod tests {
     }
 
     async fn build(path: &[Value], files: &Files) -> Result<Prompt, PromptError> {
-        build_prompt(path, files, PLENTY).await
+        build_prompt(path, files, None, PLENTY).await
     }
 
     /// Role and contents of each message after the developer's, pictures as
@@ -910,7 +924,7 @@ mod tests {
     fn the_result_can_be_awaited_on_any_thread() {
         fn is_send<T: Send>(_: &T) {}
         let files = Files::default();
-        is_send(&build_prompt(&[], &files, PLENTY));
+        is_send(&build_prompt(&[], &files, None, PLENTY));
     }
 
     #[tokio::test]
@@ -936,6 +950,30 @@ mod tests {
                        "content": [{"type": "input_text", "text": "second question"}]}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_model_is_told_the_date_and_the_time_zone() {
+        let told = |prompt: Prompt| {
+            let text = &prompt.input[0]["content"][1]["text"];
+            text.as_str().unwrap().to_string()
+        };
+        let path = [said("user", "what is on tonight?")];
+        let files = Files::default();
+        let zone = Some("Asia/Taipei");
+        let before = chrono::Local::now().date_naive();
+        let text = told(build_prompt(&path, &files, zone, PLENTY).await.unwrap());
+        let after = chrono::Local::now().date_naive();
+        assert!(
+            [before, after]
+                .iter()
+                .any(|day| text.contains(&day.to_string())),
+            "{text}"
+        );
+        assert!(text.ends_with(". The user's time zone is Asia/Taipei."));
+
+        let text = told(build_prompt(&path, &files, None, PLENTY).await.unwrap());
+        assert!(!text.contains("time zone"), "{text}");
     }
 
     #[tokio::test]
@@ -1540,7 +1578,7 @@ mod tests {
             (302, "5"),
             (0, "5"),
         ] {
-            let prompt = build_prompt(&path, &Files::default(), room_for(tokens))
+            let prompt = build_prompt(&path, &Files::default(), None, room_for(tokens))
                 .await
                 .unwrap();
             assert!(tokens < 101 || prompt.estimated_tokens <= room_for(tokens));
@@ -1567,7 +1605,9 @@ mod tests {
             said("assistant", "answer"),
             with_pictures(&["file_b"], "two"),
         ];
-        let prompt = build_prompt(&path, &files, room_for(2_000)).await.unwrap();
+        let prompt = build_prompt(&path, &files, None, room_for(2_000))
+            .await
+            .unwrap();
         assert_eq!(prompt.input.len(), 2);
         assert_eq!(files.asked(), ["file_b"]);
     }
@@ -1580,7 +1620,9 @@ mod tests {
             said("assistant", "answer"),
             with_file(attached("file_t", "long.log", "text/plain"), "two"),
         ];
-        let prompt = build_prompt(&path, &files, room_for(5_000)).await.unwrap();
+        let prompt = build_prompt(&path, &files, None, room_for(5_000))
+            .await
+            .unwrap();
         assert_eq!(prompt.input.len(), 2);
         assert!(prompt.estimated_tokens > 10_000);
     }
@@ -1748,7 +1790,7 @@ mod tests {
             message(Role::Assistant, vec![text("a")]),
             message(Role::User, vec![text("b")]),
         ];
-        let input: Vec<Value> = std::iter::once(developer_message())
+        let input: Vec<Value> = std::iter::once(developer_message(None))
             .chain(chat.iter().map(Message::to_input))
             .collect();
         let real = serde_json::to_vec(&input).unwrap().len();
@@ -1787,7 +1829,7 @@ mod tests {
         let files = CachedFiles::new(source, Arc::default(), "owner".into());
         let mut path = vec![with_pictures(&["file_a"], "what is this?")];
         for _ in 0..2 {
-            let prompt = build_prompt(&path, &files, PLENTY).await.unwrap();
+            let prompt = build_prompt(&path, &files, None, PLENTY).await.unwrap();
             assert_eq!(picture_bytes(&prompt), [small_png()]);
             path.extend([said("assistant", "a square"), said("user", "which colour?")]);
         }

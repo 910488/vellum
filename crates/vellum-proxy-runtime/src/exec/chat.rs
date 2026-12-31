@@ -113,10 +113,13 @@ impl ProxyRuntime {
             .await?;
         let mut switches = 0;
         let mut model_replaced = false;
+        let mut can_search = true;
         loop {
             usage.begin_attempt(&route, &account);
+            let body = chat_body(&model, request, can_search)
+                .map_err(|error| PoolError::Failed(error.category().into()))?;
             let refusal = match self
-                .send_chat(&route, &model, request, &metadata, &mut account, usage)
+                .send_chat(&route, &model, &body, &metadata, &mut account, usage)
                 .await
             {
                 Ok(opened) => return Ok(opened),
@@ -143,7 +146,13 @@ impl ProxyRuntime {
                         chosen_route(request, &routes).ok_or(PoolError::Failed(refusal.log))?;
                     continue;
                 }
-                RefusalKind::ModelUnavailable | RefusalKind::Other => {
+                // Not every model is known to take the search tool, and an
+                // answer without a search beats none.
+                RefusalKind::BadRequest if can_search => {
+                    can_search = false;
+                    continue;
+                }
+                RefusalKind::ModelUnavailable | RefusalKind::BadRequest | RefusalKind::Other => {
                     return Err(PoolError::Failed(refusal.log))
                 }
             };
@@ -233,17 +242,16 @@ impl ProxyRuntime {
         &self,
         route: &RuntimeModelRoute,
         model: &ChosenModel,
-        request: &PoolRequest,
+        body: &[u8],
         metadata: &RequestMetadata,
         account: &mut PoolAccount,
         usage: &mut ChatUsage,
     ) -> Result<OpenedChat, Refusal> {
-        let body = chat_body(model, request)?;
-        let mut upstream = self.post_chat(route, account, metadata, &body).await?;
+        let mut upstream = self.post_chat(route, account, metadata, body).await?;
         if matches!(upstream.status, 401 | 403) {
             if let Some(refreshed) = self.refreshed(route, account).await? {
                 *account = refreshed;
-                upstream = self.post_chat(route, account, metadata, &body).await?;
+                upstream = self.post_chat(route, account, metadata, body).await?;
             }
         }
         if !(200..300).contains(&upstream.status) {
@@ -451,6 +459,8 @@ struct ChatBody<'a> {
     prompt_cache_key: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<ChatReasoning<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Value>,
     input: &'a [Value],
 }
 
@@ -459,7 +469,13 @@ struct ChatReasoning<'a> {
     effort: &'a str,
 }
 
-fn chat_body(model: &ChosenModel, request: &PoolRequest) -> Result<Vec<u8>, RuntimeError> {
+/// With `can_search` OpenAI runs the web searches itself, as part of the one
+/// response, and puts the sources into the text as Markdown links.
+fn chat_body(
+    model: &ChosenModel,
+    request: &PoolRequest,
+    can_search: bool,
+) -> Result<Vec<u8>, RuntimeError> {
     serde_json::to_vec(&ChatBody {
         model: &model.slug,
         store: false,
@@ -469,6 +485,7 @@ fn chat_body(model: &ChosenModel, request: &PoolRequest) -> Result<Vec<u8>, Runt
             .effort
             .as_deref()
             .map(|effort| ChatReasoning { effort }),
+        tools: can_search.then(|| json!([{"type": "web_search", "external_web_access": true}])),
         input: &request.input,
     })
     .map_err(|error| RuntimeError::Internal(format!("encode chat question: {error}")))
@@ -485,9 +502,13 @@ struct Refusal {
 
 #[derive(Debug, PartialEq, Eq)]
 enum RefusalKind {
-    OutOfQuota { resets_at_ms: Option<u64> },
+    OutOfQuota {
+        resets_at_ms: Option<u64>,
+    },
     Busy,
     ModelUnavailable,
+    /// Something in the request was not accepted, possibly the search tool.
+    BadRequest,
     Other,
 }
 
@@ -580,10 +601,16 @@ impl<'a> ErrorDetail<'a> {
             return RefusalKind::Busy;
         }
         let message = message.to_ascii_lowercase();
+        // "Tool 'web_search' is not supported with model ..." is not about the
+        // model as such.
+        let is_about_search = message.contains("web_search");
         if self.has_code(&["model_not_found"])
-            || (message.contains("model") && message.contains("not supported"))
+            || (message.contains("model") && message.contains("not supported") && !is_about_search)
         {
             return RefusalKind::ModelUnavailable;
+        }
+        if status == Some(400) || is_about_search {
+            return RefusalKind::BadRequest;
         }
         RefusalKind::Other
     }
@@ -1302,6 +1329,7 @@ mod tests {
                 "stream": true,
                 "prompt_cache_key": "chat-one",
                 "reasoning": {"effort": "high"},
+                "tools": [{"type": "web_search", "external_web_access": true}],
                 "input": question().input,
             })
         );
@@ -1705,6 +1733,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_question_refused_with_the_search_tool_is_asked_again_without_it() {
+        let named = refusal(
+            400,
+            json!({"error": {
+                "code": "invalid_request_error", "param": "tools",
+                "message": "Tool 'web_search' is not supported with model gpt-6.2-sol.",
+            }}),
+        );
+        let unnamed = refusal(400, json!({"detail": "Bad Request"}));
+        let in_the_stream = stream(&[
+            CREATED,
+            "data: {\"type\":\"error\",\"error\":{\"message\":\"web_search is not enabled\"}}\n\n",
+        ]);
+        for refused in [named, unnamed, in_the_stream] {
+            let bench = Bench::new(
+                pool(&["b", "c"]),
+                vec![refused, stream(&[DELTA, COMPLETED])],
+            );
+            let answer = bench.ask().await.unwrap();
+            assert_eq!(answer.model, "gpt-6.2-sol");
+            text_of(answer).await;
+
+            let mut without_search = bench.upstream.body(0);
+            assert!(without_search
+                .as_object_mut()
+                .unwrap()
+                .remove("tools")
+                .is_some());
+            assert_eq!(bench.upstream.body(1), without_search);
+            assert_eq!(bench.upstream.workspaces(), ["workspace-b", "workspace-b"]);
+            assert_eq!(bench.row().status, 200);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_account_and_model_are_asked_without_the_refused_tool() {
+        let bad_request = || refusal(400, json!({"detail": "Bad Request"}));
+        let bench = Bench::new(
+            pool(&["b", "c"]),
+            vec![
+                bad_request(),
+                refusal(429, usage_limit(None)),
+                unsupported_model(),
+                stream(&[DELTA, COMPLETED]),
+            ],
+        );
+        text_of(bench.ask().await.unwrap()).await;
+        let has_tools = |index| bench.upstream.body(index).get("tools").is_some();
+        assert_eq!([0, 1, 2, 3].map(has_tools), [true, false, false, false]);
+        assert_eq!(bench.upstream.workspaces().last().unwrap(), "workspace-c");
+    }
+
+    #[tokio::test]
     async fn an_unsupported_model_without_another_one_fails() {
         let bench = Bench::with_catalog(
             Catalog {
@@ -1756,28 +1837,22 @@ mod tests {
 
     #[tokio::test]
     async fn another_refusal_is_final_and_its_text_stays_out_of_the_log() {
-        let bench = Bench::new(
-            pool(&["b", "c"]),
-            vec![refusal(
-                400,
-                json!({"error": {"code": "context_length_exceeded", "message": "private words"}}),
-            )],
-        );
-        assert_eq!(
-            error_of(bench.ask().await),
-            PoolError::Failed("upstream status 400, context_length_exceeded".into())
-        );
-        let bench = Bench::new(
-            pool(&["b", "c"]),
-            vec![refusal(
-                400,
-                json!({"error": {"code": "private words with spaces"}}),
-            )],
-        );
-        assert_eq!(
-            error_of(bench.ask().await),
-            PoolError::Failed("upstream status 400, no error code".into())
-        );
+        let private = json!({"code": "context_length_exceeded", "message": "private words"});
+        let unusable = json!({"code": "private words with spaces"});
+        // A 400 may be about the search tool, so it takes a second one.
+        for (status, error, requests, log) in [
+            (400, &private, 2, "400, context_length_exceeded"),
+            (400, &unusable, 2, "400, no error code"),
+            (500, &private, 1, "500, context_length_exceeded"),
+        ] {
+            let refused = || refusal(status, json!({ "error": error }));
+            let bench = Bench::new(pool(&["b", "c"]), vec![refused(), refused(), refused()]);
+            assert_eq!(
+                error_of(bench.ask().await),
+                PoolError::Failed(format!("upstream status {log}"))
+            );
+            assert_eq!(bench.upstream.workspaces(), vec!["workspace-b"; requests]);
+        }
     }
 
     #[tokio::test]
